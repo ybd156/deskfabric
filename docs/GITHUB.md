@@ -164,3 +164,9 @@ git ls-files -s | Measure-Object | Select-Object -ExpandProperty Count
 | 脚本 CRLF 导致 Linux 执行失败 | `.gitattributes` 已设 `*.sh text eol=lf`；不要用 Windows 编辑器改行尾 |
 | `git ls-remote` 无输出/超时 | 检查网络/代理；`gh auth status`；凭据由用户在本机处理，不写入仓库 |
 | CI docker job 慢 | 首次拉 `rust:1-bookworm` 基础镜像较久；正常 3–6 分钟 |
+
+## 9. 推送记录
+
+| 日期 | 提交 | 说明 |
+|---|---|---|
+| 2026-12-23 | `1f9b26a..babff02` → `main` | t13 整合交付：`01d1884` 脚本/容器/CI，`babff02` GITHUB/DEPLOY §10/README/ROADMAP。首次 push 遇 `Connection was reset`（瞬时网络），重试成功；`git ls-remote origin HEAD` 正常。CI 运行结果以 GitHub Actions 页面为准。 |
