@@ -62,7 +62,7 @@
 |---|---|---|---|---|
 | host `device_token` | relay CSPRNG 32 字节 → `rdt_` + base64url(43) | 仅 `POST /devices/register`（或 rotate）HTTPS 响应体 | **relay**：`devices.token_hash = SHA-256(token)`；**host**：Android `EncryptedSharedPreferences`（Keystore 主密钥）/ Windows DPAPI 或凭据管理器（不可用则限制 ACL 的用户目录文件）；PWA 不保存 host token | 丢失则重新注册；`POST /devices/token/rotate` 立即作废旧 token 并断开旧 WS |
 | `controller_token` | relay CSPRNG 同上 | 仅 `POST /pairing/claim` HTTPS 响应体 | **relay**：`controllers.token_hash`；**controller**：浏览器 `localStorage`（键 `rd.controller.token`）/ WKWebView 同一存储 | 撤销配对不清 token（token 可绑定多 host）；可在 PWA「解除本机全部配对」后清除本地 token |
-| 6 位配对码 | relay CSPRNG，均匀 `000000`–`999999` | 由 host 通过已鉴权的 `POST /pairing/codes` 取得并在 host 屏幕显示；用户手输（或二维码，可选） | **relay**：`pair_codes` 表（仅活跃码；比对用常量时间比较；过期/使用后 `used_at` 置位）；**host**：仅内存/屏幕显示，不落盘 | TTL 300 s；单次使用；错误 5 次作废；同设备新码作废旧码 |
+| 6 位配对码 | relay CSPRNG，均匀 `000000`–`999999` | 由 host 通过已鉴权的 `POST /pairing/codes` 取得并在 host 屏幕显示；用户手输（或二维码，可选） | **relay**：`pair_codes` 表（仅活跃码；**MVP 明文存储，残余风险见 §11**；比对用常量时间比较；过期/使用后 `used_at` 置位）；**host**：仅内存/屏幕显示，不落盘 | TTL 300 s；单次使用；错误 5 次作废；同设备新码作废旧码 |
 | 会话 `session_id` | relay CSPRNG 64 bit（16 hex） | WS 消息 | 仅内存 | 随会话 `CLOSED` 作废 |
 
 **规则**
@@ -260,3 +260,4 @@ relay 在每个入站消息上按 `(role, 连接身份, session 表中该 sessio
 | root 后端依赖设备已 root 与用户授权 | 安全边界靠白名单 + 用户同意 | 保持最小白名单；审计 |
 | PC UAC/锁屏/DRM、Android FLAG_SECURE | 功能边界，非漏洞 | 写入 README 与 UI 提示 |
 | 审计日志保留/轮转简单 | 磁盘增长 | 启动清理 + 大小上限（relay 配置） |
+| **relay SQLite `pair_codes` 保存活跃配对码明文**（仅未过期/未使用码，TTL ≤ 300 s；实测 `audit_log`、日志、REST `/pairing/claim`、`/ice` 与 WS 响应均**不含**配对码明文） | 能读取 relay 主机 DB 文件者可在 TTL 内读到一个未用码；但仍需在 300 s 内以同一 IP（限流）持有效 `controller_token` 调用 `/pairing/claim`，且码单次使用/错 5 次作废 | relay 为单机单操作者部署，DB 文件随部署目录 ACL 保护、不出本机；后续改为存 `HMAC-SHA256(pepper, code)` 或加盐哈希（需把 claim 的查找改为按 `(code_hash)` 命中），作为 post-MVP 加固项；裁定：MVP 接受为残余风险（architect t15，QA t12 提出） |

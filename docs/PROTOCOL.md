@@ -43,10 +43,12 @@
 |---|---|
 | 端点 | `GET /ws`（升级 WebSocket；不携带 token 查询参数） |
 | 握手 | 连接建立后客户端 MUST 在 **5 000 ms** 内发送第一条文本帧 `hello`（§5.1）；否则 relay 发 `error{code:"AUTH_REQUIRED"}` 并 close `4001` |
+| 首条消息判定顺序（AWAIT_HELLO，澄清 v1.2） | ① 首条**不是文本帧**（二进制等）→ `error AUTH_REQUIRED` + close `4001`；② 文本 > 64 KiB → close `4001`；③ 文本**信封非法**（JSON 非法、缺 `type` 如 `{}`、字段类型错）→ `error`（`INVALID_REQUEST`/`PROTOCOL_ERROR`）+ close **`4003`**；④ 信封合法但 `type != "hello"` → `error AUTH_REQUIRED` + close **`4001`**；⑤ 5 000 ms 内未发首条 → close `4001`。即：**先按信封解析，信封非法 → 4003；信封合法但非 hello → 4001**。此后 `hello` 内容校验失败按 §5.1：`proto != 1` → `4005`；token/身份/平台不匹配 → `4002` |
 | Origin 校验 | 浏览器发起的 WS 必须同源或命中 `RELAY_ALLOWED_ORIGINS`，否则 HTTP 403（见 SECURITY §4） |
 | 文本帧上限 | 64 KiB（`65536` 字节，UTF-8）。超出 → `error{code:"PAYLOAD_TOO_LARGE"}`，丢弃该帧，不断开 |
 | 二进制帧上限 | 512 KiB（`524288` 字节，含 24 字节头）。超出 → `error{code:"FRAME_TOO_LARGE"}` 并 close `4009` |
-| 传输层硬上限 | relay 的 WS 库单消息上限设为 `1048576` 字节（1 MiB）；超过由传输层 close `1009` |
+| 传输层硬上限 | relay 的 WS 库单消息上限设为 `1048576` 字节（1 MiB）；超过 → relay 拒绝该消息并关闭连接，该消息 **MUST NOT** 被处理/转发。客户端**通常**观察到 close `1009`；若底层 WS 库在超限后无法再发出 close 帧，表现为连接被重置（客户端见 `1006`/null）——**两者均视为符合本规范**（relay 可改为自行发 1009，见 v1.2 裁定） |
+| 转发语义（澄清 v1.2） | relay 转发 JSON 消息（controller↔host 的会话消息）时**重新序列化**：`type`/`id`/`payload` 原样，`session_id` 设为该会话 ID，`ts` 设为 relay 当前毫秒时间（入站可省略）。因此**转发后字节长度可与入站不同**（例：65536 → 65555）。接收方 MUST 按解析后的字段判断，不得按字节长度或原始字节比较；relay 不修改 `payload` |
 | 连接角色 | `host`（PC / Android 手机 / Android TV）或 `controller`（PWA / iOS 壳 / 未来桌面端） |
 | 同一身份重复连接 | 新连接顶掉旧连接：旧连接 close `4011 DEVICE_REPLACED`（同一 `device_id` 的 host，或同一 `controller_id` 的 controller） |
 
@@ -66,6 +68,9 @@ WS 错误帧（文本帧，非致命时连接保持）：
 {"type": "error", "id": "e-17", "payload": {"code": "INVALID_ACTION", "message": "x out of range", "retryable": false, "ref": "in-42"}}
 ```
 - `ref`（可选）：触发本错误的消息 `id`。
+- `ref` 规则（澄清 v1.2）：**非必填**。若触发消息带 `id` 且 relay 已解析出它（如 `INVALID_ACTION`、`INVALID_REQUEST`、`UNSUPPORTED_TYPE`、会话/限流类错误），relay SHOULD 回填 `ref` = 该 `id`；对无法关联到具体消息的错误（信封非法、控制消息 > 64 KiB 的 `PAYLOAD_TOO_LARGE`、二进制帧的 `FRAME_TOO_LARGE`/`INVALID_FRAME` 单次提示、心跳/会话级错误）可省略 `ref`。客户端 MUST 容忍 `ref` 缺失。
+- `error` 帧的顶层 `id`/`session_id`/`ts` 均为**可选**：MVP relay 的 `error` 帧**不带顶层 `id`**（上方示例中的 `"id": "e-17"` 仅示意）；客户端 MUST 不依赖顶层 `id`。
+- 转发时 relay 会补 `ts`/`session_id` 并重新序列化（见 §2.2「转发语义」）。
 - 致命错误：发送 `error` 后按 §10 的 WS close code 关闭连接。
 
 ---
@@ -211,6 +216,8 @@ WS 错误帧（文本帧，非致命时连接保持）：
 }
 ```
 controller 的 `hello.ok` 用 `controller_id` 代替 `device_id`。
+
+> **AWAIT_HELLO 判定顺序**（与 relay `ws.rs` 实现一致，测试 E2E-12 按此）：非文本首帧 → `4001`；文本 > 64 KiB → `4001`；信封非法（如 `{}`、非法 JSON）→ `error INVALID_REQUEST`/`PROTOCOL_ERROR` + close **`4003`**；信封合法但 `type != "hello"` → `error AUTH_REQUIRED` + close **`4001`**（详见 §2.2 与 §10.1）。
 
 ### 5.2 消息信封（所有 JSON 文本帧）
 
@@ -442,7 +449,7 @@ relay 仅在**活动会话**内转发 host 的二进制帧给对应 controller�
 3. `width,height ∈ [1,7680]`；`jpeg_bytes ≥ 4`；`data[24]==0xFF && data[25]==0xD8`；`data[last-1]==0xFF && data[last]==0xD9`。
 4. 帧数 `seq` 允许跳号（relay 可能丢帧）；controller 以最大 `seq` 统计丢帧 `drop = (seq - last_seq - 1)`。
 5. relay 处理：不合法帧**丢弃**并发 `error{code:"INVALID_FRAME", retryable:true}`（对 sender 限频 1 条/秒）；同一连接 10 s 内累计 10 个非法帧 → close `4003`。
-6. 超过 512 KiB → `error{code:"FRAME_TOO_LARGE"}` 并 close `4009`（1 MiB 以上由传输层 close `1009`）。
+6. 超过 512 KiB → `error{code:"FRAME_TOO_LARGE"}` 并 close `4009`（> 1 MiB 见 §2.2「传输层硬上限」：通常 close `1009`，底层无法发 close 帧时可能为连接重置/`1006`——均合规；该帧 MUST NOT 被转发）。
 7. 背压策略：**drop-oldest**。relay 对每个 controller 连接维护有界发送队列（容量 8 帧 / 4 MiB，先到先服务）；队列满时丢弃**队头最旧帧**再入队新帧并计数 `frames_dropped`（仅日志/指标，不逐帧通知）。不缓冲超过上限。
 
 **Golden vector（帧，36 字节）**
@@ -526,17 +533,17 @@ RTT(ms) = 收到 `pong` 的本地时间 − `echo`。
 | code | 名称 | 含义 |
 |---|---|---|
 | 1000 | Normal | 正常关闭 |
-| 1009 | Message Too Big | 超过传输层 1 MiB 硬上限 |
+| 1009 | Message Too Big | 超过传输层 1 MiB 硬上限（relay 拒绝并关闭；若底层 WS 库在超限后无法发送 close 帧，客户端可能观察为连接重置 `1006`——两者均合规，见 §2.2） |
 | 1011 | Internal Error | relay 内部错误 |
-| 4001 | `AUTH_REQUIRED` | 5 s 内未发送 `hello`，或首条消息不是 `hello` |
+| 4001 | `AUTH_REQUIRED` | 5 s 内未发送 `hello`；或首条消息不是 `hello`（非文本帧、文本 > 64 KiB、或**信封合法**但 `type != "hello"`）。注意：首条文本**信封非法**（含 `{}` 缺 `type`）优先按 `4003` |
 | 4002 | `AUTH_FAILED` | token 无效/已轮换/角色或身份不匹配 |
-| 4003 | `PROTOCOL_ERROR` | JSON 非法、信封非法、连续非法帧（10 次/10 s） |
+| 4003 | `PROTOCOL_ERROR` | JSON 非法、信封非法（缺必填 `type` 如 `{}`、字段类型错）、连续非法帧（10 次/10 s）；AWAIT_HELLO 阶段的信封非法也在本码（§2.2） |
 | 4004 | `RATE_LIMITED` | 持续超速（如 input > 60/s 达 5 s） |
 | 4005 | `UNSUPPORTED_VERSION` | `proto != 1` |
 | 4006 | `FORBIDDEN` | 越权路由（controller 发二进制帧、非会话成员发会话消息等） |
 | 4007 | `SESSION_BUSY` | host 或 controller 已有未结束会话 |
 | 4008 | `HOST_OFFLINE` | 目标 host 不在线 |
-| 4009 | `FRAME_TOO_LARGE` | 二进制帧 > 512 KiB |
+| 4009 | `FRAME_TOO_LARGE` | 二进制帧 > 512 KiB 且 ≤ 1 MiB（> 1 MiB 归 1009/1006，§2.2） |
 | 4010 | `PAYLOAD_TOO_LARGE` | 控制消息 > 64 KiB（持续/恶意时关闭） |
 | 4011 | `DEVICE_REPLACED` | 同一身份的新连接顶替旧连接 |
 | 4012 | `HEARTBEAT_TIMEOUT` | 30 s 无入站帧 |
@@ -586,7 +593,7 @@ WS `error` 帧示例：`{"type":"error","payload":{"code":"RATE_LIMITED","messag
 stateDiagram-v2
   [*] --> AWAIT_HELLO: TCP/WS 升级成功
   AWAIT_HELLO --> AUTHENTICATED: hello 校验通过 → hello.ok
-  AWAIT_HELLO --> CLOSED: 5s 超时(4001) / hello 非法(4002/4005/4003)
+  AWAIT_HELLO --> CLOSED: 5s超时/非文本首帧/文本>64KiB/type≠hello(4001) · 信封非法(4003) · hello内容非法(4002/4005)
   AUTHENTICATED --> AUTHENTICATED: ping/pong · 会话消息
   AUTHENTICATED --> CLOSED: 正常关闭1000 / 心跳超时4012 / 限流4004 / 协议错4003 / 被顶替4011 / relay 关闭4014
 ```
@@ -685,3 +692,4 @@ STREAMING --session.closed/断线--> IDLE 或 DISCONNECTED(自动重连退避)
 | 2026-12-23 | v1（冻结） | 初版：REST 配对/注册、WS 握手、会话、输入白名单、24 字节帧头、错误码、心跳、流策略、测试向量 |
 | 2026-12-23 | v1.1（勘误，实现前裁定，`proto` 仍为 1） | §7 帧头 `jpeg_bytes` 由 u16 改 **u32 BE（偏移 20..23）**，取消 `reserved` 字段（原约束 1..524264 与 u16 上限 65535 自相矛盾，>65535 字节的合法帧无法编码）；头长仍 24 字节；Golden vector 与 §13 正反例同步更新。裁定人 architect，提出人 relay-dev（t14）。 |
 | 2026-12-23 | v1.1（澄清，无线上格式变化，`proto` 仍为 1） | §11.3 明确「非 root 采集就绪」= `MediaProjection` 已授权；`AccessibilityService` 未启用时仍可 `active="nonroot"`（仅观看，`capabilities.input.*` 为空/`none`）。§6.2 映射表：TV/手机非 root 的 D-pad 按 API 31+ `GLOBAL_ACTION_DPAD_*` / API 28–30 节点启发式（不得声明 `Dpad*`）；`network_adb` 为预留枚举，MVP 不上报。同步 ARCHITECTURE §5.4/§5.5 与 §10 R5/R9。裁定人 architect（t3 + t5 反证）。 |
+| 2026-12-23 | v1.2（澄清，无线上格式变化，`proto` 仍为 1；QA t12 E2E 实测提出） | ① **AWAIT_HELLO 判定顺序**：首条帧先按信封解析——非文本/文本 > 64 KiB/信封合法但 `type != "hello"` → `4001`；信封非法（如 `{}` 缺 `type`）→ `4003`（§2.2、§5.1、§10.1、§11.1）。② **WS `error.ref` 可选**：仅当触发消息带 `id` 且 relay 解析出时回填；信封非法、控制消息超长、帧错误提示等可省略；`error` 顶层 `id` 可选（MVP relay 不发），客户端 MUST 容忍缺失（§2.4）。③ **转发语义**：relay 转发 JSON 消息时重新序列化并补 `ts`（relay 毫秒）与 `session_id`，`payload` 不变；转发后字节长度可不同于入站，接收方按解析后字段断言（§2.2、§2.4）。④ **> 1 MiB 帧**：relay 拒绝并关闭，该消息 MUST NOT 被转发/处理；客户端通常见 close `1009`，底层无法发 close 帧时表现为连接重置（`1006`），两者均合规（relay-dev 可改为放宽库上限后自行发 1009）（§2.2、§7、§10.1）。⑤ 复核：`INVALID_FRAME` 的 `retryable` 在 §7 第 5 条与 §10.2 均为 `true`，无矛盾（QA 旧笔记误记，已撤销）。裁定人 architect，提出人 qa（t12）。 |
