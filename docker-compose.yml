@@ -1,0 +1,43 @@
+# Relay-only compose stack (MVP: the relay is the single data plane).
+#
+# Usage:
+#   # optional: create a root .env to override RELAY_PUBLIC_URL / RELAY_TRUST_PROXY / ...
+#   #   copy deploy/cloudflared/relay.env.example .env   (and edit)
+#   docker compose up -d --build
+#   docker compose ps                 # healthy when /healthz answers 200
+#   docker compose logs -f relay
+#   docker compose down               # data stays in the rd-relay-data volume
+#
+# The published host port is 127.0.0.1:27183 only. Put Cloudflare Tunnel
+# (cloudflared on the host, docs/DEPLOY.md §5) or Caddy/Nginx (DEPLOY §10.2) in
+# front for TLS / public access. Inside the container the relay listens on
+# 0.0.0.0:27183 so the port mapping works.
+# `name` is explicit so the project name does not depend on the directory name
+# (compose derives it from the folder, which fails for non-ASCII paths).
+name: remote-desktop
+
+services:
+  relay:
+    build:
+      context: .
+      dockerfile: deploy/docker/relay.Dockerfile
+    image: rd-relay:local
+    container_name: rd-relay
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:27183:27183"
+    environment:
+      RELAY_BIND: 0.0.0.0
+      RELAY_PORT: 27183
+      RELAY_DB_PATH: /data/relay.db
+      RELAY_STATIC_DIR: /app/web
+      RELAY_PUBLIC_URL: ${RELAY_PUBLIC_URL:-http://127.0.0.1:27183}
+      RELAY_TRUST_PROXY: ${RELAY_TRUST_PROXY:-0}
+      RELAY_ALLOWED_ORIGINS: ${RELAY_ALLOWED_ORIGINS:-}
+      RELAY_ENROLL_SECRET: ${RELAY_ENROLL_SECRET:-}
+      RELAY_LOG_LEVEL: ${RELAY_LOG_LEVEL:-info}
+    volumes:
+      - rd-relay-data:/data
+
+volumes:
+  rd-relay-data:

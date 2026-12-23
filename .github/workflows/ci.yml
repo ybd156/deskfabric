@@ -1,0 +1,105 @@
+name: ci
+
+# Runs the automated test / static-check / build matrix that can run on GitHub
+# hosted runners. Not covered here (documented in docs/TEST_REPORT.md §6):
+#   - Android Gradle builds/tests (need Android SDK; run locally, see
+#     agents/android/*/README.md - Chinese/non-ASCII paths need an ASCII junction
+#     or -Dfile.encoding=GBK for the Gradle test worker)
+#   - iOS shell compile/run (needs macOS + Xcode; only the static check runs here)
+#   - real devices / real Cloudflare named tunnel (need accounts/devices)
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  rust:
+    name: rust · rd-protocol + relay
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            crates/rd-protocol -> target
+            relay -> target
+      - name: rd-protocol tests
+        run: cargo test --locked --manifest-path crates/rd-protocol/Cargo.toml
+      - name: relay tests
+        run: cargo test --locked --manifest-path relay/Cargo.toml
+      - name: relay debug build (for e2e)
+        run: cargo build --locked --manifest-path relay/Cargo.toml
+      - uses: actions/upload-artifact@v4
+        with:
+          name: relay-debug-linux
+          path: relay/target/debug/relay
+          if-no-files-found: error
+          retention-days: 3
+
+  node:
+    name: node · web + static + e2e
+    runs-on: ubuntu-latest
+    needs: rust
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - uses: actions/download-artifact@v4
+        with:
+          name: relay-debug-linux
+          path: relay/target/debug
+      - run: chmod +x relay/target/debug/relay
+      - name: web unit tests
+        run: node --test "clients/web/tests/*.test.mjs"
+      - name: iOS shell static checks (not a compile)
+        run: node clients/ios/scripts/check-static.mjs
+      - name: Android static checks (phone/core sources)
+        run: node agents/android/scripts/check_phone_static.mjs
+      - name: e2e (real relay binary + node clients)
+        run: node tests/e2e/run.mjs
+
+  pc-agent:
+    name: windows · pc agent
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: agents/pc -> target
+      - name: pc agent unit tests
+        run: cargo test --locked --manifest-path agents/pc/Cargo.toml --lib
+
+  docker:
+    name: docker · compose config + image build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: compose file is valid
+        run: docker compose config -q
+      - name: build relay image
+        run: docker build -f deploy/docker/relay.Dockerfile -t rd-relay:ci .
+      - name: image smoke (healthz + PWA index)
+        run: |
+          docker run -d --name rd-relay-ci -p 127.0.0.1:27183:27183 rd-relay:ci
+          for i in $(seq 1 30); do
+            if curl -fsS http://127.0.0.1:27183/healthz >/dev/null 2>&1; then break; fi
+            sleep 1
+          done
+          curl -fsS http://127.0.0.1:27183/healthz
+          curl -fsS http://127.0.0.1:27183/ | grep -q 'pairCode'
+          docker rm -f rd-relay-ci

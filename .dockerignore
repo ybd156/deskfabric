@@ -1,0 +1,18 @@
+# Build context for deploy/docker/relay.Dockerfile (repository root).
+.git
+.github
+.agent-teams
+**/target
+relay/target
+data
+build-tmp
+*.log
+.env
+.env.*
+experiments
+docs
+deploy
+clients/ios
+agents
+tests
+node_modules
