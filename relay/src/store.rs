@@ -30,7 +30,7 @@ CREATE TABLE IF NOT EXISTS devices (
 CREATE TABLE IF NOT EXISTS controllers (
   controller_id TEXT PRIMARY KEY,
   name          TEXT NOT NULL,
-  platform      TEXT NOT NULL CHECK (platform IN ('web','ios','windows','android')),
+  platform      TEXT NOT NULL CHECK (platform IN ('web','ios','windows','android','android_tv')),
   token_hash    TEXT NOT NULL UNIQUE,
   created_at    INTEGER NOT NULL,
   last_seen_at  INTEGER,
@@ -223,6 +223,35 @@ impl Store {
         }
 
         conn.execute_batch(SCHEMA)?;
+        // Older databases were created when the controllers CHECK constraint
+        // did not include `android_tv`. SQLite cannot ALTER a CHECK constraint,
+        // so rebuild that one table in place when needed (no FKs reference it).
+        let controllers_sql: String = conn.query_row(
+            "SELECT sql FROM sqlite_master WHERE type='table' AND name='controllers'",
+            [],
+            |r| r.get(0),
+        )?;
+        if !controllers_sql.contains("android_tv") {
+            conn.execute_batch(
+                "PRAGMA foreign_keys=OFF;
+                 BEGIN IMMEDIATE;
+                 ALTER TABLE controllers RENAME TO controllers_legacy;
+                 CREATE TABLE controllers (
+                   controller_id TEXT PRIMARY KEY,
+                   name          TEXT NOT NULL,
+                   platform      TEXT NOT NULL CHECK (platform IN ('web','ios','windows','android','android_tv')),
+                   token_hash    TEXT NOT NULL UNIQUE,
+                   created_at    INTEGER NOT NULL,
+                   last_seen_at  INTEGER,
+                   revoked_at    INTEGER
+                 );
+                 INSERT INTO controllers (controller_id, name, platform, token_hash, created_at, last_seen_at, revoked_at)
+                   SELECT controller_id, name, platform, token_hash, created_at, last_seen_at, revoked_at FROM controllers_legacy;
+                 DROP TABLE controllers_legacy;
+                 COMMIT;
+                 PRAGMA foreign_keys=ON;",
+            )?;
+        }
         Ok(Store {
             conn: Mutex::new(conn),
             clock,
@@ -697,5 +726,54 @@ impl Store {
             )
             .unwrap_or(0);
         a + b
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Arc;
+
+    #[test]
+    fn migrates_legacy_controllers_check_for_android_tv_and_preserves_rows() {
+        let path = std::env::temp_dir().join(format!("relay-mig-{}.db", util::random_id("t")));
+        {
+            let conn = Connection::open(&path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE controllers (
+                   controller_id TEXT PRIMARY KEY,
+                   name          TEXT NOT NULL,
+                   platform      TEXT NOT NULL CHECK (platform IN ('web','ios','windows','android')),
+                   token_hash    TEXT NOT NULL UNIQUE,
+                   created_at    INTEGER NOT NULL,
+                   last_seen_at  INTEGER,
+                   revoked_at    INTEGER
+                 );
+                 INSERT INTO controllers (controller_id, name, platform, token_hash, created_at)
+                   VALUES ('ctl_old', 'Old Web', 'web', 'legacy-hash', 1);",
+            )
+            .unwrap();
+        }
+        let p = path.to_str().unwrap().to_string();
+        let store = Store::open_with_clock(&p, Arc::new(|| 0)).expect("open should migrate");
+        let conn = store.conn.lock().unwrap();
+        let sql: String = conn
+            .query_row(
+                "SELECT sql FROM sqlite_master WHERE type='table' AND name='controllers'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(sql.contains("android_tv"), "migrated schema: {sql}");
+        let name: String = conn
+            .query_row(
+                "SELECT name FROM controllers WHERE controller_id='ctl_old'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(name, "Old Web");
+        drop(conn);
+        let _ = std::fs::remove_file(path);
     }
 }

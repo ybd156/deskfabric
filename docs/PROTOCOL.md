@@ -80,12 +80,12 @@ WS 错误帧（文本帧，非致命时连接保持）：
 | 角色 | 身份 | 凭据 | 说明 |
 |---|---|---|---|
 | host | `device_id` | `device_token`（`register` 时颁发） | Windows PC（`windows`）、Android 手机（`android_phone`）、Android TV/Google TV（`android_tv`） |
-| controller | `controller_id` | `controller_token`（`pair/claim` 时颁发） | PWA（`web`）/ iOS WKWebView 壳（`ios`）/ 未来 `windows`、`android` |
+| controller | `controller_id` | `controller_token`（`pair/claim` 时颁发） | PWA/网页（`web`）/ iOS 原生（`ios`）/ Windows 原生（`windows`）/ Android 手机原生（`android`）/ Android TV 原生（`android_tv`） |
 | relay | — | — | 配对、鉴权、会话授权、消息/帧路由、静态托管；不解析 JPEG 内容 |
 
 `platform` 枚举：
 - host `platform`：`windows` | `android_phone` | `android_tv`
-- controller `client.platform`：`web` | `ios` | `windows` | `android`
+- controller `client.platform`：`web` | `ios` | `windows` | `android` | `android_tv`
 
 **信任关系**：controller 通过 6 位配对码获得对某一 host 的配对（`pairings` 记录）。只有已配对的 controller 能向该 host 发起会话。无配对 → `FORBIDDEN`。
 
@@ -136,7 +136,7 @@ WS 错误帧（文本帧，非致命时连接保持）：
 |---|---|
 | `code` | `^[0-9]{6}$` |
 | `controller.name` | 1..64 字符 |
-| `controller.platform` | `web` \| `ios` \| `windows` \| `android` |
+| `controller.platform` | `web` \| `ios` \| `windows` \| `android` \| `android_tv` |
 
 200：
 ```json
@@ -693,3 +693,4 @@ STREAMING --session.closed/断线--> IDLE 或 DISCONNECTED(自动重连退避)
 | 2026-12-23 | v1.1（勘误，实现前裁定，`proto` 仍为 1） | §7 帧头 `jpeg_bytes` 由 u16 改 **u32 BE（偏移 20..23）**，取消 `reserved` 字段（原约束 1..524264 与 u16 上限 65535 自相矛盾，>65535 字节的合法帧无法编码）；头长仍 24 字节；Golden vector 与 §13 正反例同步更新。裁定人 architect，提出人 relay-dev（t14）。 |
 | 2026-12-23 | v1.1（澄清，无线上格式变化，`proto` 仍为 1） | §11.3 明确「非 root 采集就绪」= `MediaProjection` 已授权；`AccessibilityService` 未启用时仍可 `active="nonroot"`（仅观看，`capabilities.input.*` 为空/`none`）。§6.2 映射表：TV/手机非 root 的 D-pad 按 API 31+ `GLOBAL_ACTION_DPAD_*` / API 28–30 节点启发式（不得声明 `Dpad*`）；`network_adb` 为预留枚举，MVP 不上报。同步 ARCHITECTURE §5.4/§5.5 与 §10 R5/R9。裁定人 architect（t3 + t5 反证）。 |
 | 2026-12-23 | v1.2（澄清，无线上格式变化，`proto` 仍为 1；QA t12 E2E 实测提出） | ① **AWAIT_HELLO 判定顺序**：首条帧先按信封解析——非文本/文本 > 64 KiB/信封合法但 `type != "hello"` → `4001`；信封非法（如 `{}` 缺 `type`）→ `4003`（§2.2、§5.1、§10.1、§11.1）。② **WS `error.ref` 可选**：仅当触发消息带 `id` 且 relay 解析出时回填；信封非法、控制消息超长、帧错误提示等可省略；`error` 顶层 `id` 可选（MVP relay 不发），客户端 MUST 容忍缺失（§2.4）。③ **转发语义**：relay 转发 JSON 消息时重新序列化并补 `ts`（relay 毫秒）与 `session_id`，`payload` 不变；转发后字节长度可不同于入站，接收方按解析后字段断言（§2.2、§2.4）。④ **> 1 MiB 帧**：relay 拒绝并关闭，该消息 MUST NOT 被转发/处理；客户端通常见 close `1009`，底层无法发 close 帧时表现为连接重置（`1006`），两者均合规（参考实现：WS 读上限 4 MiB + relay 自判 >1 MiB → 优雅 close `1009`、关闭前 drain ≤500 ms；恰好 1 MiB 仍为 `FRAME_TOO_LARGE`+`4009`）（§2.2、§7、§10.1）。⑤ 复核：`INVALID_FRAME` 的 `retryable` 在 §7 第 5 条与 §10.2 均为 `true`，无矛盾（QA 旧笔记误记，已撤销）。裁定人 architect，提出人 qa（t12）。 |
+| 2026-12-23 | v1.3（扩展枚举，向后兼容，`proto` 仍为 1；原生 TV 控制端需要） | controller `client.platform` / `pair/claim controller.platform` 增加 `android_tv`；host 侧不变（`windows`/`android_phone`/`android_tv`）。relay 的 REST 与 WS 校验同步接受 `android_tv`；旧 SQLite 库启动时重建 `controllers` 表以扩展 CHECK 约束并保留原数据。裁定人 lead，提出人用户（四端原生互相控制需求）。 |

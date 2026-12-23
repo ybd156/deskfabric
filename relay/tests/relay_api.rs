@@ -2069,3 +2069,57 @@ async fn sustained_input_rate_limit_resets_when_bucket_refills() {
     }
     let _ = sid;
 }
+
+#[tokio::test]
+async fn android_tv_controller_platform_is_accepted_and_can_say_hello() {
+    let s = TestServer::start(Config::for_tests()).await;
+    let (host_id, host_token) = register(&s, "Living Room PC", "windows", "10.9.4.1").await;
+    let auth = format!("Bearer {host_token}");
+    let r = http(
+        s.addr,
+        "POST",
+        "/api/v1/pairing/codes",
+        &[("authorization", &auth)],
+        None,
+    )
+    .await;
+    assert_eq!(r.status, 201, "{}", r.body);
+    let code = r.json()["code"].as_str().unwrap().to_string();
+    let r = http(
+        s.addr,
+        "POST",
+        "/api/v1/pairing/claim",
+        &[("x-forwarded-for", "10.9.4.2")],
+        Some(&json!({
+            "code": code,
+            "controller": {"name": "客厅电视", "platform": "android_tv"}
+        })),
+    )
+    .await;
+    assert_eq!(r.status, 200, "{}", r.body);
+    let j = r.json();
+    assert!(s
+        .audit("pair_code_claim_ok")
+        .iter()
+        .any(|e| e.detail["controller_platform"] == "android_tv"));
+    let cid = j["controller_id"].as_str().unwrap().to_string();
+    let ctok = j["controller_token"].as_str().unwrap().to_string();
+
+    let mut ws = Ws::connect(s.addr, &[]).await.unwrap();
+    ws.send_json(&hello_ctrl(&cid, &ctok, "android_tv", "客厅电视"))
+        .await;
+    let ok = ws.expect("hello.ok").await;
+    assert_eq!(ok["payload"]["role"], "controller");
+    assert!(s
+        .audit("ws_auth_ok")
+        .iter()
+        .any(|e| e.detail["platform"] == "android_tv"));
+
+    // The stored platform must match the registered one.
+    let mut bad = Ws::connect(s.addr, &[]).await.unwrap();
+    bad.send_json(&hello_ctrl(&cid, &ctok, "android", "客厅电视"))
+        .await;
+    let err = bad.expect_error("AUTH_FAILED").await;
+    assert_eq!(err["payload"]["code"], "AUTH_FAILED");
+    let _ = host_id;
+}

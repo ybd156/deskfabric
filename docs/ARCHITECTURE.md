@@ -324,7 +324,7 @@ CREATE TABLE devices (                -- host 设备
 CREATE TABLE controllers (
   controller_id  TEXT PRIMARY KEY,    -- ctl_<16hex>
   name           TEXT NOT NULL,
-  platform       TEXT NOT NULL CHECK (platform IN ('web','ios','windows','android')),
+  platform       TEXT NOT NULL CHECK (platform IN ('web','ios','windows','android','android_tv')),
   token_hash     TEXT NOT NULL,
   created_at     INTEGER NOT NULL,
   last_seen_at   INTEGER,
@@ -476,7 +476,8 @@ macOS/Xcode 编译 WKWebView 壳与 iOS 真机；Android 真机 MediaProjection/
 |---|---|---|
 | ADR-001 | 技术栈：Rust（relay / PC Agent / 共享协议）、Kotlin（Android）、PWA+WKWebView（iOS 控制端） | [ADR-001-stack.md](ADR-001-stack.md) |
 | ADR-002 | 公网接入：Cloudflare Tunnel（MVP 默认）与 P2P 边界；relay 绑 127.0.0.1:27183；WebRTC P2P 列 post-MVP | [ADR-002-public-access-cloudflare-tunnel.md](ADR-002-public-access-cloudflare-tunnel.md) |
+| ADR-003 | 四端原生客户端（Windows/Android 手机/Android TV/iOS）与双角色互控；iOS 仅 controller；controller 平台新增 `android_tv` | [ADR-003-native-clients.md](ADR-003-native-clients.md) |
 | 架构基线 v1 | 本文 | ARCHITECTURE.md |
 | 协议冻结 v1 | 消息、帧、状态机、错误码 | PROTOCOL.md |
 | 安全基线 v1 | 威胁模型与验收清单 | SECURITY.md |
-| 后续 ADR（post-MVP，未建） | ADR-003 WebRTC/P2P 数据面；ADR-004 端到端加密；ADR-005 文件/剪贴板/音频；ADR-006 iOS 原生控制器 | [ROADMAP.md](ROADMAP.md) |
+| 后续 ADR（post-MVP，未建） | ADR-004 WebRTC/P2P 数据面；ADR-005 端到端加密；ADR-006 文件/剪贴板/音频 | [ROADMAP.md](ROADMAP.md) |

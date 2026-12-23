@@ -332,7 +332,7 @@ async fn authenticate_hello(
         ),
         Role::Controller => matches!(
             client_platform.as_str(),
-            "web" | "ios" | "windows" | "android"
+            "web" | "ios" | "windows" | "android" | "android_tv"
         ),
     };
     if !name_ok || !platform_enum_ok {

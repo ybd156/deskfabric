@@ -629,11 +629,11 @@ async fn claim(
         );
     };
     let platform = match ctrl.get("platform").and_then(|v| v.as_str()) {
-        Some(p) if matches!(p, "web" | "ios" | "windows" | "android") => p.to_string(),
+        Some(p) if matches!(p, "web" | "ios" | "windows" | "android" | "android_tv") => p.to_string(),
         _ => {
             return err_response(
                 ErrorCode::InvalidRequest,
-                "controller.platform must be web|ios|windows|android",
+                "controller.platform must be web|ios|windows|android|android_tv",
             )
         }
     };
