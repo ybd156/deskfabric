@@ -436,7 +436,7 @@ relay 仅在**活动会话**内转发 host 的二进制帧给对应 controller�
 | 20 | 4 | `jpeg_bytes` | u32 BE | 必须等于二进制消息总长 − 24；`4..524264`（即 `max_frame_bytes(524288) − 24`；无独立 reserved 字段，偏移 20..23 全部属于本字段） |
 
 **校验规则（relay 与 controller 双向执行）**
-1. 长度 ∈ [25, 524288]；`length == 24 + jpeg_bytes`；`jpeg_bytes ∈ [4, 524264]`；否则 `INVALID_FRAME`。
+1. 长度 ∈ [28, 524288]（24 字节头 + 至少 4 字节 JPEG）；`length == 24 + jpeg_bytes`；`jpeg_bytes ∈ [4, 524264]`；否则 `INVALID_FRAME`。
 2. `magic/version/flags 保留位(==0)` 合法。
 3. `width,height ∈ [1,7680]`；`jpeg_bytes ≥ 4`；`data[24]==0xFF && data[25]==0xD8`；`data[last-1]==0xFF && data[last]==0xD9`。
 4. 帧数 `seq` 允许跳号（relay 可能丢帧）；controller 以最大 `seq` 统计丢帧 `drop = (seq - last_seq - 1)`。
