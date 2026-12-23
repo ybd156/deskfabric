@@ -29,6 +29,14 @@ const INPUT_OVER_LIMIT_CLOSE_MS: u64 = 5_000;
 const STREAM_CONFIGURE_PER_SEC: u32 = 5;
 const MODE_SET_MIN_INTERVAL_MS: u64 = 2_000;
 
+/// tungstenite-level read ceiling. Deliberately ABOVE the protocol's 1 MiB
+/// transport hard limit (`WS_MESSAGE_LIMIT_BYTES`): when tungstenite aborts a read
+/// with `MessageTooLong` the stream is left in a failed state and the close frame
+/// can no longer be written (the peer observes a TCP reset instead of 1009).
+/// Oversized messages are therefore received intact and closed gracefully in the
+/// reader loop with close `1009 MESSAGE_TOO_BIG` (docs/PROTOCOL.md §2/§7.6).
+const WS_READ_HARD_LIMIT_BYTES: usize = 4 * 1024 * 1024;
+
 pub async fn ws_handler(
     ws: WebSocketUpgrade,
     State(state): State<Arc<AppState>>,
@@ -51,8 +59,8 @@ pub async fn ws_handler(
         );
         return err_response(ErrorCode::Forbidden, "origin not allowed");
     }
-    ws.max_message_size(WS_MESSAGE_LIMIT_BYTES)
-        .max_frame_size(WS_MESSAGE_LIMIT_BYTES)
+    ws.max_message_size(WS_READ_HARD_LIMIT_BYTES)
+        .max_frame_size(WS_READ_HARD_LIMIT_BYTES)
         .on_upgrade(move |socket| async move { handle_socket(socket, state, ip).await })
 }
 
@@ -128,6 +136,14 @@ impl TokenBucket {
         } else {
             (false, full)
         }
+    }
+
+    /// Whether the bucket has refilled to its full burst capacity at `now`
+    /// (without consuming a token). Used to detect that a sustained over-limit
+    /// period has ended because the client stopped sending.
+    fn is_full(&self, now: u64) -> bool {
+        let elapsed = now.saturating_sub(self.last_ms) as f64 / 1000.0;
+        (self.tokens + elapsed * self.rate) >= self.burst - 1e-9
     }
 }
 
@@ -634,13 +650,22 @@ async fn handle_socket(socket: WebSocket, state: Arc<AppState>, ip: String) {
     loop {
         let now = state.now_ms();
         let deadline = last_inbound + hb_timeout;
-        let wait_ms = deadline.saturating_sub(now).max(1);
+        // Wake also at the sustained-input-overflow deadline so a client that
+        // floods past 5 s is closed with 4004 even if it then falls silent
+        // (docs/PROTOCOL.md §5.6). `rate_due` records which deadline fired.
+        let rate_deadline = rate.input_over_since.map(|s| s + INPUT_OVER_LIMIT_CLOSE_MS);
+        let rate_due = matches!(rate_deadline, Some(r) if r < deadline);
+        let wait_until = match rate_deadline {
+            Some(r) if r < deadline => r,
+            _ => deadline,
+        };
+        let wait_ms = wait_until.saturating_sub(now).max(1);
         let next = match timeout(Duration::from_millis(wait_ms), stream.next()).await {
             Ok(Some(Ok(m))) => m,
             Ok(Some(Err(e))) => {
-                // tungstenite returns `Capacity(MessageTooLong)` for a message above
-                // `max_message_size` and does NOT queue a close frame itself; the protocol
-                // requires the transport layer to reject with 1009 (docs/PROTOCOL.md §3.2).
+                // Fallback for messages above `WS_READ_HARD_LIMIT_BYTES`: tungstenite
+                // returns `Capacity(MessageTooLong)` and does NOT queue a close frame
+                // itself; the protocol requires close 1009 (docs/PROTOCOL.md §2/§7.6).
                 if e.to_string().contains("Message too long") {
                     outbox.close(close_code::MESSAGE_TOO_BIG, "MESSAGE_TOO_BIG");
                     close_queued = true;
@@ -649,6 +674,32 @@ async fn handle_socket(socket: WebSocket, state: Arc<AppState>, ip: String) {
             }
             Ok(None) => break,
             Err(_) => {
+                if rate_due {
+                    let now = state.now_ms();
+                    if let Some(since) = rate.input_over_since {
+                        if rate.input.is_full(now) {
+                            // The bucket refilled: the client stopped exceeding the
+                            // rate, so the sustained over-limit period has ended.
+                            rate.input_over_since = None;
+                        } else if now.saturating_sub(since) >= INPUT_OVER_LIMIT_CLOSE_MS {
+                            let sid = state
+                                .hub
+                                .session_by_identity(&conn.identity)
+                                .map(|s| s.id.clone());
+                            let mut detail = json!({"sustained": true});
+                            if let Some(sid) = &sid {
+                                detail["session_id"] = json!(sid);
+                            }
+                            audit_rate_limit(&state, &conn, "input", detail);
+                            outbox.close(close_code::RATE_LIMITED, "RATE_LIMITED");
+                            close_queued = true;
+                            break;
+                        }
+                    }
+                    // Either the virtual deadline has not been reached yet or the
+                    // over-limit period ended: recompute deadlines and keep waiting.
+                    continue;
+                }
                 hub::send_error(
                     &conn,
                     ErrorCode::HeartbeatTimeout,
@@ -664,6 +715,13 @@ async fn handle_socket(socket: WebSocket, state: Arc<AppState>, ip: String) {
 
         match next {
             Message::Text(t) => {
+                // Transport hard limit (> 1 MiB): graceful close 1009 while the socket
+                // is still healthy so the close frame is actually delivered.
+                if t.len() > WS_MESSAGE_LIMIT_BYTES {
+                    outbox.close(close_code::MESSAGE_TOO_BIG, "MESSAGE_TOO_BIG");
+                    close_queued = true;
+                    break;
+                }
                 let text = t.to_string();
                 if text.len() > state.config.max_control_bytes {
                     large_count += 1;
@@ -705,6 +763,12 @@ async fn handle_socket(socket: WebSocket, state: Arc<AppState>, ip: String) {
                 }
             }
             Message::Binary(b) => {
+                // Transport hard limit (> 1 MiB): graceful close 1009 (see above).
+                if b.len() > WS_MESSAGE_LIMIT_BYTES {
+                    outbox.close(close_code::MESSAGE_TOO_BIG, "MESSAGE_TOO_BIG");
+                    close_queued = true;
+                    break;
+                }
                 let bytes = b.to_vec();
                 if conn.role == Role::Controller {
                     audit_forbidden(&state, &conn, "binary_frame", json!({"role": "controller"}));
@@ -805,6 +869,18 @@ async fn handle_socket(socket: WebSocket, state: Arc<AppState>, ip: String) {
     if timeout(Duration::from_secs(2), &mut writer).await.is_err() {
         writer.abort();
     }
+    // Drain whatever the peer had already sent before the socket is dropped:
+    // closing a TCP socket with unread data makes the kernel send RST, which can
+    // hide our close frame (e.g. 4004 / 1009) and surface as 1006 on the peer.
+    let _ = timeout(Duration::from_millis(500), async {
+        while let Some(item) = stream.next().await {
+            match item {
+                Ok(Message::Close(_)) | Err(_) => break,
+                Ok(_) => continue,
+            }
+        }
+    })
+    .await;
 }
 
 /// Handle one post-hello text envelope. Returns `Some((close_code, reason))` when the

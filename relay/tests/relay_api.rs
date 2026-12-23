@@ -228,6 +228,13 @@ impl Ws {
             .expect("ws send binary");
     }
 
+    async fn send_text(&mut self, t: &str) {
+        self.stream
+            .send(Message::Text(t.to_string().into()))
+            .await
+            .expect("ws send text");
+    }
+
     async fn recv(&mut self, ms: u64) -> Inbound {
         let deadline = Duration::from_millis(ms);
         loop {
@@ -1873,4 +1880,170 @@ fn binary_exits_nonzero_on_port_conflict_and_bad_db() {
         stderr.contains("cannot open database"),
         "stderr missing db error: {stderr}"
     );
+}
+
+// ---------------------------------------------------------------------------
+// WS: transport hard limit (> 1 MiB) and quiet sustained rate-limit close
+// ---------------------------------------------------------------------------
+
+/// Messages above the 1 MiB transport limit must be rejected by the relay itself
+/// (after the WS library has read the message in full), so the peer receives a
+/// graceful close 1009 instead of a TCP reset. The oversize message is never
+/// parsed, audited as a frame, or forwarded.
+#[tokio::test]
+async fn oversize_ws_message_closes_1009_gracefully() {
+    let s = TestServer::start(Config::for_tests()).await;
+
+    // binary > 1 MiB from a host
+    let p = paired(&s, "10.9.0.1").await;
+    let mut host = ws_host(&s, &p).await;
+    let mut big = build_frame(1, T0, 1280, 720, &[0xFF, 0xD8, 0xFF, 0xD9]);
+    big.resize(1024 * 1024 + 1, 0);
+    host.send_bin(&big).await;
+    let reason = host.expect_close(close_code::MESSAGE_TOO_BIG).await;
+    assert_eq!(reason, "MESSAGE_TOO_BIG");
+    assert!(
+        !s.audit("invalid_frame").iter().any(|e| e.detail["error"]
+            .as_str()
+            .map(|x| x.contains("too large") || x.contains("exceeds"))
+            .unwrap_or(false)),
+        "oversize transport message must not be parsed as a frame"
+    );
+
+    // text > 1 MiB from a second host (never parsed as a control message)
+    let (dev2, tok2) = register(&s, "Host Big Text", "windows", "10.9.0.2").await;
+    let mut host2 = Ws::connect(s.addr, &[]).await.unwrap();
+    host2
+        .send_json(&hello_host(&dev2, &tok2, "windows", "Host Big Text"))
+        .await;
+    host2.expect("hello.ok").await;
+    let huge_text = "x".repeat(1024 * 1024 + 1);
+    host2.send_text(&huge_text).await;
+    let reason = host2.expect_close(close_code::MESSAGE_TOO_BIG).await;
+    assert_eq!(reason, "MESSAGE_TOO_BIG");
+}
+
+/// Exactly 1 MiB is still inside the transport limit; the relay parses it as a
+/// frame and answers FRAME_TOO_LARGE + close 4009 (protocol boundary).
+#[tokio::test]
+async fn one_mib_exact_binary_is_frame_too_large_4009() {
+    let s = TestServer::start(Config::for_tests()).await;
+    let p = paired(&s, "10.9.1.1").await;
+    let mut host = ws_host(&s, &p).await;
+    let mut exact = build_frame(1, T0, 1280, 720, &[0xFF, 0xD8, 0xFF, 0xD9]);
+    exact.resize(1024 * 1024, 0);
+    host.send_bin(&exact).await;
+    host.expect_error("FRAME_TOO_LARGE").await;
+    host.expect_close(close_code::FRAME_TOO_LARGE).await;
+}
+
+/// Sustained input overflow closes the connection with 4004 even when the client
+/// stops sending after crossing the 5 s mark (the relay's timer fires on its own).
+#[tokio::test]
+async fn sustained_input_rate_limit_closes_quiet_controller_after_5s() {
+    let s = TestServer::start(Config::for_tests()).await;
+    let p = paired(&s, "10.9.2.1").await;
+    let mut host = ws_host(&s, &p).await;
+    let mut ctrl = ws_ctrl(&s, &p).await;
+    let sid = open_session(&s, &p, &mut host, &mut ctrl).await;
+    let action = json!({"kind": "pointer.move", "x": 0.5, "y": 0.5});
+    let input = |i: u32| {
+        json!({"type": "input", "id": format!("q-{i}"), "session_id": sid, "payload": {"action": action}})
+    };
+
+    // Exhaust the burst (120 tokens) and one over-limit message at T0.
+    for i in 0..121u32 {
+        ctrl.send_json(&input(i)).await;
+    }
+    // Let the relay observe the burst at T0 before the virtual clock moves.
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    // Keep overflowing at ~100 msg/s (bucket refills 60/s): 20 inputs per 200 ms
+    // for 4.8 s of virtual time.
+    let mut n = 121u32;
+    for _ in 0..24 {
+        s.advance(200);
+        for _ in 0..20 {
+            let _ = ctrl.try_send_json(&input(n)).await;
+            n += 1;
+        }
+        tokio::time::sleep(Duration::from_millis(3)).await;
+    }
+    // Stop sending, let the relay drain, then jump just past the 5 s mark.
+    // The bucket is far from full, so the timer must close with 4004.
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    s.advance(250);
+
+    let mut closed = false;
+    loop {
+        match ctrl.recv(2000).await {
+            Inbound::Json(v) if v["type"] == "error" && v["payload"]["code"] == "RATE_LIMITED" => {
+                continue
+            }
+            Inbound::Json(v) => panic!("unexpected frame while waiting for close: {v}"),
+            Inbound::Binary(_) => continue,
+            Inbound::Closed(Some((code, _))) => {
+                assert_eq!(code, close_code::RATE_LIMITED, "expected close 4004");
+                closed = true;
+                break;
+            }
+            Inbound::Closed(None) => panic!("closed without a close frame"),
+            Inbound::Timeout => break,
+        }
+    }
+    assert!(
+        closed,
+        "quiet controller over the sustained input limit must be closed with 4004"
+    );
+    assert!(s
+        .audit("rate_limit")
+        .iter()
+        .any(|x| x.detail["scope"] == "input"
+            && x.detail["sustained"] == true
+            && x.detail["session_id"] == sid));
+}
+
+/// If the token bucket has refilled to full by the time the 5 s timer fires, the
+/// over-limit period ends and the connection stays open.
+#[tokio::test]
+async fn sustained_input_rate_limit_resets_when_bucket_refills() {
+    let s = TestServer::start(Config::for_tests()).await;
+    let p = paired(&s, "10.9.3.1").await;
+    let mut host = ws_host(&s, &p).await;
+    let mut ctrl = ws_ctrl(&s, &p).await;
+    let sid = open_session(&s, &p, &mut host, &mut ctrl).await;
+    let action = json!({"kind": "pointer.move", "x": 0.5, "y": 0.5});
+    for i in 0..121u32 {
+        ctrl.send_json(&json!({
+            "type": "input", "id": format!("r-{i}"), "session_id": sid,
+            "payload": {"action": action}
+        }))
+        .await;
+    }
+    // The 121st message is over the limit; the bucket is empty at T0.
+    loop {
+        match ctrl.recv(1000).await {
+            Inbound::Json(v) if v["payload"]["code"] == "RATE_LIMITED" => break,
+            Inbound::Json(v) => panic!("unexpected frame: {v}"),
+            Inbound::Closed(c) => panic!("closed unexpectedly: {c:?}"),
+            Inbound::Binary(_) => continue,
+            Inbound::Timeout => panic!("expected RATE_LIMITED"),
+        }
+    }
+    // Jump past the 5 s mark: the bucket has refilled to full → no close.
+    s.advance(5_100);
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    // The connection is still alive: a ping is answered with pong.
+    ctrl.send_json(&json!({"type": "ping", "id": "p-after"}))
+        .await;
+    loop {
+        match ctrl.recv(1000).await {
+            Inbound::Json(v) if v["type"] == "pong" => break,
+            Inbound::Json(v) if v["type"] == "input" => continue,
+            Inbound::Json(v) => panic!("unexpected frame after refill: {v}"),
+            Inbound::Binary(_) => continue,
+            Inbound::Closed(c) => panic!("connection closed after bucket refilled: {c:?}"),
+            Inbound::Timeout => panic!("timed out waiting for pong"),
+        }
+    }
+    let _ = sid;
 }
