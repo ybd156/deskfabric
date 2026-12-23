@@ -1,0 +1,680 @@
+# PROTOCOL.md — 远程桌面 MVP 协议规范（v1，冻结）
+
+> 状态：**FROZEN v1**（2026-12-23，t1）。任何实现方（relay / PC Agent / Android core / phone / TV / PWA / iOS 壳）
+> 必须按本文实现；修改协议需经架构师（architect）书面变更并升 `proto` 版本。
+> 相关文档：[ARCHITECTURE.md](ARCHITECTURE.md) · [SECURITY.md](SECURITY.md) · [ADR-001-stack.md](ADR-001-stack.md)
+
+---
+
+## 1. 总则与版本
+
+| 项 | 值 |
+|---|---|
+| 协议版本号 `proto` | `1` |
+| 编码 | 所有文本帧 UTF-8 JSON（无 BOM）；二进制帧见 §7 |
+| 命名风格 | JSON 字段 `snake_case`；枚举值 `snake_case`；消息 `type` 使用 `点分小写` |
+| ID 格式 | `dev_[0-9a-f]{16}`（host 设备）、`ctl_[0-9a-f]{16}`（controller）、`ses_[0-9a-f]{16}`（会话） |
+| Token 格式 | `rdt_[A-Za-z0-9_-]{43}`（32 字节 CSPRNG 的 base64url 无填充） |
+| 配对码 | 6 位十进制数字字符串，允许前导 0，`^[0-9]{6}$` |
+
+**兼容性规则**
+1. 接收方 MUST 忽略未知字段；未知 `type` → 回复 `error{code:"UNSUPPORTED_TYPE"}`（非致命，丢弃该消息）。
+2. 缺失必填字段或字段类型错误 → `error{code:"INVALID_REQUEST"}`（非致命；`payload.ref` = 原消息 `id`）。
+3. `proto != 1` 的 `hello` → 关闭连接，WS close `4005`，先发 `error{code:"UNSUPPORTED_VERSION"}`。
+4. 协议演进：新增可选字段 / 新增 `type` 不升版本；破坏性变更必须 `proto=2` 并在 `hello.ok.proto` 协商。
+
+---
+
+## 2. 传输层
+
+### 2.1 HTTP(S)
+
+| 项 | 值 |
+|---|---|
+| 默认本地地址 | `http://127.0.0.1:8787`（WSS 部署见 SECURITY §4；端口由 `RELAY_PORT` 配置） |
+| 静态资源 | `GET /`、`/assets/*` → `clients/web/` 下的 PWA（relay 托管） |
+| 健康检查 | `GET /healthz`（见 §4.1） |
+| REST 前缀 | `/api/v1/`，`Content-Type: application/json`，错误体见 §2.4 |
+| 鉴权 | `Authorization: Bearer <rdt_...>`（host token 或 controller token） |
+
+### 2.2 WebSocket
+
+| 项 | 值 |
+|---|---|
+| 端点 | `GET /ws`（升级 WebSocket；不携带 token 查询参数） |
+| 握手 | 连接建立后客户端 MUST 在 **5 000 ms** 内发送第一条文本帧 `hello`（§5.1）；否则 relay 发 `error{code:"AUTH_REQUIRED"}` 并 close `4001` |
+| Origin 校验 | 浏览器发起的 WS 必须同源或命中 `RELAY_ALLOWED_ORIGINS`，否则 HTTP 403（见 SECURITY §4） |
+| 文本帧上限 | 64 KiB（`65536` 字节，UTF-8）。超出 → `error{code:"PAYLOAD_TOO_LARGE"}`，丢弃该帧，不断开 |
+| 二进制帧上限 | 512 KiB（`524288` 字节，含 24 字节头）。超出 → `error{code:"FRAME_TOO_LARGE"}` 并 close `4009` |
+| 传输层硬上限 | relay 的 WS 库单消息上限设为 `1048576` 字节（1 MiB）；超过由传输层 close `1009` |
+| 连接角色 | `host`（PC / Android 手机 / Android TV）或 `controller`（PWA / iOS 壳 / 未来桌面端） |
+| 同一身份重复连接 | 新连接顶掉旧连接：旧连接 close `4011 DEVICE_REPLACED`（同一 `device_id` 的 host，或同一 `controller_id` 的 controller） |
+
+### 2.3 连接内消息顺序
+
+- 同一 WS 连接内消息按发送顺序处理；relay MUST 保证 `session.opened` 先于该会话的任何二进制帧送达 controller。
+- 同一会话内的 `input`／`stream.*`／`mode.*` 按到达顺序转发。
+
+### 2.4 REST 错误体与 WS 错误帧
+
+REST 错误（HTTP 4xx/5xx）：
+```json
+{"error": {"code": "PAIR_CODE_INVALID", "message": "pairing code is incorrect", "retryable": false}}
+```
+WS 错误帧（文本帧，非致命时连接保持）：
+```json
+{"type": "error", "id": "e-17", "payload": {"code": "INVALID_ACTION", "message": "x out of range", "retryable": false, "ref": "in-42"}}
+```
+- `ref`（可选）：触发本错误的消息 `id`。
+- 致命错误：发送 `error` 后按 §10 的 WS close code 关闭连接。
+
+---
+
+## 3. 角色与身份
+
+| 角色 | 身份 | 凭据 | 说明 |
+|---|---|---|---|
+| host | `device_id` | `device_token`（`register` 时颁发） | Windows PC（`windows`）、Android 手机（`android_phone`）、Android TV/Google TV（`android_tv`） |
+| controller | `controller_id` | `controller_token`（`pair/claim` 时颁发） | PWA（`web`）/ iOS WKWebView 壳（`ios`）/ 未来 `windows`、`android` |
+| relay | — | — | 配对、鉴权、会话授权、消息/帧路由、静态托管；不解析 JPEG 内容 |
+
+`platform` 枚举：
+- host `platform`：`windows` | `android_phone` | `android_tv`
+- controller `client.platform`：`web` | `ios` | `windows` | `android`
+
+**信任关系**：controller 通过 6 位配对码获得对某一 host 的配对（`pairings` 记录）。只有已配对的 controller 能向该 host 发起会话。无配对 → `FORBIDDEN`。
+
+---
+
+## 4. REST API（`/api/v1`）
+
+### 4.1 `GET /healthz`
+200：
+```json
+{"status": "ok", "proto": 1, "time": 1798000000000, "devices_online": 2}
+```
+
+### 4.2 `POST /api/v1/devices/register` — host 注册
+请求头：`X-Enroll-Secret: <RELAY_ENROLL_SECRET>`（仅当 relay 配置了该环境变量时必填）。
+```json
+{"name": "客厅电视", "platform": "android_tv", "client_version": "0.1.0"}
+```
+| 字段 | 类型 | 约束 |
+|---|---|---|
+| `name` | string | 1..64 字符，去除首尾空白，禁止控制字符 |
+| `platform` | enum | `windows` \| `android_phone` \| `android_tv` |
+| `client_version` | string | 可选，0..32 字符 |
+
+201：
+```json
+{"device_id": "dev_3f9a1c02b7d4e615", "device_token": "rdt_...", "proto": 1, "server_time": 1798000000000}
+```
+错误：`INVALID_REQUEST`(400)、`FORBIDDEN`(403，enroll secret 错误/缺失)、`RATE_LIMITED`(429，默认 5 次/分钟/IP)。每次调用创建新设备；host 必须持久化 token 并在后续复用。
+
+### 4.3 `POST /api/v1/devices/token/rotate` — 轮换 host token
+鉴权：host token。body `{}`。200：`{"device_id":"dev_...","device_token":"rdt_<新>"}`。
+旧 token 立即失效；旧 token 建立的 WS 连接被 close `4002`。
+
+### 4.4 `POST /api/v1/pairing/codes` — host 生成 6 位配对码
+鉴权：host token。body `{}`。201：
+```json
+{"code": "042917", "expires_at": 1798000300000, "ttl_s": 300}
+```
+规则：CSPRNG 均匀生成 `000000`–`999999`；TTL **300 s**；同一设备创建新码会立即作废该设备此前未使用的码；创建限速 1 次/5 s、10 次/小时/设备（超限 `RATE_LIMITED` 429）。同一配对码只允许 **5** 次错误尝试（第 6 次起 `PAIR_ATTEMPTS_EXCEEDED` 429，该码作废）。
+
+### 4.5 `POST /api/v1/pairing/claim` — controller 用配对码领取 controller 凭据
+无需鉴权（持有配对码即证明）。
+```json
+{"code": "042917", "controller": {"name": "iPhone 15", "platform": "ios"}}
+```
+| 字段 | 约束 |
+|---|---|
+| `code` | `^[0-9]{6}$` |
+| `controller.name` | 1..64 字符 |
+| `controller.platform` | `web` \| `ios` \| `windows` \| `android` |
+
+200：
+```json
+{
+  "controller_id": "ctl_8b2d4e6f0a1c3e57",
+  "controller_token": "rdt_...",
+  "host": {"device_id": "dev_3f9a1c02b7d4e615", "name": "客厅电视", "platform": "android_tv"},
+  "proto": 1
+}
+```
+错误：`PAIR_CODE_INVALID`(400)、`PAIR_CODE_EXPIRED`(410)、`PAIR_CODE_USED`(409)、`PAIR_ATTEMPTS_EXCEEDED`(429)、`RATE_LIMITED`(429，默认 10 次/分钟/IP)。
+成功即消耗配对码（单次使用），写入 pairing（host ↔ controller）。重复领取同一码 → `PAIR_CODE_USED`。
+
+### 4.6 配对管理
+
+| 方法/路径 | 鉴权 | 说明 | 成功响应 |
+|---|---|---|---|
+| `GET /api/v1/host/pairings` | host token | 已配对 controller 列表 | 200 `{"controllers":[{"controller_id","name","platform","paired_at","online"}]}` |
+| `GET /api/v1/controller/pairings` | controller token | 已配对 host 列表 | 200 `{"hosts":[{"device_id","name","platform","paired_at","online"}]}` |
+| `DELETE /api/v1/host/pairings/{controller_id}` | host token | host 撤销某 controller | 204 |
+| `DELETE /api/v1/controller/pairings/{device_id}` | controller token | controller 解除与某 host 的配对 | 204 |
+
+- `online` 为 relay 当前 WS 在线状态（host 在线 / controller 在线）。
+- 撤销配对立即生效：该 controller 与该 host 的任何 PENDING/ACTIVE 会话被关闭（`session.closed{reason:"rejected", detail:"unpaired"}`），后续 `session.request` 返回 `FORBIDDEN`。
+- 不存在 → `NOT_FOUND`(404)。
+
+---
+
+## 5. WebSocket 消息
+
+### 5.1 握手
+
+**客户端 → relay：`hello`**（第一条消息，5 s 内）
+```json
+{
+  "type": "hello",
+  "id": "h-1",
+  "payload": {
+    "proto": 1,
+    "role": "controller",
+    "controller_id": "ctl_8b2d4e6f0a1c3e57",
+    "token": "rdt_...",
+    "client": {"name": "iPhone 15", "platform": "ios", "version": "0.1.0"}
+  }
+}
+```
+（host 的 `hello` 把 `controller_id` 换成 `device_id`（其已注册设备 ID），不带 `controller_id`。）
+| 字段 | 适用角色 | 约束 |
+|---|---|---|
+| `proto` | 两者 | 必填，整数，必须为 `1` |
+| `role` | 两者 | `host` \| `controller` |
+| `device_id` | host | 必填，与 token 绑定的设备一致 |
+| `controller_id` | controller | 必填，与 token 绑定的 controller 一致 |
+| `token` | 两者 | host token 或 controller token（禁止放 URL） |
+| `client` | 两者 | `{name, platform, version?}`；host 的 `platform` 必须是其注册时的值，controller 为 §3 的 controller 枚举；不一致 → `AUTH_FAILED` |
+
+**relay → 客户端：`hello.ok`**
+```json
+{
+  "type": "hello.ok",
+  "id": "h-1",
+  "payload": {
+    "proto": 1,
+    "role": "host",
+    "device_id": "dev_3f9a1c02b7d4e615",
+    "server_time": 1798000000000,
+    "limits": {
+      "hello_timeout_ms": 5000,
+      "heartbeat_interval_ms": 10000,
+      "heartbeat_timeout_ms": 30000,
+      "invite_timeout_ms": 30000,
+      "max_control_bytes": 65536,
+      "max_frame_bytes": 524288,
+      "max_input_msg_per_sec": 60
+    }
+  }
+}
+```
+controller 的 `hello.ok` 用 `controller_id` 代替 `device_id`。
+
+### 5.2 消息信封（所有 JSON 文本帧）
+
+| 字段 | 类型 | 必填 | 说明 |
+|---|---|---|---|
+| `type` | string | 是 | 消息类型（§5.3 目录） |
+| `id` | string | 否 | 1..32 字符，连接内唯一，用于关联 `error.payload.ref` |
+| `session_id` | string | 会话态消息必填 | `ses_...`；仅 §5.3 中标注「会话态」的消息携带 |
+| `ts` | int | 否 | 发送方时钟，Unix 毫秒 |
+| `payload` | object | 是（缺省视作 `{}`） | 负载，见各消息定义 |
+
+发送方 MUST 包含 `payload`（可为 `{}`）；接收方可把缺失的 `payload` 视作 `{}`。
+
+### 5.3 消息目录（冻结）
+
+方向记号：`C→R` controller→relay，`H→R` host→relay，`R→C` / `R→H` relay→客户端。
+「转发」表示 relay 不改写负载、仅校验后投递给对端。
+
+| `type` | 方向 | 会话态 | 说明 |
+|---|---|---|---|
+| `hello` / `hello.ok` | C/H→R / R→C/H | 否 | 握手（§5.1） |
+| `ping` / `pong` | 任意→R / R→任意 | 否 | 应用层心跳/RTT（§8） |
+| `error` | 任意方向 | 否 | 错误帧（§2.4、§10） |
+| `session.request` | C→R | 否 | 请求会话 |
+| `session.invite` | R→H | 是 | 有 controller 请求连接本 host |
+| `session.accept` | H→R | 是 | host 接受 |
+| `session.reject` | H→R | 是 | host 拒绝 |
+| `session.opened` | R→C、R→H | 是 | 会话进入 ACTIVE |
+| `session.close` | C/H→R | 是 | 主动关闭 |
+| `session.closed` | R→C、R→H | 是 | 会话已结束（含原因） |
+| `input` | C→R→H（转发） | 是 | 输入动作（白名单 §6） |
+| `mode.get` | C→R→H（转发） | 是 | 查询 host 后端模式 |
+| `mode.set` | C→R→H（转发） | 是 | 请求切换 `auto`/`root`/`nonroot` |
+| `mode.state` | H→R→C（转发） | 是 | host 后端模式与能力状态（host 可主动推送） |
+| `stream.configure` | C→R→H（转发） | 是 | 请求帧率/分辨率/质量 |
+| `stream.state` | H→R→C（转发） | 是 | host 实际流参数（host 可主动推送） |
+
+> 未来扩展（非 MVP，勿实现）：`clipboard.*`、`file.*`、`audio.*`、`input.gamepad`。
+
+### 5.4 会话消息详细定义
+
+#### `session.request`（C→R）
+```json
+{"type": "session.request", "id": "c-1", "payload": {"host_device_id": "dev_3f9a1c02b7d4e615", "stream": {"preset": "balanced"}}}
+```
+| 字段 | 约束 |
+|---|---|
+| `host_device_id` | 必填，必须与 caller 已配对（否则 `error FORBIDDEN`） |
+| `stream.preset` | 可选，`low` \| `balanced` \| `high`，缺省 `balanced` |
+
+relay 行为：
+- 创建 `session_id`，状态 `PENDING`，向 host 发 `session.invite`。
+- 拒绝条件（对 caller 发 `error`，不创建会话）：未配对 → `FORBIDDEN`；host 不在线 → `HOST_OFFLINE`（`retryable:true`）；host 已有 PENDING/ACTIVE 会话 → `SESSION_BUSY`；该 controller 连接已有 PENDING/ACTIVE 会话 → `SESSION_BUSY`。
+
+#### `session.invite`（R→H）
+```json
+{"type": "session.invite", "session_id": "ses_0a1b2c3d4e5f6071",
+ "payload": {"controller": {"controller_id": "ctl_...", "name": "iPhone 15", "platform": "ios"},
+             "requested": {"preset": "balanced"}}}
+```
+host 必须在 **30 000 ms** 内回复 `session.accept` 或 `session.reject`；超时由 relay 关闭会话（`session.closed{reason:"timeout"}`）。
+
+#### `session.accept`（H→R）
+```json
+{"type": "session.accept", "session_id": "ses_...",
+ "payload": {"capabilities": {"...": "见 §5.5"}, "stream": {"preset": "balanced", "fps": 12, "long_edge": 960, "quality": 65}}}
+```
+- `capabilities` 必填（§5.5）；`stream` 必填（host 实际生效参数，已按 §9 钳制）。
+- host 发送 `session.accept` 后即可开始发送二进制帧（顺序保证见 §2.3）。
+- 若 host 无任何可用采集后端（`capabilities.backend.active == "none"` 或 `capabilities.capture.backend == "none"`），MUST 改发 `session.reject{reason:"unsupported"}`。
+
+#### `session.reject`（H→R）
+```json
+{"type": "session.reject", "session_id": "ses_...", "payload": {"reason": "user_denied", "detail": "用户在主屏拒绝"}}
+```
+`reason` 枚举：`user_denied` \| `busy` \| `unsupported`；`detail` 可选（≤128 字符）。
+
+#### `session.opened`（R→C、R→H）
+发往 controller：
+```json
+{"type": "session.opened", "session_id": "ses_...",
+ "payload": {"host": {"device_id": "dev_...", "name": "客厅电视", "platform": "android_tv"},
+             "controller": {"controller_id": "ctl_...", "name": "iPhone 15", "platform": "ios"},
+             "capabilities": {"...": "§5.5"},
+             "stream": {"preset": "balanced", "fps": 12, "long_edge": 960, "quality": 65, "actual_fps": 0, "frame_seq": 0, "dropped": 0, "adaptive": "none"},
+             "limits": {"max_frame_bytes": 524288, "max_stream_fps": 20, "max_input_msg_per_sec": 60}}}
+```
+（发往 host 时同样包含 `host`、`controller`、`capabilities`、`stream`。）
+
+#### `session.close`（C 或 H → R）与 `session.closed`（R→C、R→H）
+```json
+{"type": "session.close", "session_id": "ses_...", "payload": {"reason": "user_closed"}}
+{"type": "session.closed", "session_id": "ses_...", "payload": {"reason": "user_closed", "detail": null}}
+```
+`session.closed.reason` 枚举（冻结）：
+| reason | 触发 |
+|---|---|
+| `user_closed` | 任一侧发 `session.close` |
+| `rejected` | host 拒绝（`detail` = `user_denied`\|`busy`\|`unsupported`），或配对被撤销（`detail:"unpaired"`） |
+| `timeout` | host 30 s 未响应 invite |
+| `host_disconnected` | host WS 断开 |
+| `controller_disconnected` | controller WS 断开 |
+| `backend_lost` | host 采集后端在会话中失效（host 先发 `mode.state`，再 `session.close{reason:"backend_lost"}`） |
+| `relay_shutdown` | relay 关闭（配合 WS close 4014） |
+| `protocol_error` | 协议违规 |
+
+会话关闭后：`session_id` 作废；host MUST 停止发送该会话帧；relay 拒绝任何引用旧 `session_id` 的消息（`error SESSION_NOT_FOUND`）。**MVP 不支持会话恢复**：重连后 controller 重新 `session.request`。
+
+### 5.5 `capabilities` 对象（冻结）
+
+```json
+{
+  "backend": {
+    "requested": "auto",
+    "active": "nonroot",
+    "root_available": false,
+    "fallback_reason": null,
+    "remote_switch_allowed": true
+  },
+  "capture": {
+    "backend": "media_projection",
+    "max_fps": 15,
+    "max_long_edge": 1280,
+    "secure_content_black": true
+  },
+  "input": {
+    "pointer": ["click", "scroll", "drag"],
+    "keys": ["DpadUp", "DpadDown", "DpadLeft", "DpadRight", "DpadCenter", "Back", "Home", "Menu", "Enter"],
+    "key_injection": "accessibility_nodes",
+    "text": "accessibility"
+  }
+}
+```
+| 字段 | 枚举 / 说明 |
+|---|---|
+| `backend.requested` | `auto` \| `root` \| `nonroot`（控制器请求的意图） |
+| `backend.active` | `root` \| `nonroot` \| `none`（实际生效后端；`none` = 无可用后端） |
+| `backend.root_available` | bool，`su` 可用且返回 uid 0 |
+| `backend.fallback_reason` | `null` \| `root_not_granted` \| `root_unsupported` \| `root_command_failed` \| `nonroot_permission_missing` \| `policy_disabled` |
+| `backend.remote_switch_allowed` | bool，host 是否允许 controller 通过 `mode.set` 切换后端 |
+| `capture.backend` | `media_projection` \| `root_screencap` \| `gdi` \| `dxgi` \| `none` |
+| `capture.max_fps` / `capture.max_long_edge` | host 可提供的上限（int） |
+| `capture.secure_content_black` | bool，存在 FLAG_SECURE/DRM 黑屏边界时为 `true`（提示 UI） |
+| `input.pointer` | 支持的动作子集，元素 ∈ `move`\|`click`\|`down`\|`up`\|`scroll`\|`drag` |
+| `input.keys` | 支持的 `key.code` 列表（§6.2）；空数组 = 不支持命名键 |
+| `input.key_injection` | `sendinput` \| `root_input` \| `accessibility_nodes` \| `network_adb` \| `none` |
+| `input.text` | `sendinput` \| `root_input` \| `accessibility` \| `none` |
+
+controller MUST 以 `capabilities` 决定展示哪些控件；发送 host 不支持的动作时，host 回 `error UNSUPPORTED_ACTION`。
+
+### 5.6 输入消息 `input`（C→R→H 转发）
+
+```json
+{"type": "input", "id": "in-42", "session_id": "ses_...",
+ "payload": {"action": {"kind": "pointer.click", "x": 0.5123, "y": 0.4410, "button": "left", "count": 1}}}
+```
+- 坐标系：归一化 `[0,1]`，原点是**被采集画面**（host 主屏/当前采集区域）左上角；host 映射为 `px = floor(x * width)`，`py = floor(y * height)`，并钳制到 `[0, width-1]` / `[0, height-1]`。
+- 数值必须是有限数（禁止 NaN/Infinity）；坐标建议保留 4 位小数。
+- relay 做结构校验 + 范围校验（§6），不合法 → 不转发，向 sender 回 `error INVALID_ACTION`（`ref`=消息 `id`）；host MUST 再校验一次（纵深防御）。
+- host 执行失败/不支持 → 向 controller 回 `error`：`code` ∈ `UNSUPPORTED_ACTION` \| `INVALID_ACTION` \| `ACTION_FAILED`，`ref` = 原 `input.id`（由 relay 转发 host 的 `error` 给该会话的 controller）。
+- 限速：每会话 ≤ **60 条/秒**，突发 120（令牌桶，relay 执行）；超限 → `error RATE_LIMITED`（非致命，丢弃），持续超限 5 s → close `4004`。
+
+---
+
+## 6. 输入动作白名单（`input.payload.action`）
+
+### 6.1 动作表
+
+| `kind` | 字段 | 约束 | 说明 |
+|---|---|---|---|
+| `pointer.move` | `x`, `y` | `[0,1]` | 悬停/移动（仅 `pointer` 含 `move` 的 host；手机/TV 通常不支持） |
+| `pointer.click` | `x`, `y`, `button?="left"`, `count?=1` | `button` ∈ `left`\|`right`\|`middle`（TV/手机仅 `left`）；`count` ∈ `{1,2}` | 点击/双击 |
+| `pointer.down` | `x`, `y`, `button?="left"` | 同 `button` | 按下（配合 `pointer.move`/`pointer.up` 实现拖拽） |
+| `pointer.up` | `x`, `y`, `button?="left"` | 同 `button` | 抬起 |
+| `pointer.scroll` | `x`, `y`, `delta_x?=0`, `delta_y` | `delta_x`,`delta_y` 整数 `[-20,20]`，不同时为 0；`delta_y>0` = 向下 | 单位 `notch`（1 notch ≈ 一格滚轮） |
+| `pointer.drag` | `from_x`, `from_y`, `to_x`, `to_y`, `duration_ms?=300` | 坐标 `[0,1]`；`duration_ms` 整数 `[50,3000]` | 手势拖拽 |
+| `key` | `code`, `action?="press"`, `modifiers?=[]` | `code` ∈ §6.2；`action` ∈ `press`\|`down`\|`up`；`modifiers` ⊆ `MODIFIER_CODES`，≤4 个 | 命名键/方向键/组合键 |
+| `text` | `text` | 1..1024 Unicode 标量，UTF-8 ≤ 4096 字节；允许 `\n`、`\t` 与可打印字符，禁止其他 C0/C1 控制字符 | 文本提交 |
+
+未列出的 `kind` 或缺失必填字段 → `INVALID_ACTION`。未知多余字段忽略。`pointer.click` 等 `button` 在无右键能力的 host 上发 `right` → host 回 `UNSUPPORTED_ACTION`。
+
+### 6.2 键码枚举（`key.code`，冻结）
+
+```
+Enter, Escape, Tab, Backspace, Delete, Insert, Home, End, PageUp, PageDown,
+ArrowUp, ArrowDown, ArrowLeft, ArrowRight,
+DpadUp, DpadDown, DpadLeft, DpadRight, DpadCenter, Back, Menu,
+Space, F1, F2, F3, F4, F5, F6, F7, F8, F9, F10, F11, F12
+```
+`MODIFIER_CODES`（仅用于 `modifiers`）：`ShiftLeft, ShiftRight, ControlLeft, ControlRight, AltLeft, AltRight, MetaLeft, MetaRight`。
+
+**跨平台映射表（host MUST 按此映射）**
+
+| 协议 `code` | Windows (SendInput) | Android root (`input keyevent`) | Android 非 root / TV |
+|---|---|---|---|
+| `DpadUp/Down/Left/Right` | 方向键 VK_UP/DOWN/LEFT/RIGHT | `KEYCODE_DPAD_UP/DOWN/LEFT/RIGHT` | 见 ARCHITECTURE §5.4（`network_adb` → 同名 keycode；`accessibility_nodes` → 方向焦点启发式） |
+| `DpadCenter` / `Enter` | VK_RETURN | `KEYCODE_DPAD_CENTER` / `KEYCODE_ENTER` | 无障碍节点点击 / `KEYCODE_DPAD_CENTER` |
+| `Back` / `Escape` | VK_ESCAPE | `KEYCODE_BACK` / `KEYCODE_ESCAPE` | `GLOBAL_ACTION_BACK` / `KEYCODE_BACK` |
+| `Home` | VK_HOME | `KEYCODE_HOME` | `GLOBAL_ACTION_HOME` |
+| `Menu` | VK_APPS | `KEYCODE_MENU` | `KEYCODE_MENU` |
+| `Space`, `Tab`, `Delete`, `Backspace`, `PageUp/Down`, `Arrow*`, `F1..F12`, `Insert`, `End` | 对应 VK | 对应 `KEYCODE_*`（无对应则 `UNSUPPORTED_ACTION`） | 按能力声明 |
+
+- 不可打印字符不通过 `key` 发送，一律走 `text`。
+- `text` 在 Android root 后端仅支持 ASCII 0x20–0x7E（`input text` 限制）；含非 ASCII 时 host 回 `UNSUPPORTED_ACTION` 并建议改用非 root `accessibility` 后端（见 ARCHITECTURE §5 已知边界）。
+
+---
+
+## 7. 二进制帧格式（screen frame，host→relay→controller）
+
+relay 仅在**活动会话**内转发 host 的二进制帧给对应 controller；controller 发送二进制帧 → `error FORBIDDEN` 并 close `4006`。relay 校验帧头合法性（不解析 JPEG 内容），不合法处理见下。
+
+**帧 = 24 字节定长头（大端）+ JPEG 字节流（SOI `FF D8` … EOI `FF D9`）**
+
+| 偏移 | 长度 | 字段 | 类型 | 约束 |
+|---|---|---|---|---|
+| 0 | 2 | `magic` | bytes | 固定 `0x52 0x44`（ASCII `"RD"`） |
+| 2 | 1 | `version` | u8 | 固定 `0x01` |
+| 3 | 1 | `flags` | u8 | bit0 `KEYFRAME`（MJPEG 每帧都是完整帧，MVP 恒置 1）；bit1–7 保留必须为 0 |
+| 4 | 4 | `seq` | u32 BE | 每个**会话**从 1 递增，回绕到 0 后继续（0 也是合法 seq）；`0` 保留给 host 未开始发送（`stream.state.frame_seq`） |
+| 8 | 8 | `capture_ts_ms` | u64 BE | host 采集时刻（Unix 毫秒） |
+| 16 | 2 | `width` | u16 BE | 1..7680 |
+| 18 | 2 | `height` | u16 BE | 1..7680 |
+| 20 | 2 | `jpeg_bytes` | u16 BE | 必须等于二进制消息总长 − 24；1..524264 |
+| 22 | 2 | `reserved` | u16 BE | 固定 0 |
+
+**校验规则（relay 与 controller 双向执行）**
+1. 长度 ∈ [25, 524288]；`length == 24 + jpeg_bytes`；否则 `INVALID_FRAME`。
+2. `magic/version/reserved(==0)/flags 保留位(==0)` 合法。
+3. `width,height ∈ [1,7680]`；`jpeg_bytes ≥ 4`；`data[24]==0xFF && data[25]==0xD8`；`data[last-1]==0xFF && data[last]==0xD9`。
+4. 帧数 `seq` 允许跳号（relay 可能丢帧）；controller 以最大 `seq` 统计丢帧 `drop = (seq - last_seq - 1)`。
+5. relay 处理：不合法帧**丢弃**并发 `error{code:"INVALID_FRAME", retryable:false}`（对 sender 限频 1 条/秒）；同一连接 10 s 内累计 10 个非法帧 → close `4003`。
+6. 超过 512 KiB → `error{code:"FRAME_TOO_LARGE"}` 并 close `4009`（1 MiB 以上由传输层 close `1009`）。
+7. 背压策略：**drop-oldest**。relay 对每个 controller 连接维护有界发送队列（容量 8 帧 / 4 MiB，先到先服务）；队列满时丢弃**队头最旧帧**再入队新帧并计数 `frames_dropped`（仅日志/指标，不逐帧通知）。不缓冲超过上限。
+
+**Golden vector（帧，36 字节）**
+```
+头  : 52 44 01 01 00 00 00 01 00 00 01 A2 A1 26 BC 00 03 C0 02 1C 00 0C 00 00
+载荷: FF D8 FF E0 00 10 4A 46 49 46 FF D9   (12 bytes 伪 JPEG，仅用于结构测试)
+完整: 5244010100000001000001A2A126BC0003C0021C000C0000FFD8FFE000104A464946FFD9
+字段: magic=RD version=1 flags=1(KEYFRAME) seq=1 capture_ts_ms=1798000000000
+      width=960 height=540 jpeg_bytes=12 reserved=0
+```
+（`capture_ts_ms=1798000000000` → `0x000001A2A126BC00`；`960=0x03C0`；`540=0x021C`。）
+
+---
+
+## 8. 心跳、超时与重连
+
+| 参数 | 值 | 执行方 |
+|---|---|---|
+| `hello` 超时 | 5 000 ms | relay（close 4001） |
+| WS Ping 间隔 | 10 000 ms | relay 发 Ping（控制帧），客户端协议栈自动回 Pong |
+| 心跳超时 | 30 000 ms 无任何入站帧（含 Pong/文本/二进制） | relay（close 4012 `HEARTBEAT_TIMEOUT`） |
+| invite 超时 | 30 000 ms | relay（`session.closed{reason:"timeout"}`） |
+| 应用层 `ping`/`pong` | 可选，客户端每 5–15 s 发一次测 hop RTT | 双方；relay 应答 `pong` |
+| controller 重连退避 | 0.5, 1, 2, 4, 8 s，上限 10 s，±20% 抖动；重连后重新 `hello` → `session.request` | controller |
+| host 重连退避 | 同上；重连后重新 `hello` | host |
+| host 离线判定 | WS 断开即离线（`controller/pairings` 的 `online` 随之为 `false`） | relay |
+
+`ping` / `pong` 示例：
+```json
+{"type": "ping", "id": "p-1", "payload": {"echo": 1798000000000}}
+{"type": "pong", "id": "p-1", "payload": {"echo": 1798000000000, "server_time": 1798000000018}}
+```
+RTT(ms) = 收到 `pong` 的本地时间 − `echo`。
+
+---
+
+## 9. 流参数策略（帧率 / 分辨率 / 质量）
+
+| `preset` | `long_edge`（长边像素） | `fps` | `quality`（JPEG，1–100） | 适用 |
+|---|---|---|---|---|
+| `low` | 640 | 8 | 55 | 弱网/移动蜂窝/低端手机 |
+| `balanced`（默认） | 960 | 12 | 65 | 默认 |
+| `high` | 1280 | 15 | 72 | 局域网 PC/TV 大屏 |
+
+- 硬上限（relay 校验 + host 钳制）：`fps ∈ [1, 20]`、`long_edge ∈ [320, 1920]`、`quality ∈ [40, 85]`。
+- 采集短边按原宽高比缩放（向下取整、最小 1）；不放大（源小于目标则用源尺寸）。`width/height` 写入帧头。
+- 多显示器：MVP 只采集 **主显示器/主屏**（PC primary monitor；Android 默认显示）。
+- `stream.configure`（C→H 转发）：
+```json
+{"type": "stream.configure", "session_id": "ses_...", "payload": {"preset": "high", "fps": 15, "long_edge": 1280, "quality": 72}}
+```
+  字段全部可选；给 `preset` 时以预设值覆盖，再应用显式字段，最后按硬上限钳制。host 应用后回 `stream.state`。
+- `stream.state`（H→C 转发），host 在 `session.opened` 后首次以及任何变化时发送（≤1 条/秒）：
+```json
+{"type": "stream.state", "session_id": "ses_...",
+ "payload": {"preset": "balanced", "fps": 12, "long_edge": 960, "quality": 65,
+             "actual_fps": 11.4, "frame_seq": 138, "dropped": 2, "adaptive": "none"}}
+```
+| 字段 | 说明 |
+|---|---|
+| `preset` | 当前生效预设（自定义参数时为 `"custom"`） |
+| `fps` / `long_edge` / `quality` | 生效目标值 |
+| `actual_fps` | host 实测最近 2 s 发送帧率（1 位小数） |
+| `frame_seq` | 最近已发送帧的 `seq` |
+| `dropped` | host 侧因队列满而主动跳过的帧数（累计） |
+| `adaptive` | `none` \| `stepdown`（自适应降级中） |
+
+- **自适应降级（host 侧，自动）**：若最近 3 s 内 `actual_fps < 0.6×fps`，或最近 10 帧平均「采集+编码+发送」耗时 > `1.5 × (1000/fps) ms`，则降一档预设（`high→balanced→low`），`adaptive:"stepdown"` 并推送 `stream.state`；只降不自动升，controller 可显式 `stream.configure` 重置。`low` 仍不达标时继续降 `fps`（8→6→4，不低于 4）。
+- **暂停**：控制器切后台/断开后由心跳超时关闭会话并停止采集；MVP 不提供独立 `stream.pause`。
+
+---
+
+## 10. 错误码总表（冻结）
+
+### 10.1 WS close codes
+
+| code | 名称 | 含义 |
+|---|---|---|
+| 1000 | Normal | 正常关闭 |
+| 1009 | Message Too Big | 超过传输层 1 MiB 硬上限 |
+| 1011 | Internal Error | relay 内部错误 |
+| 4001 | `AUTH_REQUIRED` | 5 s 内未发送 `hello`，或首条消息不是 `hello` |
+| 4002 | `AUTH_FAILED` | token 无效/已轮换/角色或身份不匹配 |
+| 4003 | `PROTOCOL_ERROR` | JSON 非法、信封非法、连续非法帧（10 次/10 s） |
+| 4004 | `RATE_LIMITED` | 持续超速（如 input > 60/s 达 5 s） |
+| 4005 | `UNSUPPORTED_VERSION` | `proto != 1` |
+| 4006 | `FORBIDDEN` | 越权路由（controller 发二进制帧、非会话成员发会话消息等） |
+| 4007 | `SESSION_BUSY` | host 或 controller 已有未结束会话 |
+| 4008 | `HOST_OFFLINE` | 目标 host 不在线 |
+| 4009 | `FRAME_TOO_LARGE` | 二进制帧 > 512 KiB |
+| 4010 | `PAYLOAD_TOO_LARGE` | 控制消息 > 64 KiB（持续/恶意时关闭） |
+| 4011 | `DEVICE_REPLACED` | 同一身份的新连接顶替旧连接 |
+| 4012 | `HEARTBEAT_TIMEOUT` | 30 s 无入站帧 |
+| 4013 | `SESSION_NOT_FOUND` | `session_id` 不存在/已关闭 |
+| 4014 | `SHUTDOWN` | relay 正在关闭 |
+
+### 10.2 错误码（REST `error.code` / WS `error.payload.code`）
+
+| code | HTTP | WS close（致命时） | retryable | 说明 |
+|---|---|---|---|---|
+| `INVALID_REQUEST` | 400 | — | false | 字段缺失/类型错误/JSON 非法 |
+| `UNSUPPORTED_TYPE` | — | — | false | 未知消息 `type`（非致命） |
+| `UNSUPPORTED_VERSION` | 400 | 4005 | false | 协议版本不支持 |
+| `AUTH_REQUIRED` | 401 | 4001 | false | 缺少/未完成鉴权 |
+| `AUTH_FAILED` | 401 | 4002 | false | 凭据无效/已轮换/不匹配 |
+| `FORBIDDEN` | 403 | 4006 | false | 未配对/越权/`remote_switch_allowed=false` 时 `mode.set` |
+| `NOT_FOUND` | 404 | — | false | 资源不存在 |
+| `HOST_OFFLINE` | 409 | 4008 | true | host 不在线 |
+| `SESSION_BUSY` | 409 | 4007 | true | 对方或自己已有未结束会话 |
+| `SESSION_NOT_FOUND` | 404 | 4013 | false | 会话不存在/已关闭 |
+| `PAYLOAD_TOO_LARGE` | 413 | 4010 | false | 控制消息 > 64 KiB |
+| `FRAME_TOO_LARGE` | 413 | 4009 | false | 帧 > 512 KiB |
+| `INVALID_FRAME` | — | 4003（累计） | true | 帧头/JPEG 标记非法（单次非致命） |
+| `INVALID_ACTION` | 400 | — | false | 输入动作字段/范围非法 |
+| `UNSUPPORTED_ACTION` | — | — | false | host 不支持该动作/键码/文本 |
+| `ACTION_FAILED` | — | — | true | host 执行动作失败（后端错误） |
+| `PAIR_CODE_INVALID` | 400 | — | false | 配对码错误（消耗一次尝试） |
+| `PAIR_CODE_EXPIRED` | 410 | — | false | 配对码过期（TTL 300 s） |
+| `PAIR_CODE_USED` | 409 | — | false | 配对码已使用 |
+| `PAIR_ATTEMPTS_EXCEEDED` | 429 | — | false | 配对码错误次数超限（5 次），该码作废 |
+| `RATE_LIMITED` | 429 | 4004 | true | 频率超限 |
+| `DEVICE_REPLACED` | — | 4011 | false | 同身份新连接顶替 |
+| `HEARTBEAT_TIMEOUT` | — | 4012 | true | 心跳超时 |
+| `SHUTDOWN` | — | 4014 | true | relay 关闭 |
+| `INTERNAL` | 500 | 1011 | true | 内部错误 |
+
+WS `error` 帧示例：`{"type":"error","payload":{"code":"RATE_LIMITED","message":"input rate exceeded","retryable":true,"ref":"in-42"}}`。
+`message` 为简短英文/中文可读描述（≤200 字符），客户端 MUST 以 `code` 做逻辑判断，不得解析 `message`。
+
+---
+
+## 11. 状态机（线上可见状态，relay 为权威）
+
+### 11.1 WS 连接（每个连接）
+
+```mermaid
+stateDiagram-v2
+  [*] --> AWAIT_HELLO: TCP/WS 升级成功
+  AWAIT_HELLO --> AUTHENTICATED: hello 校验通过 → hello.ok
+  AWAIT_HELLO --> CLOSED: 5s 超时(4001) / hello 非法(4002/4005/4003)
+  AUTHENTICATED --> AUTHENTICATED: ping/pong · 会话消息
+  AUTHENTICATED --> CLOSED: 正常关闭1000 / 心跳超时4012 / 限流4004 / 协议错4003 / 被顶替4011 / relay 关闭4014
+```
+
+### 11.2 会话（relay 权威；controller 与 host 本地镜像）
+
+```mermaid
+stateDiagram-v2
+  [*] --> PENDING: C session.request → R 创建 + R→H session.invite
+  PENDING --> ACTIVE: H session.accept → R→双方 session.opened
+  PENDING --> CLOSED: H session.reject / 30s timeout / 任一方断线 / 撤销配对
+  ACTIVE --> CLOSED: session.close / 任一方断线 / backend_lost / relay_shutdown
+  CLOSED --> [*]: R→双方 session.closed{reason}
+```
+- 只有 `ACTIVE` 状态转发 `input` / `mode.*` / `stream.*` / 二进制帧。
+- 一条 WS 连接同一时刻最多参与 1 个 PENDING/ACTIVE 会话；一台 host 同时最多 1 个会话（MVP）。
+
+### 11.3 后端模式（host 本地状态，经 `mode.state` 暴露线上）
+
+`requested ∈ {auto, root, nonroot}`，`active ∈ {root, nonroot, none}`：
+
+```mermaid
+stateDiagram-v2
+  [*] --> RESOLVING: 启动 / mode.set / 权限变化
+  RESOLVING --> ROOT: requested=root 且 root 可用
+  RESOLVING --> ROOT: requested=auto 且 root 可用
+  RESOLVING --> NONROOT: requested=nonroot 且 非root 权限就绪
+  RESOLVING --> NONROOT: root 不可用/失败 → 回退非root（fallback_reason）
+  RESOLVING --> NONE: 非root 权限也不可用
+  ROOT --> RESOLVING: 白名单命令连续失败3次 / su 失效
+  NONROOT --> RESOLVING: 权限被系统撤销
+  ROOT --> NONROOT: 回退（fallback_reason=root_command_failed）
+  NONROOT --> NONE: 采集权限丢失
+```
+- `mode.set`（C→H 转发）：`{"type":"mode.set","session_id":"ses_...","payload":{"mode":"root"}}`；`mode ∈ auto|root|nonroot`。
+  - `remote_switch_allowed=false` → relay 或 host 回 `error FORBIDDEN`，附带当前 `mode.state`。
+  - 合法 → host 执行切换，无论成功/回退都回 `mode.state`（这是 `mode.set` 的唯一确认）。
+- `mode.get`（C→H 转发）：`{"type":"mode.get","session_id":"ses_...","payload":{}}` → host 回 `mode.state`。
+- `mode.state`（H→C 转发）：
+```json
+{"type": "mode.state", "session_id": "ses_...",
+ "payload": {"requested": "auto", "active": "nonroot", "root_available": false,
+             "fallback_reason": "root_not_granted", "remote_switch_allowed": true,
+             "since": 1798000000000, "capabilities": {"...": "§5.5"}}}
+```
+- 切换导致 `active == "none"` 时：host 先发 `mode.state`，再发 `session.close{reason:"backend_lost"}`。
+
+### 11.4 controller 客户端视图（参考）
+
+```
+DISCONNECTED → CONNECTING → AUTHENTICATING → IDLE(已选 host)
+IDLE --session.request--> REQUESTING --session.opened--> STREAMING
+REQUESTING --error/session.closed--> IDLE
+STREAMING --session.closed/断线--> IDLE 或 DISCONNECTED(自动重连退避)
+```
+
+---
+
+## 12. 限流与配额（relay 默认值，可由环境变量覆盖）
+
+| 项 | 默认 | 范围 |
+|---|---|---|
+| `register` 每 IP | 5 次/分钟 | 可配 |
+| `pairing/codes` 每设备 | 1 次/5 s，10 次/小时 | 固定下限 |
+| `pairing/claim` 每 IP | 10 次/分钟 | 可配 |
+| 每配对码错误尝试 | 5 次 | 固定 |
+| `input` 每会话 | 60 条/秒，突发 120 | 可配 |
+| `stream.configure` 每会话 | 5 条/秒 | 固定 |
+| `mode.set` 每会话 | 1 条/2 秒 | 固定 |
+| 控制消息大小 | 64 KiB | 固定（协议常量） |
+| 二进制帧大小 | 512 KiB | 固定（协议常量） |
+| relay 每 controller 发送队列 | 8 帧 / 4 MiB，drop-oldest | 固定 |
+| 配对码 TTL | 300 s | 固定（协议常量） |
+
+---
+
+## 13. 一致性测试向量
+
+各语言实现（Rust `crates/rd-protocol`、Kotlin `agents/android/core`、JS `clients/web`）MUST 用以下向量自测编解码：
+1. **帧头**：§7 Golden vector（`52440101...FFD9`）。
+   - 反例（必须拒绝 `INVALID_FRAME`）：`magic` 改 `5245`；`version=02`；`flags=02`；`reserved=0001`；`jpeg_bytes` 与长度不符；缺 `FFD9` 结尾；总长 24（无载荷）。
+2. **JSON 信封**（语义等价，字段顺序无关）：
+   - `{"type":"pointer.click","x":0.5,"y":0.5}` 的 `input.payload.action` 合法；
+   - `x:1.2`、`count:3`、`delta_y:0`（与 `delta_x:0` 同时）、`text` 含 `\u0000` → `INVALID_ACTION`；
+   - `ping` `echo` 原样回显。
+3. **坐标映射**：`x=0.5,y=0.5` 对 960×540 → `(480, 270)`；`x=1.0,y=1.0` → `(959, 539)`。
+4. 实现方应在各自测试目录内置一份上述向量副本（`tests/e2e/vectors/` 由 QA 统一维护为最终真源）。
+
+---
+
+## 变更记录
+
+| 日期 | 版本 | 变更 |
+|---|---|---|
+| 2026-12-23 | v1（冻结） | 初版：REST 配对/注册、WS 握手、会话、输入白名单、24 字节帧头、错误码、心跳、流策略、测试向量 |
