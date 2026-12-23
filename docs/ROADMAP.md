@@ -21,7 +21,7 @@
 | P1 | **WebRTC P2P 数据面（ICE/STUN/TURN）** | **post-MVP 可选**：Tunnel 已解决「relay 可达」，P2P 只对「低延迟/省中转带宽」有收益；双端 CGNAT/对称 NAT 下打洞失败 → TURN 回退（仍走中继）。准入：真机测量显示 relay 延迟/带宽是瓶颈，且已有 ADR-003 设计（信令消息、DataChannel 帧封装、TURN 凭据、安全评审） | ADR-003（待建） |
 | P2 | 端到端加密（relay 只见密文） | 公网部署且不信任 Cloudflare/relay 时 | ADR-004（原 ADR-003 顺延） |
 | P3 | 文件传输 / 剪贴板 / 音频 | 需求确认后排期 | ADR-005 |
-| P4 | iOS 原生控制器（Swift 客户端替代 WKWebView 壳） | PWA 体验受限时 | ADR-006 |
+| P4 | ~~iOS 原生控制器（Swift 客户端替代 WKWebView 壳）~~ | **已完成（v0.6.0，ADR-003）**：iOS SwiftUI 原生控制端取代 WKWebView 壳；同时交付 Android 手机/TV 原生控制端与 PC `rd-pc-client` egui GUI | ADR-003 |
 | P5 | 多 controller 同控、会话恢复/断点续传、录制回放 | 运营需求 | — |
 | P6 | 账号体系 / 多租户 / 审计导出 | 多人部署 | — |
 | P7 | Android TV `network_adb` 输入增强、多显示器采集 | 平台能力补齐 | — |

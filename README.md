@@ -3,7 +3,9 @@
 跨平台远程桌面 MVP：**iOS 作为控制端**，远程观看并控制 **Android 手机、Android TV / Google TV 与 Windows PC**；
 PC 与 Android 手机互控；PC / Android 手机可控制 TV。Android 手机与 Android TV 支持 **root / 非 root 双后端**并可切换（`auto` / `root` / `nonroot`，失败自动回退）。所有连接经 **中继（relay，默认端口 27183）** 转发，协议 v1 已冻结；公网/跨网通过 **Cloudflare Tunnel**（`cloudflared` 反向隧道，免公网 IP/端口映射，非 P2P）暴露 relay，见 [docs/DEPLOY.md](docs/DEPLOY.md) 与 [ADR-002](docs/ADR-002-public-access-cloudflare-tunnel.md)。
 
-> 文档状态：**基线冻结 v1 + 整合交付（2026-12-23）**。本 README 的命令均已在本机实测（Windows 10/11 + Node 24 + Rust 1.100）；未在本机实测的项（Android 真机、iOS 编译、Docker 镜像构建、Cloudflare named tunnel）在对应位置明确标注。
+**四端原生客户端（2026-12-23 晚）**：除 PWA 外，iOS、Android 手机、Android TV、Windows PC 均提供原生控制端——iOS SwiftUI、Android Kotlin（core/phone/tv）、Windows Rust + egui（`rd-pc-client`，同时可作本机被控端）。设计见 [ADR-003](docs/ADR-003-native-clients.md)。
+
+> 文档状态：**v0.6.0 · 四端原生客户端（2026-12-23）**。本 README 的命令均已在本机实测（Windows 10/11 + Node 24 + Rust 1.100）；未在本机实测的项（Android 真机、iOS 真机、Docker 镜像构建、Cloudflare named tunnel）在对应位置明确标注。
 
 ---
 
@@ -11,20 +13,20 @@ PC 与 Android 手机互控；PC / Android 手机可控制 TV。Android 手机�
 
 | # | 约束 |
 |---|---|
-| 1 | **iOS 只做控制端**：第三方 iOS App 无法被远程控制，因此不提供 iOS host；iOS 端以 PWA + WKWebView 壳实现控制端 |
+| 1 | **iOS 只做控制端**：第三方 iOS App 无法被远程控制，因此不提供 iOS host；iOS 控制端为原生 SwiftUI App（`clients/ios`，替代旧 WKWebView 壳），PWA 仍可在 Safari 使用 |
 | 2 | **TV host 仅 Android TV / Google TV**；Tizen（三星）、webOS（LG）等非 Android TV 不在范围 |
 | 3 | **PC host 仅 Windows 10 / 11**（不支持 macOS / Linux） |
 | 4 | **MVP 只走中继（relay）**：双端 CGNAT 下纯 P2P 不可行；公网接入用 Cloudflare Tunnel（反向隧道，不是 P2P；relay 仍是唯一数据面）；WebRTC/P2P 列入路线图（post-MVP） |
 | 5 | **root 后端只执行白名单命令**（`screencap`/`input`/`wm size`/`id`）；root 失败回退非 root；非 root = `MediaProjection` + `AccessibilityService` |
-| 6 | 非回环网络必须 `https://` + `wss://`（iOS WKWebView 的 ATS 要求 TLS）；`ws://` 仅限 `localhost` 开发。公网用 Cloudflare Tunnel（或自托管 Caddy/Nginx 反代，SECURITY §4.2） |
+| 6 | 非回环网络必须 `https://` + `wss://`（iOS ATS 要求 TLS，Debug 下允许本机/局域网 http）；`ws://` 仅限本机开发。公网用 Cloudflare Tunnel（或自托管 Caddy/Nginx 反代，SECURITY §4.2） |
 
 ## 2. 控制矩阵（MVP 范围）
 
 | controller ↓ / host → | Windows PC | Android 手机 | Android TV / Google TV |
 |---|---|---|---|
-| iOS（PWA / WKWebView 壳） | ✅ | ✅ | ✅ |
-| PC（浏览器 PWA） | — | ✅ | ✅ |
-| Android 手机（浏览器 PWA） | ✅（互控） | — | ✅ |
+| iOS（原生 SwiftUI / PWA） | ✅ | ✅ | ✅ |
+| PC（原生 rd-pc-client / 浏览器 PWA） | — | ✅ | ✅ |
+| Android 手机（原生 / 浏览器 PWA） | ✅（互控） | — | ✅ |
 | Android TV | ❌ | ❌ | — |
 
 **非目标**：音频、文件传输、剪贴板、iOS host、公网 P2P/WebRTC 直连（post-MVP，见 [docs/ROADMAP.md](docs/ROADMAP.md)）、多显示器、多 controller 同控、会话恢复、录制、账号体系、MVP 内端到端加密（见 [docs/SECURITY.md](docs/SECURITY.md) §11）。
@@ -32,7 +34,7 @@ PC 与 Android 手机互控；PC / Android 手机可控制 TV。Android 手机�
 ## 3. 架构一图流
 
 ```
-   controller (PWA / iOS WKWebView 壳 / 浏览器)
+   controller (iOS SwiftUI · Android 原生 · PC rd-pc-client · PWA/浏览器)
         │  HTTPS(REST 配对) + WSS(/ws：JSON 控制 + 二进制 JPEG 帧)
         ▼
    [公网默认] Cloudflare 边缘（HTTPS/WSS，https://<tunnel-host>）⇄ cloudflared 反向隧道（出站，本机）→ 127.0.0.1:27183
@@ -48,8 +50,9 @@ PC 与 Android 手机互控；PC / Android 手机可控制 TV。Android 手机�
 - 角色、模块边界、后端抽象（root/非 root 状态机）、目录结构：[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)
 - 协议 v1（REST/WS 消息、24 字节帧头、错误码、流参数、测试向量）：[docs/PROTOCOL.md](docs/PROTOCOL.md)
 - 安全模型与安全验收清单：[docs/SECURITY.md](docs/SECURITY.md)
-- 技术栈 ADR（Rust / Kotlin / PWA+WKWebView；不使用 Python）：[docs/ADR-001-stack.md](docs/ADR-001-stack.md)
+- 技术栈 ADR（Rust / Kotlin / SwiftUI / PWA；不使用 Python）：[docs/ADR-001-stack.md](docs/ADR-001-stack.md)
 - 公网接入 ADR（Cloudflare Tunnel vs 自托管反代；P2P 边界）：[docs/ADR-002-public-access-cloudflare-tunnel.md](docs/ADR-002-public-access-cloudflare-tunnel.md)
+- 原生客户端 ADR（四端原生控制端、统一协议层、PWA 保留）：[docs/ADR-003-native-clients.md](docs/ADR-003-native-clients.md)
 
 ## 4. 目录结构
 
@@ -57,17 +60,18 @@ PC 与 Android 手机互控；PC / Android 手机可控制 TV。Android 手机�
 relay/                  Rust 中继服务（设备注册、配对、会话、转发、静态托管 PWA）
 crates/rd-protocol/     共享 Rust 协议库（relay 与 PC Agent 共用）
 clients/web/            PWA 控制端（零构建 vanilla JS/CSS，含 node --test 测试）
-clients/ios/            SwiftUI WKWebView 壳 + Xcode 工程（无 macOS 不编译，标注）
-agents/pc/              Windows PC Agent（Rust）
+clients/ios/            iOS 原生 SwiftUI 控制端（XcodeGen 工程 + 单测量测 + check-static）
+agents/pc/              Windows PC Agent + rd-pc-client egui GUI（本机被控 + 远程控制）
 agents/android/core/    Android 共享核心库（Kotlin：协议客户端、RootBackend、NonRootBackend、BackendManager）
-agents/android/phone/   Android 手机 Agent App
-agents/android/tv/      Android TV Agent App（Leanback）
+agents/android/core/controller/  Android 原生控制端核心（ControllerClient / Rest / 凭据 / 输入限流）
+agents/android/phone/   Android 手机 Agent App + 原生控制界面（ControllerActivity）
+agents/android/tv/      Android TV Agent App（Leanback）+ TV 控制界面（control/TvControlActivity）
 tests/e2e/              回环端到端与安全验收测试
 experiments/            spike 最小实验（不进入发布构建）
 scripts/                一键启动与验证：start-relay.ps1|sh · demo.ps1 · verify.ps1|sh
 deploy/cloudflared/     公网接入：config.yml（named ingress，占位符）· relay.env.example · start/stop-tunnel.ps1|sh · smoke/（stub + WS echo + smoke.ps1）
 deploy/docker/          relay 容器镜像 Dockerfile（docker-compose.yml 在仓库根）
-.github/workflows/      CI：ci.yml（rust / node+e2e / windows pc agent / docker）
+.github/workflows/      CI：ci.yml（rust / node+e2e / windows pc agent / docker）· native-build.yml（Android APK / iOS 模拟器构建+单测 / Windows release）
 docs/                   架构 / 协议 / 安全 / ADR / spikes / 测试报告 / 部署
 docs/spikes/            ios.md · android.md · pc.md · tv.md · rust.md
 ```

@@ -212,7 +212,8 @@ D:\AItool\gradle-8.14.6\bin\gradle.bat -p C:\Users\Z\AppData\Local\Temp\rd-andro
 1. **E2E-07 配对码过期**（SKIP）：relay 固定 TTL 300 s 且无可注入测试开关，无法实测 410 `PAIR_CODE_EXPIRED`；仅 relay 单测覆盖。
 2. **Android 手机 Agent 真机行为**（MediaProjection 授权与像素采集、AccessibilityService 手势/文本/节点、真实 `su` 与 SELinux、前台服务保活、Keystore 加密存储、真实 WS 重连）：无真机/模拟器/Instrumentation 运行，未验证；仅 JVM 单测（78 + 18 项）与假 host 协议层用例（E2E-23）通过。
 3. **Android TV Agent 真机行为**（MediaProjection 采集、API 31+ `performGlobalAction` D-pad、API 28–30 焦点回退、Leanback 焦点 UI、`su` 白名单）：无真机/模拟器，未验证；仅 JVM 单测（29 项）与假 host 协议层用例（E2E-23）通过。
-4. **iOS 控制端**（仅控制端）：本机无 macOS/Xcode，`clients/ios` 的 SwiftUI WKWebView 壳**未编译、未运行**，仅 15/15 静态检查通过；无 iOS 设备/模拟器。协议层与 Web/PWA 客户端共用部分已由 Web 单测与 relay E2E 间接覆盖。
+4. **iOS 控制端**（仅控制端）：已改为原生 SwiftUI 控制端（`clients/ios`，v0.6.0）。本机无 macOS/Xcode，编译与单测由 GitHub Actions `native-build.yml` 的 iOS job（macOS 模拟器）验证；本机仅 `node clients/ios/scripts/check-static.mjs` 静态检查（13/13）。无 iOS 真机运行；协议层（Wire / FrameCodec / InputAction / ControllerClient 状态机）由 Swift 单测覆盖，同一协议已被 relay E2E 与 PWA 用例间接验证。
+   - 补充：Android（core 125 / phone 35 / tv 46 JVM 单测）、PC（`cargo check --bins --tests` 通过，无 GUI 运行）、iOS 原生控制界面均**未在真机/模拟器上运行**；APK 与模拟器 App 产物见 `native-build.yml` artifacts。
 5. **PC Agent 与 Android/TV 互控矩阵**：已实测「假 controller → relay → PC Agent」（22/22）与「假 controller → relay → 假 Android 手机 / 假 TV host」（E2E-23，协议层）；真实「Android 手机 ↔ PC」「PC → TV」端到端未验证。
 6. **Web 客户端真实浏览器 UI**：未做浏览器自动化（点击/渲染/Service Worker/离线），仅静态托管 HTTP 层 + 49 项单测。
 7. **公网部署链路**（Cloudflare Tunnel、`deploy/`）：未在本次验收范围内运行。
