@@ -460,3 +460,51 @@ node mock-relay.mjs --port 8787                                                 
 | 真机性能未知 | 低端机可能 < 10 fps | 真机清单第 10 项；必要时默认 `low` 预设或降 `max_fps` |
 
 **未决问题（需协议/架构侧知悉）**：① 是否在 v1.x 增补字母键码或 `shortcut` 字段；② `pagehide` 时 controller 是否应主动 `session.close`（建议：是，立即释放 host）；③ WKWebView 壳是否在 MVP 内交付 TestFlight 包（需 macOS 构建环境，本机不具备）。
+
+---
+
+## 14. t7 实现记录（2026-12-23）
+
+本节记录 §11 交接清单的落地结果、与清单的偏差、以及重新跑过的证据。**PWA 在桌面 Chrome 上完成端到端验证；iOS 壳与 iOS 真机行为仍未验证。**
+
+### 14.1 交付物
+
+| 路径 | 内容 |
+|---|---|
+| `clients/web/index.html` + `app.js` + `styles.css` | 单页控制端：配对 / 主机列表 / 会话（画布 + HUD + 底部 sheet：模式、画质、键盘/文本、D-pad、修饰键、触控板按钮、统计、诊断） |
+| `clients/web/src/protocol.js` | v1 信封/消息/输入动作/关闭码校验 + 帧头 v1.1 解析（`parseFrameHeader` / `extractJpeg`） |
+| `clients/web/src/input.js` | 指针/触摸/键盘/方向键/文本 → v1 `input` 动作；`TAP_SLOP_PX=10`、`DOUBLE_TAP_MS=260`、`LONG_PRESS_MS=550`、`MOVE_THROTTLE_MS=33`、滚动 28 px 一档、文本按 1024 码点 / 4096 字节分片、限速 55/s |
+| `clients/web/src/frame.js`、`stats.js`、`reconnect.js`、`state.js`、`features.js`、`api.js`、`ws.js` | 帧解码与 contain 绘制；fps/带宽/丢帧统计；退避重连；纯 reducer；运行时能力探测；REST 客户端；文本 WS 封装（hello/ping/pong） |
+| `clients/web/sw.js`、`manifest.webmanifest`、`icons/` | 应用壳缓存（cache-first，跳过 `/api/`、`/ws`、`/healthz` 与非 GET）；standalone manifest；180/192/512 图标（`scripts/make-icons.mjs`） |
+| `clients/web/tests/*.test.mjs`（4 个文件，49 用例） | 协议/输入/帧头、坐标与手势纯函数、状态机、静态守卫（无 HTML sink、CSP、manifest、SW 清单、localStorage 键、URL 白名单） |
+| `clients/web/scripts/smoke-browser.mjs` | 真实中继 + 模拟 host（12 fps 真实 JPEG 帧）+ 无头 Chrome CDP，22 项断言 + 截图 → `clients/web/screenshots/` |
+| `clients/ios/` | SwiftUI 壳：`RDControllerApp` / `RootView` / `WebShellView`（导航策略、外链 `SFSafariViewController`、离线覆盖层）/ `ShellConfig` / `URLPolicy`（含 7 个单测）/ `ShellBridge`（wake、haptic、token.get/set、device.info、pair.scan 未实现）/ `KeychainStore`；`Info.plist`（Release，无 ATS 放行）与 `Info-Debug.plist`（仅 `NSAllowsLocalNetworking`）；`project.yml`（XcodeGen）；`scripts/check-static.mjs`（15 项静态检查）；`README.md`（含未验证声明） |
+| `clients/web/README.md`、`clients/ios/README.md` | 运行/测试命令、目录、协议要点、ATS/HTTPS、桥协议、已知差异 |
+
+### 14.2 与 §11 交接清单的偏差（已对齐或需知悉）
+
+1. **模块划分更细**：清单里的 `src/renderer.js`、`src/ui.js` 拆成 `frame.js`（渲染）、`stats.js`、`reconnect.js`、`features.js`、`api.js`、`ws.js`、`state.js`；UI 在 `index.html` + `app.js` + `styles.css`。零构建、零依赖不变。
+2. **`<meta>` CSP 仍然保留**（`index.html`），作为中继响应头之外的第二道防线；不含 `frame-ancestors`（meta 中无效），中继下发的响应头才带 `frame-ancestors 'none'`。§11 写「不要放 `<meta>`」的理由是 `frame-ancestors` 会被忽略并报错；实际 meta 里没有该指令，Chrome 159 无 console 报错（冒烟第 21 项）。
+3. **SW 缓存清单比 SECURITY §9.1 的 4 文件多**：无打包步骤时 `app.js` 以 ES modules 加载 `src/*.js`，因此 `sw.js` 的 `SHELL` 额外列出 `src/{protocol,input,frame,state,stats,reconnect,features,api,ws}.js` 与 3 个图标、`./`。仍全部是同源静态资源，不含 API 响应/帧；`tests/static.test.mjs` 断言 `SHELL` 与 `app.js` 的 import 图一致。**请架构侧更新 SECURITY §9.1 文字或要求引入打包**（见 `clients/web/README.md`）。
+4. **`wake` 消息字段用 `value`**（按 §8.4）；`app.js` 配对成功/清除身份时额外发 `token.set` 把 token 镜像进 Keychain，壳在 `atDocumentStart` 回填 `localStorage`（PWA 协议流程不变）。壳另收到 `ready`（无动作）。
+5. **`pair.scan` 未实现**：`ShellBridge` 返回 `{ok:false,error:"not_implemented"}`，Info.plist 未加相机权限；PWA 侧未调用。
+6. **防缩放未用 `gesturestart` JS 拦截**：用 viewport `user-scalable=no` + CSS `touch-action: none` / `-webkit-touch-callout: none` / `overscroll-behavior: none`。iOS 上的页面级 pinch 仍列风险（§13）。
+7. **壳未编译**：本机无 macOS/Xcode；iOS 侧所有断言都是静态检查（`clients/ios/scripts/check-static.mjs`），不是编译结果。
+
+### 14.3 重新跑过的证据（2026-12-23，Node v24.21.0，Chrome 159 无头，Windows）
+
+```
+cd clients/web; npm test                          → tests 49, pass 49, fail 0
+node clients/web/scripts/smoke-browser.mjs        → 22/22 checks passed（真实中继 + 模拟 host + 无头 Chrome，390×844@2x 触摸模拟）
+node clients/ios/scripts/check-static.mjs         → 15/15 static checks passed
+```
+
+冒烟实测到的关键数字（一次运行）：会话 `ses_<16hex>`；canvas 780×1042（DPR2），帧中心像素 `rgba(57,162,255,255)`、信箱角 `rgb(0,0,0)`；HUD `7.6 fps · 5.5 KB`；统计表 `帧率 10.5 fps / 已接收帧 7 / 丢帧 0 / 乱序 0 / 非法帧 0 / 流量 38.8 KB · 592 kbps / 最近帧大小 5.5 KB`；host 收到的动作：`pointer.click(0.5,0.5)`、`key DpadUp press`、`text "hi 你好"`、`mode.set{root}`；`mode.state` → 「当前生效：root（请求：root）· root 可用：是」。截图：`clients/web/screenshots/smoke-hosts.png`、`smoke-session.png`。
+
+冒烟期间修掉的问题（记录备查）：① `src/features.js` 的 `probe.style.cssText = …` 被 CSP `style-src 'self'` 拦截 → 改为逐属性赋值；② 模拟 host 的 `RawWS` 消息 `data` 是 `Buffer`、没有 `.type` → 用 `jsonType()` 解析后过滤；③ 冒烟脚本自身 `getImageData` 引起的 Chrome `willReadFrequently` 性能提示被计入 page error → 在日志收集里过滤；④ `mode.set` 由后台 responder 消费，避免与 `waitModeSet` 抢消息 → 改为轮询 `sim.modeRequests`。
+
+### 14.4 仍未验证（iOS 侧）
+
+- 壳的编译、链接、签名、在模拟器/真机启动（本机无 Xcode）。
+- WKWebView 内：WebSocket 文本/二进制帧、`createImageBitmap`、Canvas 绘制、`visualViewport`、安全区 `env()`、软键盘、全屏、待机常亮（`isIdleTimerDisabled`）、触觉、Keychain 读写、`SFSafariViewController` 外链策略、离线覆盖层。
+- Safari / 主屏 PWA 的同等项。完整清单与通过判据见 §10.2、§10.3。

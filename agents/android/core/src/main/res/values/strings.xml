@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="rd_accessibility_label">Remote Desktop input</string>
+    <string name="rd_accessibility_description">Lets the paired Remote Desktop controller tap, swipe and type on this device. No screen content is read.</string>
+</resources>

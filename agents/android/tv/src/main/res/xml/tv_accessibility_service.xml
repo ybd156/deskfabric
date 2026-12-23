@@ -1,0 +1,16 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  TV accessibility service config (docs/spikes/tv.md §6.1).
+  - content access is needed for the API 28–30 focused-node ENTER fallback and for ACTION_SET_TEXT;
+  - gestures are not advertised by the TV capability table (pointer = []), kept enabled for the
+    shared service implementation's convenience;
+  - event stream: window state/content changes + focus, so rootInActiveWindow stays fresh.
+-->
+<accessibility-service xmlns:android="http://schemas.android.com/apk/res/android"
+    android:accessibilityEventTypes="typeWindowStateChanged|typeWindowContentChanged|typeViewFocused"
+    android:accessibilityFeedbackType="feedbackGeneric"
+    android:accessibilityFlags="flagReportViewIds|flagRetrieveInteractiveWindows"
+    android:canPerformGestures="true"
+    android:canRetrieveWindowContent="true"
+    android:description="@string/tv_accessibility_description"
+    android:notificationTimeout="100" />

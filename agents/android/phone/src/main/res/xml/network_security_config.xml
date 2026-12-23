@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  MVP LAN profile: the relay is addressed by IP / LAN hostname and may be plain http (SECURITY §3).
+  Production deployments terminate TLS at the relay (wss://); this file only permits cleartext so a
+  phone on the same LAN can reach the MVP relay without a certificate. No user-facing CA pinning yet.
+-->
+<network-security-config>
+    <base-config cleartextTrafficPermitted="true">
+        <trust-anchors>
+            <certificates src="system" />
+        </trust-anchors>
+    </base-config>
+</network-security-config>

@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">Remote Desktop TV</string>
+    <string name="tv_accessibility_label">Remote Desktop TV input</string>
+    <string name="tv_accessibility_description">Lets the paired Remote Desktop controller send D-pad, Back, Home, Enter and text input to this TV. Screen content is not read through this service.</string>
+
+    <!-- Pairing code card: README (zh) titles come from these; the UI code uses literals for dynamic rows. -->
+    <string name="pairing_title">Pairing code</string>
+    <string name="pairing_hint">Enter this 6-digit code on the controller. Valid for 5 minutes.</string>
+</resources>

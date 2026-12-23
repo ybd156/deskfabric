@@ -1,0 +1,206 @@
+<?xml version="1.0" encoding="utf-8"?>
+<ScrollView xmlns:android="http://schemas.android.com/apk/res/android"
+    android:layout_width="match_parent"
+    android:layout_height="match_parent"
+    android:fillViewport="true">
+
+    <LinearLayout
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:orientation="vertical"
+        android:padding="16dp">
+
+        <!-- Relay + device registration -->
+        <com.google.android.material.card.MaterialCardView style="@style/RdCard">
+            <LinearLayout
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:orientation="vertical"
+                android:padding="16dp">
+
+                <TextView
+                    style="@style/RdCardTitle"
+                    android:text="@string/pair_section_relay" />
+
+                <TextView
+                    style="@style/RdLabel"
+                    android:text="@string/pair_label_relay_url" />
+
+                <EditText
+                    android:id="@+id/etRelayUrl"
+                    style="@style/RdEditText"
+                    android:hint="@string/pair_hint_relay_url"
+                    android:importantForAutofill="no"
+                    android:inputType="textUri" />
+
+                <TextView
+                    style="@style/RdLabel"
+                    android:text="@string/pair_label_device_name" />
+
+                <EditText
+                    android:id="@+id/etDeviceName"
+                    style="@style/RdEditText"
+                    android:hint="@string/pair_hint_device_name"
+                    android:importantForAutofill="no"
+                    android:inputType="text"
+                    android:maxLength="64" />
+
+                <TextView
+                    style="@style/RdLabel"
+                    android:text="@string/pair_label_enroll_secret" />
+
+                <EditText
+                    android:id="@+id/etEnrollSecret"
+                    style="@style/RdEditText"
+                    android:hint="@string/pair_hint_enroll_secret"
+                    android:importantForAutofill="no"
+                    android:inputType="text" />
+
+                <TextView
+                    android:id="@+id/tvDeviceId"
+                    style="@style/RdBody"
+                    android:layout_marginTop="10dp"
+                    android:text="@string/pair_device_unregistered" />
+
+                <LinearLayout
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="12dp"
+                    android:orientation="horizontal">
+
+                    <com.google.android.material.button.MaterialButton
+                        android:id="@+id/btnSave"
+                        style="@style/Widget.Material3.Button.OutlinedButton"
+                        android:layout_width="0dp"
+                        android:layout_height="wrap_content"
+                        android:layout_weight="1"
+                        android:text="@string/action_save_settings" />
+
+                    <Space
+                        android:layout_width="10dp"
+                        android:layout_height="1dp" />
+
+                    <com.google.android.material.button.MaterialButton
+                        android:id="@+id/btnRegister"
+                        android:layout_width="0dp"
+                        android:layout_height="wrap_content"
+                        android:layout_weight="1"
+                        android:text="@string/action_register" />
+                </LinearLayout>
+            </LinearLayout>
+        </com.google.android.material.card.MaterialCardView>
+
+        <!-- Pairing code + QR -->
+        <com.google.android.material.card.MaterialCardView style="@style/RdCard">
+            <LinearLayout
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:gravity="center_horizontal"
+                android:orientation="vertical"
+                android:padding="16dp">
+
+                <TextView
+                    style="@style/RdCardTitle"
+                    android:text="@string/pair_section_code" />
+
+                <TextView
+                    style="@style/RdBody"
+                    android:gravity="center_horizontal"
+                    android:text="@string/pair_code_hint" />
+
+                <TextView
+                    android:id="@+id/tvPairCode"
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="8dp"
+                    android:fontFamily="monospace"
+                    android:letterSpacing="0.12"
+                    android:text="@string/pair_code_placeholder"
+                    android:textColor="@color/rd_primary"
+                    android:textSize="42sp"
+                    android:textStyle="bold" />
+
+                <TextView
+                    android:id="@+id/tvPairCountdown"
+                    style="@style/RdBody"
+                    android:gravity="center_horizontal"
+                    android:textSize="13sp" />
+
+                <ImageView
+                    android:id="@+id/ivQr"
+                    android:layout_width="220dp"
+                    android:layout_height="220dp"
+                    android:layout_marginTop="8dp"
+                    android:background="@color/rd_surface"
+                    android:contentDescription="@string/pair_qr_desc"
+                    android:scaleType="fitCenter" />
+
+                <com.google.android.material.button.MaterialButton
+                    android:id="@+id/btnNewCode"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="10dp"
+                    android:text="@string/action_new_code" />
+            </LinearLayout>
+        </com.google.android.material.card.MaterialCardView>
+
+        <!-- Paired controllers -->
+        <com.google.android.material.card.MaterialCardView style="@style/RdCard">
+            <LinearLayout
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:orientation="vertical"
+                android:padding="16dp">
+
+                <TextView
+                    style="@style/RdCardTitle"
+                    android:text="@string/pair_section_controllers" />
+
+                <LinearLayout
+                    android:id="@+id/llControllers"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:orientation="vertical" />
+
+                <TextView
+                    android:id="@+id/tvControllersEmpty"
+                    style="@style/RdBody"
+                    android:text="@string/pair_controllers_empty" />
+
+                <com.google.android.material.button.MaterialButton
+                    android:id="@+id/btnRefreshControllers"
+                    style="@style/Widget.Material3.Button.OutlinedButton"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="8dp"
+                    android:text="@string/action_refresh_controllers" />
+            </LinearLayout>
+        </com.google.android.material.card.MaterialCardView>
+
+        <TextView
+            android:id="@+id/tvPairStatus"
+            style="@style/RdBody"
+            android:layout_marginTop="4dp" />
+
+        <TextView
+            android:id="@+id/tvPairError"
+            style="@style/RdError"
+            android:visibility="gone" />
+
+        <com.google.android.material.button.MaterialButton
+            android:id="@+id/btnBackToHost"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="8dp"
+            android:text="@string/action_back_to_host"
+            android:visibility="gone" />
+
+        <com.google.android.material.button.MaterialButton
+            android:id="@+id/btnForget"
+            style="@style/Widget.Material3.Button.OutlinedButton"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="8dp"
+            android:text="@string/action_forget_device" />
+    </LinearLayout>
+</ScrollView>

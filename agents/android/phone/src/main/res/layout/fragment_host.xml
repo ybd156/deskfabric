@@ -1,0 +1,264 @@
+<?xml version="1.0" encoding="utf-8"?>
+<ScrollView xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:app="http://schemas.android.com/apk/res-auto"
+    android:layout_width="match_parent"
+    android:layout_height="match_parent"
+    android:fillViewport="true">
+
+    <LinearLayout
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:orientation="vertical"
+        android:padding="16dp">
+
+        <!-- Run status -->
+        <com.google.android.material.card.MaterialCardView style="@style/RdCard">
+            <LinearLayout
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:orientation="vertical"
+                android:padding="16dp">
+
+                <TextView
+                    style="@style/RdCardTitle"
+                    android:text="@string/host_section_status" />
+
+                <TextView
+                    style="@style/RdLabel"
+                    android:text="@string/host_label_phase" />
+
+                <TextView
+                    android:id="@+id/tvPhase"
+                    style="@style/RdValue" />
+
+                <TextView
+                    style="@style/RdLabel"
+                    android:text="@string/host_label_session" />
+
+                <TextView
+                    android:id="@+id/tvSession"
+                    style="@style/RdValue" />
+
+                <TextView
+                    style="@style/RdLabel"
+                    android:text="@string/host_label_device" />
+
+                <TextView
+                    android:id="@+id/tvDevice"
+                    style="@style/RdValue" />
+
+                <TextView
+                    style="@style/RdLabel"
+                    android:text="@string/host_label_relay" />
+
+                <TextView
+                    android:id="@+id/tvRelay"
+                    style="@style/RdValue" />
+
+                <TextView
+                    style="@style/RdLabel"
+                    android:text="@string/host_label_stream" />
+
+                <TextView
+                    android:id="@+id/tvStream"
+                    style="@style/RdValue" />
+
+                <TextView
+                    android:id="@+id/tvError"
+                    style="@style/RdError"
+                    android:visibility="gone" />
+
+                <TextView
+                    android:id="@+id/tvStatus"
+                    style="@style/RdBody"
+                    android:layout_marginTop="6dp" />
+
+                <LinearLayout
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="12dp"
+                    android:orientation="horizontal">
+
+                    <com.google.android.material.button.MaterialButton
+                        android:id="@+id/btnStartHost"
+                        android:layout_width="0dp"
+                        android:layout_height="wrap_content"
+                        android:layout_weight="1"
+                        android:text="@string/action_start_host" />
+
+                    <Space
+                        android:layout_width="10dp"
+                        android:layout_height="1dp" />
+
+                    <com.google.android.material.button.MaterialButton
+                        android:id="@+id/btnStopHost"
+                        style="@style/Widget.Material3.Button.OutlinedButton"
+                        android:layout_width="0dp"
+                        android:layout_height="wrap_content"
+                        android:layout_weight="1"
+                        android:text="@string/action_stop" />
+                </LinearLayout>
+
+                <com.google.android.material.button.MaterialButton
+                    android:id="@+id/btnOpenPairing"
+                    style="@style/Widget.Material3.Button.OutlinedButton"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="8dp"
+                    android:text="@string/action_open_pairing" />
+            </LinearLayout>
+        </com.google.android.material.card.MaterialCardView>
+
+        <!-- Mode switching -->
+        <com.google.android.material.card.MaterialCardView style="@style/RdCard">
+            <LinearLayout
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:orientation="vertical"
+                android:padding="16dp">
+
+                <TextView
+                    style="@style/RdCardTitle"
+                    android:text="@string/host_section_mode" />
+
+                <RadioGroup
+                    android:id="@+id/rgMode"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:orientation="horizontal">
+
+                    <RadioButton
+                        android:id="@+id/rbAuto"
+                        android:layout_width="wrap_content"
+                        android:layout_height="wrap_content"
+                        android:layout_weight="1"
+                        android:text="@string/host_mode_auto" />
+
+                    <RadioButton
+                        android:id="@+id/rbRoot"
+                        android:layout_width="wrap_content"
+                        android:layout_height="wrap_content"
+                        android:layout_weight="1"
+                        android:text="@string/host_mode_root" />
+
+                    <RadioButton
+                        android:id="@+id/rbNonRoot"
+                        android:layout_width="wrap_content"
+                        android:layout_height="wrap_content"
+                        android:layout_weight="1"
+                        android:text="@string/host_mode_nonroot" />
+                </RadioGroup>
+
+                <com.google.android.material.materialswitch.MaterialSwitch
+                    android:id="@+id/swRemoteSwitch"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="6dp"
+                    android:text="@string/host_remote_switch"
+                    android:textColor="@color/rd_text"
+                    android:textSize="14sp" />
+
+                <TextView
+                    style="@style/RdLabel"
+                    android:text="@string/host_label_requested" />
+
+                <TextView
+                    android:id="@+id/tvRequested"
+                    style="@style/RdValue" />
+
+                <TextView
+                    style="@style/RdLabel"
+                    android:text="@string/host_label_active" />
+
+                <TextView
+                    android:id="@+id/tvActive"
+                    style="@style/RdValue" />
+
+                <TextView
+                    style="@style/RdLabel"
+                    android:text="@string/host_label_root" />
+
+                <TextView
+                    android:id="@+id/tvRoot"
+                    style="@style/RdValue" />
+
+                <TextView
+                    style="@style/RdLabel"
+                    android:text="@string/host_label_fallback" />
+
+                <TextView
+                    android:id="@+id/tvFallback"
+                    style="@style/RdValue" />
+            </LinearLayout>
+        </com.google.android.material.card.MaterialCardView>
+
+        <!-- Capabilities -->
+        <com.google.android.material.card.MaterialCardView style="@style/RdCard">
+            <LinearLayout
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:orientation="vertical"
+                android:padding="16dp">
+
+                <TextView
+                    style="@style/RdCardTitle"
+                    android:text="@string/host_section_caps" />
+
+                <TextView
+                    style="@style/RdLabel"
+                    android:text="@string/host_label_projection" />
+
+                <TextView
+                    android:id="@+id/tvProjection"
+                    style="@style/RdValue" />
+
+                <com.google.android.material.button.MaterialButton
+                    android:id="@+id/btnGrantProjection"
+                    style="@style/Widget.Material3.Button.OutlinedButton"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="6dp"
+                    android:text="@string/action_grant_projection" />
+
+                <TextView
+                    style="@style/RdLabel"
+                    android:text="@string/host_label_accessibility" />
+
+                <TextView
+                    android:id="@+id/tvAccessibility"
+                    style="@style/RdValue" />
+
+                <com.google.android.material.button.MaterialButton
+                    android:id="@+id/btnOpenAccessibility"
+                    style="@style/Widget.Material3.Button.OutlinedButton"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="6dp"
+                    android:text="@string/action_open_accessibility" />
+
+                <TextView
+                    style="@style/RdLabel"
+                    android:text="@string/host_label_capture" />
+
+                <TextView
+                    android:id="@+id/tvCapture"
+                    style="@style/RdValue" />
+
+                <TextView
+                    style="@style/RdLabel"
+                    android:text="@string/host_label_input" />
+
+                <TextView
+                    android:id="@+id/tvInput"
+                    style="@style/RdValue" />
+            </LinearLayout>
+        </com.google.android.material.card.MaterialCardView>
+
+        <com.google.android.material.button.MaterialButton
+            android:id="@+id/btnForget"
+            style="@style/Widget.Material3.Button.OutlinedButton"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:text="@string/action_forget_device" />
+    </LinearLayout>
+</ScrollView>

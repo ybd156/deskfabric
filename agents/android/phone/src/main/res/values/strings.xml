@@ -1,0 +1,68 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">远程桌面主机</string>
+    <string name="app_title">远程桌面 · Android 主机</string>
+
+    <string name="channel_host_name">主机运行状态</string>
+    <string name="channel_host_desc">远程桌面主机在前台服务中运行时的常驻通知</string>
+    <string name="channel_consent_name">需要授权屏幕采集</string>
+    <string name="channel_consent_desc">控制端请求画面或切换非 Root 模式时需要你授权屏幕采集</string>
+
+    <string name="action_stop_host">停止主机</string>
+    <string name="action_save_settings">保存设置</string>
+    <string name="action_register">注册设备</string>
+    <string name="action_new_code">生成新配对码</string>
+    <string name="action_refresh_controllers">刷新已配对控制端</string>
+    <string name="action_revoke">撤销</string>
+    <string name="action_back_to_host">返回主机页面</string>
+    <string name="action_forget_device">忘记设备（清除凭据）</string>
+    <string name="action_open_pairing">配对控制端</string>
+    <string name="action_start_host">启动主机</string>
+    <string name="action_stop">停止</string>
+    <string name="action_grant_projection">授权屏幕采集</string>
+    <string name="action_open_accessibility">打开无障碍设置</string>
+
+    <string name="pair_section_relay">中继与设备</string>
+    <string name="pair_label_relay_url">中继地址</string>
+    <string name="pair_hint_relay_url">http://192.168.1.20:27183</string>
+    <string name="pair_label_device_name">设备名称</string>
+    <string name="pair_hint_device_name">例如：我的 Pixel</string>
+    <string name="pair_label_enroll_secret">Enroll Secret（中继未启用时留空）</string>
+    <string name="pair_hint_enroll_secret">X-Enroll-Secret</string>
+    <string name="pair_device_unregistered">设备尚未注册</string>
+
+    <string name="pair_section_code">配对码</string>
+    <string name="pair_code_hint">在控制端输入下方 6 位配对码，或扫描二维码（5 分钟内有效）</string>
+    <string name="pair_code_placeholder">- - - - - -</string>
+    <string name="pair_qr_desc">配对二维码</string>
+
+    <string name="pair_section_controllers">已配对控制端</string>
+    <string name="pair_controllers_empty">暂无已配对的控制端</string>
+
+    <string name="host_section_status">运行状态</string>
+    <string name="host_section_mode">后端模式（Root / 非 Root）</string>
+    <string name="host_section_caps">能力状态</string>
+    <string name="host_section_actions">操作</string>
+    <string name="host_remote_switch">允许控制端远程切换模式</string>
+    <string name="host_mode_auto">自动</string>
+    <string name="host_mode_root">Root</string>
+    <string name="host_mode_nonroot">非 Root</string>
+    <string name="host_label_phase">连接状态</string>
+    <string name="host_label_session">控制会话</string>
+    <string name="host_label_device">设备</string>
+    <string name="host_label_relay">中继</string>
+    <string name="host_label_stream">画面流</string>
+    <string name="host_label_requested">请求模式</string>
+    <string name="host_label_active">当前后端</string>
+    <string name="host_label_root">Root 可用性</string>
+    <string name="host_label_fallback">回退原因</string>
+    <string name="host_label_projection">屏幕采集授权</string>
+    <string name="host_label_accessibility">无障碍服务</string>
+    <string name="host_label_capture">采集能力</string>
+    <string name="host_label_input">注入能力</string>
+    <string name="host_value_none">—</string>
+    <string name="host_value_granted">已授权</string>
+    <string name="host_value_not_granted">未授权</string>
+    <string name="host_value_enabled">已启用</string>
+    <string name="host_value_disabled">未启用</string>
+</resources>

@@ -1,0 +1,55 @@
+# XcodeGen spec for the RD 控制端 iOS shell (see README.md).
+# Generate with:  xcodegen generate  →  RDController.xcodeproj
+# Not compiled on the authoring machine (Windows, no Xcode) — see README.md「未验证声明」.
+name: RDController
+options:
+  bundleIdPrefix: com.example
+  deploymentTarget:
+    iOS: "16.0"
+  createIntermediateGroups: true
+  developmentLanguage: zh-Hans
+settings:
+  base:
+    SWIFT_VERSION: "5.9"
+    IPHONEOS_DEPLOYMENT_TARGET: "16.0"
+    ENABLE_USER_SCRIPT_SANDBOXING: YES
+targets:
+  RDController:
+    type: application
+    platform: iOS
+    sources:
+      - path: RDController
+        excludes:
+          - "Info.plist"
+          - "Info-Debug.plist"
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.example.rdcontroller
+        PRODUCT_NAME: RDController
+        INFOPLIST_FILE: RDController/Info.plist
+        GENERATE_INFOPLIST_FILE: NO
+        MARKETING_VERSION: "0.1.0"
+        CURRENT_PROJECT_VERSION: "1"
+        TARGETED_DEVICE_FAMILY: "1,2"
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+        ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME: AccentColor
+        CODE_SIGN_STYLE: Automatic
+        DEVELOPMENT_TEAM: ""
+      configs:
+        Debug:
+          # Debug 专用 Info.plist：仅多出 RelayDebugURL 与 NSAllowsLocalNetworking=true。
+          INFOPLIST_FILE: RDController/Info-Debug.plist
+    scheme:
+      testTargets:
+        - RDControllerTests
+  RDControllerTests:
+    type: bundle.unit-test
+    platform: iOS
+    sources:
+      - path: RDControllerTests
+    dependencies:
+      - target: RDController
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.example.rdcontroller.tests
+        GENERATE_INFOPLIST_FILE: YES

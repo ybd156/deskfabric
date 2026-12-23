@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <color name="rd_primary">#2F6FED</color>
+    <color name="rd_on_primary">#FFFFFF</color>
+    <color name="rd_primary_container">#DCE7FF</color>
+    <color name="rd_on_primary_container">#0B2A66</color>
+    <color name="rd_bg">#F4F6FB</color>
+    <color name="rd_surface">#FFFFFF</color>
+    <color name="rd_stroke">#DDE3EF</color>
+    <color name="rd_text">#172033</color>
+    <color name="rd_text_dim">#5B6577</color>
+    <color name="rd_error">#B3261E</color>
+    <color name="rd_success">#1B7F4B</color>
+</resources>

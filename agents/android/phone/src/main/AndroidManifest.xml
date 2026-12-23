@@ -1,0 +1,53 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  Android phone host app (com.remotedesktop.phone).
+
+  The UI runs inside MainActivity (single-activity, two fragments). Host work runs in
+  PhoneHostService, a foreground service that keeps the WebSocket + capture alive while the
+  app is backgrounded. On Android 14+ the service declares the `specialUse` FGS type with a
+  subtype property, because remote-desktop hosting is not one of the predefined types
+  (mediaProjection is held by core's ProjectionService for the duration of a capture grant).
+-->
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:tools="http://schemas.android.com/tools">
+
+    <uses-permission android:name="android.permission.INTERNET" />
+    <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_SPECIAL_USE" />
+    <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+
+    <application
+        android:name=".PhoneApp"
+        android:allowBackup="false"
+        android:icon="@drawable/ic_rd_launcher"
+        android:label="@string/app_name"
+        android:networkSecurityConfig="@xml/network_security_config"
+        android:supportsRtl="true"
+        android:theme="@style/Theme.RdPhone"
+        tools:targetApi="34">
+
+        <activity
+            android:name=".ui.MainActivity"
+            android:configChanges="orientation|screenSize|screenLayout|keyboardHidden"
+            android:exported="true"
+            android:launchMode="singleTop"
+            android:windowSoftInputMode="adjustResize">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity>
+
+        <!-- Keeps the host WebSocket + capture loop alive in the background. -->
+        <service
+            android:name=".PhoneHostService"
+            android:exported="false"
+            android:foregroundServiceType="specialUse">
+            <property
+                android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
+                android:value="remote_desktop_host" />
+        </service>
+    </application>
+
+</manifest>

@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <color name="rd_background">#FF0B0F14</color>
+    <color name="rd_panel">#FF16202B</color>
+    <color name="rd_panel_focused">#FF1F3A52</color>
+    <color name="rd_stroke">#FF2C3E50</color>
+    <color name="rd_accent">#FF4FC3F7</color>
+    <color name="rd_text">#FFF2F6FA</color>
+    <color name="rd_text_dim">#FF9FB3C8</color>
+    <color name="rd_ok">#FF66BB6A</color>
+    <color name="rd_warn">#FFFFB74D</color>
+    <color name="rd_error">#FFEF5350</color>
+</resources>

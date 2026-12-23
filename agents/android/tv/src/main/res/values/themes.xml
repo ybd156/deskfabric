@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- Platform Material theme (no AppCompat / Leanback library dependency): dark, fullscreen,
+         no action bar. Leanback-launcher apps may run on any TV launcher surface. -->
+    <style name="Theme.RdTv" parent="@android:style/Theme.Material.NoActionBar">
+        <item name="android:windowBackground">@color/rd_background</item>
+        <item name="android:colorBackground">@color/rd_background</item>
+        <item name="android:statusBarColor">@color/rd_background</item>
+        <item name="android:navigationBarColor">@color/rd_background</item>
+        <item name="android:windowNoTitle">true</item>
+    </style>
+</resources>

@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="utf-8"?>
+<network-security-config>
+    <!--
+      MVP: the relay runs in the LAN over http/ws (no TLS yet). SECURITY §3 requires TLS before
+      any production deployment, at which point cleartextTrafficPermitted should be set to false.
+    -->
+    <base-config cleartextTrafficPermitted="true">
+        <trust-anchors>
+            <certificates src="system" />
+        </trust-anchors>
+    </base-config>
+</network-security-config>
