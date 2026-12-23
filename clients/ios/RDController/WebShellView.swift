@@ -34,9 +34,8 @@ struct WebShellView: UIViewRepresentable {
         config.defaultWebpagePreferences.allowsContentJavaScript = true
         config.mediaTypesRequiringUserActionForPlayback = []
         config.websiteDataStore = .default()
-        config.userContentController.add(
-            ShellBridge.bootstrapScript(token: KeychainStore.read()),
-            atDocumentStart: true
+        config.userContentController.addUserScript(
+            ShellBridge.bootstrapScript(token: KeychainStore.read())
         )
         let bridge = ShellBridge()
         config.userContentController.add(bridge, name: ShellBridge.handlerName)
@@ -165,7 +164,8 @@ struct WebShellView: UIViewRepresentable {
             let ns = error as NSError
             // 被策略取消的导航（外链、target=_blank）不是故障。
             if ns.domain == NSURLErrorDomain && ns.code == NSURLErrorCancelled { return }
-            if ns.domain == WKErrorDomain && ns.code == WKError.Code.frameLoadInterruptedByPolicyChange.rawValue { return }
+            // WKErrorFrameLoadInterruptedByPolicyChange (102) 在 iOS Swift SDK 中不暴露枚举名。
+            if ns.domain == WKErrorDomain && ns.code == 102 { return }
             setState(.offline(ns.localizedDescription))
         }
 
