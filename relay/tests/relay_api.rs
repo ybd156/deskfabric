@@ -1951,26 +1951,48 @@ async fn sustained_input_rate_limit_closes_quiet_controller_after_5s() {
         json!({"type": "input", "id": format!("q-{i}"), "session_id": sid, "payload": {"action": action}})
     };
 
+    // Read the expected RATE_LIMITED error frames. Because the mock clock is
+    // fixed while we do this, receiving them is a deterministic barrier: it
+    // proves the relay has processed every message sent before the next
+    // virtual-clock advance (no timing sleep needed, and no flake on slow CI).
+    async fn drain_rate_errors(ctrl: &mut Ws, count: usize) {
+        for _ in 0..count {
+            loop {
+                match ctrl.recv(2000).await {
+                    Inbound::Json(v)
+                        if v["type"] == "error"
+                            && v["payload"]["code"] == "RATE_LIMITED" =>
+                    {
+                        break
+                    }
+                    Inbound::Json(v) => panic!("unexpected error frame: {v}"),
+                    Inbound::Binary(_) => continue,
+                    Inbound::Closed(c) => panic!("closed while draining errors: {c:?}"),
+                    Inbound::Timeout => panic!("timed out waiting for RATE_LIMITED"),
+                }
+            }
+        }
+    }
+
     // Exhaust the burst (120 tokens) and one over-limit message at T0.
     for i in 0..121u32 {
         ctrl.send_json(&input(i)).await;
     }
-    // Let the relay observe the burst at T0 before the virtual clock moves.
-    tokio::time::sleep(Duration::from_millis(20)).await;
-    // Keep overflowing at ~100 msg/s (bucket refills 60/s): 20 inputs per 200 ms
-    // for 4.8 s of virtual time.
+    drain_rate_errors(&mut ctrl, 1).await;
+    // Keep overflowing at 100 msg/s (bucket refills 60/s): 20 inputs per
+    // 200 ms of virtual time, 8 of them over the limit each cycle.
     let mut n = 121u32;
     for _ in 0..24 {
         s.advance(200);
         for _ in 0..20 {
-            let _ = ctrl.try_send_json(&input(n)).await;
+            ctrl.send_json(&input(n)).await;
             n += 1;
         }
-        tokio::time::sleep(Duration::from_millis(3)).await;
+        drain_rate_errors(&mut ctrl, 8).await;
     }
-    // Stop sending, let the relay drain, then jump just past the 5 s mark.
-    // The bucket is far from full, so the timer must close with 4004.
-    tokio::time::sleep(Duration::from_millis(20)).await;
+    // Stop sending, then jump just past the 5 s mark. The bucket is empty and
+    // the relay is already armed for the T0+5 s deadline, so it must close
+    // with 4004 even though no further input arrives.
     s.advance(250);
 
     let mut closed = false;
