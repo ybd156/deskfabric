@@ -433,12 +433,11 @@ relay 仅在**活动会话**内转发 host 的二进制帧给对应 controller�
 | 8 | 8 | `capture_ts_ms` | u64 BE | host 采集时刻（Unix 毫秒） |
 | 16 | 2 | `width` | u16 BE | 1..7680 |
 | 18 | 2 | `height` | u16 BE | 1..7680 |
-| 20 | 2 | `jpeg_bytes` | u16 BE | 必须等于二进制消息总长 − 24；1..524264 |
-| 22 | 2 | `reserved` | u16 BE | 固定 0 |
+| 20 | 4 | `jpeg_bytes` | u32 BE | 必须等于二进制消息总长 − 24；`4..524264`（即 `max_frame_bytes(524288) − 24`；无独立 reserved 字段，偏移 20..23 全部属于本字段） |
 
 **校验规则（relay 与 controller 双向执行）**
-1. 长度 ∈ [25, 524288]；`length == 24 + jpeg_bytes`；否则 `INVALID_FRAME`。
-2. `magic/version/reserved(==0)/flags 保留位(==0)` 合法。
+1. 长度 ∈ [25, 524288]；`length == 24 + jpeg_bytes`；`jpeg_bytes ∈ [4, 524264]`；否则 `INVALID_FRAME`。
+2. `magic/version/flags 保留位(==0)` 合法。
 3. `width,height ∈ [1,7680]`；`jpeg_bytes ≥ 4`；`data[24]==0xFF && data[25]==0xD8`；`data[last-1]==0xFF && data[last]==0xD9`。
 4. 帧数 `seq` 允许跳号（relay 可能丢帧）；controller 以最大 `seq` 统计丢帧 `drop = (seq - last_seq - 1)`。
 5. relay 处理：不合法帧**丢弃**并发 `error{code:"INVALID_FRAME", retryable:false}`（对 sender 限频 1 条/秒）；同一连接 10 s 内累计 10 个非法帧 → close `4003`。
@@ -447,13 +446,17 @@ relay 仅在**活动会话**内转发 host 的二进制帧给对应 controller�
 
 **Golden vector（帧，36 字节）**
 ```
-头  : 52 44 01 01 00 00 00 01 00 00 01 A2 A1 26 BC 00 03 C0 02 1C 00 0C 00 00
+头  : 52 44 01 01 00 00 00 01 00 00 01 A2 A1 26 BC 00 03 C0 02 1C 00 00 00 0C
 载荷: FF D8 FF E0 00 10 4A 46 49 46 FF D9   (12 bytes 伪 JPEG，仅用于结构测试)
-完整: 5244010100000001000001A2A126BC0003C0021C000C0000FFD8FFE000104A464946FFD9
+完整: 5244010100000001000001A2A126BC0003C0021C0000000CFFD8FFE000104A464946FFD9
 字段: magic=RD version=1 flags=1(KEYFRAME) seq=1 capture_ts_ms=1798000000000
-      width=960 height=540 jpeg_bytes=12 reserved=0
+      width=960 height=540 jpeg_bytes=12 (u32 0000000C)
 ```
-（`capture_ts_ms=1798000000000` → `0x000001A2A126BC00`；`960=0x03C0`；`540=0x021C`。）
+（`capture_ts_ms=1798000000000` → `0x000001A2A126BC00`；`960=0x03C0`；`540=0x021C`；`jpeg_bytes` 为例外：偏移 20..23 的 u32 BE。）
+
+**边界向量（编解码器 MUST 自测）**
+- `jpeg_bytes = 65536`（原 u16 上限之外的最小 100 KB 档）→ 头 `... 00 01 00 00`，合法，总长 65560；`jpeg_bytes = 102400`（100 KiB）→ 头 `... 00 01 90 00`，合法，总长 102424。
+- `jpeg_bytes = 524264` → 总长 524288，合法（达上限）；`jpeg_bytes = 524265` → `FRAME_TOO_LARGE`（长度超过 512 KiB）。
 
 ---
 
@@ -662,8 +665,8 @@ STREAMING --session.closed/断线--> IDLE 或 DISCONNECTED(自动重连退避)
 ## 13. 一致性测试向量
 
 各语言实现（Rust `crates/rd-protocol`、Kotlin `agents/android/core`、JS `clients/web`）MUST 用以下向量自测编解码：
-1. **帧头**：§7 Golden vector（`52440101...FFD9`）。
-   - 反例（必须拒绝 `INVALID_FRAME`）：`magic` 改 `5245`；`version=02`；`flags=02`；`reserved=0001`；`jpeg_bytes` 与长度不符；缺 `FFD9` 结尾；总长 24（无载荷）。
+1. **帧头**：§7 Golden vector（`5244010100000001000001A2A126BC0003C0021C0000000CFFD8FFE000104A464946FFD9`），以及 §7 边界向量（`jpeg_bytes=65536` 头 `...00010000`、`jpeg_bytes=102400` 头 `...00019000` 必须被接受；`jpeg_bytes=524264` 合法、`524265` 超限）。
+   - 反例（必须拒绝 `INVALID_FRAME`）：`magic` 改 `5245`；`version=02`；`flags=02`；`jpeg_bytes=00000000`（<4）；`jpeg_bytes` 与长度不符（如头写 `0000000D` 而载荷 12 字节，或 `00010000` 而总长 36）；缺 `FFD9` 结尾；总长 24（无载荷）。
 2. **JSON 信封**（语义等价，字段顺序无关）：
    - `{"type":"pointer.click","x":0.5,"y":0.5}` 的 `input.payload.action` 合法；
    - `x:1.2`、`count:3`、`delta_y:0`（与 `delta_x:0` 同时）、`text` 含 `\u0000` → `INVALID_ACTION`；
@@ -678,3 +681,4 @@ STREAMING --session.closed/断线--> IDLE 或 DISCONNECTED(自动重连退避)
 | 日期 | 版本 | 变更 |
 |---|---|---|
 | 2026-12-23 | v1（冻结） | 初版：REST 配对/注册、WS 握手、会话、输入白名单、24 字节帧头、错误码、心跳、流策略、测试向量 |
+| 2026-12-23 | v1.1（勘误，实现前裁定，`proto` 仍为 1） | §7 帧头 `jpeg_bytes` 由 u16 改 **u32 BE（偏移 20..23）**，取消 `reserved` 字段（原约束 1..524264 与 u16 上限 65535 自相矛盾，>65535 字节的合法帧无法编码）；头长仍 24 字节；Golden vector 与 §13 正反例同步更新。裁定人 architect，提出人 relay-dev（t14）。 |
