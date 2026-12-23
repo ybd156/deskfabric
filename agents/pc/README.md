@@ -192,3 +192,68 @@ E2E 脚本会自动：选空闲端口起 relay（`RELAY_PORT`/`RELAY_BIND=127.0.
 - `ureq 3` 仅用于 REST（无异步）；其 `Transfer-Encoding: chunked` 响应与 JSON 错误体已做适配单测。
 - 输入注入部分与 `enigo` 相比自实现约 400 行（VK 映射 + 扩展键 + Unicode 文本 + 拖拽插值），避免了 enigo 对输入法的不可控行为；若后续要支持输入法组合/死键，可再评估 `enigo`。
 - 采集侧 1280 长边 @15 fps 在 2560×1600 主屏上不足（~9 fps）；后续可用 DXGI Desktop Duplication / Windows Graphics Capture 降低采集开销（`caps.rs` 预留 `capture.backend` 字段语义）。
+
+## 9. Windows 原生客户端 `rd-pc-client`（eframe/egui，非 WebView）
+
+`agents/pc` 的第二个可执行文件：纯 Rust 原生 Win32 桌面 GUI（`eframe 0.31` / `egui 0.31`，`glow` 后端，`default-features=false, features=["glow","default_fonts"]`；**不内嵌浏览器/WebView**，不使用 Python），同一窗口内同时提供「远程控制」（controller）与「本机被控」（host）两个页面。代码位于 `src/bin/rd-pc-client/`（`main.rs`、`app.rs`、`controller.rs`、`host_view.rs`、`host_child.rs`、`theme.rs`）；可复用的库模块为 `src/client_local.rs`（本地配置/配对校验）、`src/client_actions.rs`（输入动作与能力门控）、`src/ws_client.rs`（后台线程 WS 控制端会话）以及 `src/rest.rs` 中的配对/主机 REST 封装（均为客户端服务，不改变原有 `rd-pc-agent` CLI/被控行为）。`Cargo.toml` 已加入 `eframe`、`url`，`Cargo.lock` 已同步。
+
+### 9.1 构建
+
+```powershell
+cd agents\pc
+$env:Path = "D:\AItool\rust\cargo\bin;" + $env:Path
+$env:CARGO_TARGET_DIR = "D:\AItool\rust-target"   # 可选；默认 agents\pc\target
+
+cargo build --locked --release --bin rd-pc-client  # 新客户端
+cargo build --locked --release                     # 同时构建 rd-pc-agent（原有二进制）
+cargo test  --locked --bin rd-pc-client            # 11 个客户端单测（无需显示器/网络）
+```
+
+产物：
+
+- `D:\AItool\rust-target\release\rd-pc-client.exe`（约 8.4 MB）
+- `D:\AItool\rust-target\release\rd-pc-agent.exe`（约 3.7 MB，原有被控端）
+
+命令行：`rd-pc-client.exe [--data-dir <目录>]`；`--help` 显示用法并返回 0，未知参数返回 2。不传 `--data-dir` 时数据根目录为 `%LOCALAPPDATA%\rd-pc-agent`，其中控制端配置在 `<目录>\client\controller.json`，被控端数据在 `<目录>\host\`（`config.json`、`token.dpapi`、日志）。
+
+### 9.2 打包与运行
+
+客户端默认从**自身 exe 所在目录**查找 `rd-pc-agent.exe`，推荐把两个文件放在同一发布目录：
+
+```text
+dist\
+  rd-pc-client\
+    rd-pc-client.exe     # 原生 GUI（控制端 + 本机被控面板）
+    rd-pc-agent.exe      # 随包的被控端独立进程
+```
+
+双击 `rd-pc-client.exe` 即可。`rd-pc-agent.exe` 缺失时客户端仍能启动并在「本机被控」页给出明确错误（也可以在页面里填写其他 exe 路径）；此时「远程控制」页仍可正常使用。首次使用需先有可达的 relay（默认 `http://127.0.0.1:27183`，可用环境变量 `RDPC_RELAY_URL` 或页面输入框覆盖）。
+
+> **Windows SmartScreen**：当前未对可执行文件做 Authenticode 代码签名。从网络/压缩包分发后首次运行时可能出现「Windows 已保护你的电脑」蓝色提示，需点「更多信息」→「仍要运行」；企业分发可先用 `signtool` 对 `rd-pc-client.exe` 与 `rd-pc-agent.exe` 签名。仅从可信来源复制二进制，不要为绕过提示而关闭 SmartScreen。
+
+### 9.3 功能说明
+
+**「远程控制」页（controller）**
+
+- 中继地址（默认取 `RDPC_RELAY_URL` / `http://127.0.0.1:27183`）与 6 位配对码输入，调用 `POST /api/v1/pairing/claim`（`platform="windows"`，默认控制端名「Windows 控制端」）完成配对；`controller_id` 与 token 持久化到 `<目录>\client\controller.json`，重启后自动恢复。
+- `GET /api/v1/controller/pairings` 展示已配对主机及在线状态；支持刷新、解除配对（二次确认，解除当前连接中的主机会先断开）。
+- 连接使用 `tokio-tungstenite`（后台线程 + 独立 tokio runtime）：发送 `hello`（role=controller）→ `session.request(preset)` → 处理 `session.opened` / `session.capabilities` / `stream.state` / `error` / `session.closed`；按 24 字节 `RD` 帧头解析二进制帧，`image` crate 解码 JPEG，上传为 egui 纹理并按比例居中显示。界面显示连接状态、实测显示 FPS、主机上报 FPS、RTT、画面分辨率，以及会话 ID / 协议版本 / 后端。
+- 画质档位 `low / balanced / high`，连接后切换会发送 `stream.configure`；输入按 `session.capabilities` 做门控（不支持时按钮禁用/不发送）。
+- 鼠标：在画面上左键单击/双击、右键/中键单击（`pointer.click`，`button` + `count`）、按住左键拖动（`pointer.down` → 节流 `pointer.move` → `pointer.up`，归一化坐标）、悬停移动（`pointer.move`）与滚轮（`pointer.scroll`，整数档位 `[-20,20]`）；坐标归一到 `[0,1]`。
+- 键盘：点击画面聚焦后捕获按键，映射 `Enter/Escape/Tab/Backspace/Delete/Insert/Home/End/PageUp/PageDown/方向键/Space/F1..F12` 等协议键，以及带修饰键的方向键/功能键等；文本输入框通过 `text` 发送任意 Unicode 文本（含中文）。画面上另有屏幕按钮：返回（Back/Escape）、Home、Escape、Enter、Backspace、Tab、D-pad 与中心确认；这些按钮不依赖物理键盘焦点，方便触摸屏/远程点击场景。
+
+**「本机被控」页（host）**
+
+- 本机被控端作为**独立随包进程**运行：点击「启动本机被控」会以 `rd-pc-agent.exe run --relay <中继地址> --name <主机名> --data-dir <目录>\host` 启动子进程（Windows 下 `CREATE_NO_WINDOW`，不弹额外控制台），「停止」结束该进程；关闭客户端窗口时自动结束后台被控进程。若需要让本机长期被控，可改用 `rd-pc-agent.exe` 自带的 CLI 或服务化方式单独运行，客户端只是启停与观测面板。
+- 界面可编辑中继地址、主机名与 `rd-pc-agent.exe` 路径（留空用同目录默认值），显示实际使用的数据目录与可执行文件路径。
+- 右侧实时显示被控进程 stdout/stderr 日志尾部（最多保留 400 行，可勾选自动滚动）；启动参数或可执行文件错误会显示在状态框中。
+- 「生成配对码」：读取 `<目录>\host\config.json` 与 `token.dpapi` 中的主机凭据，调用 relay `POST /api/v1/pairing/codes`（`Authorization: Bearer <device_token>`）生成一次性 6 位配对码，显示为 `123 456` 并本地倒计时（复用库 `rest::RestClient`、`config`、`secrets` 与 `client_local::normalize_relay_url`，无需解析子进程输出）；主机尚未注册到中继时会给出明确失败原因。生成成功的配对码可立即在另一台电脑的「远程控制」页输入。
+
+### 9.4 客户端已知限制
+
+- 仅 Windows 桌面；`eframe` 使用 `glow`（OpenGL）后端，极老显卡/远程桌面无 OpenGL 时可能无法创建窗口（可改用 `wgpu` 后端，但需增加依赖与体积）。
+- 与 agent 相同的边界：不采集/点击 UAC 安全桌面、锁屏、Ctrl+Alt+Del，只采集主显示器；详见 §7。被控进程以当前用户权限运行，操作管理员窗口需以管理员身份启动 `rd-pc-agent.exe`。
+- 物理键盘快捷键受 egui/系统焦点影响：字母/数字与普通符号、空格、编辑键、方向键、F1–F12 已支持；`Ctrl+C/V/X/A` 等组合键默认被系统/egui 拦截或用于界面操作，不保证透传到被控端（可在远程画面中使用屏幕按钮或远端文本框粘贴/输入；`text` 输入框可用于批量发送文本）。`Win` 键、输入法组合键/死键未映射。
+- 控制端 token 以明文 JSON 保存在当前用户数据目录 `<目录>\client\controller.json`，依赖 Windows 用户目录 ACL 保护；请勿分享该文件。被控端 token 仍使用 DPAPI 加密（`token.dpapi`）。
+- 仅支持单主机单会话（协议限制）；未实现剪贴板同步、文件传输、音频、多显示器选择；连接中断自动重连由 `ws_client` 负责（客户端显示重连状态）。
+- 未签名 exe 的 SmartScreen 提示见 §9.2；当前无自动更新与安装程序，按目录复制分发即可。

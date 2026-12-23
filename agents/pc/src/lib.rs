@@ -6,6 +6,8 @@
 pub mod backoff;
 pub mod caps;
 pub mod capture;
+pub mod client_actions;
+pub mod client_local;
 pub mod config;
 pub mod display;
 pub mod dpi;
@@ -19,3 +21,4 @@ pub mod session;
 pub mod stream;
 pub mod testing;
 pub mod timeutil;
+pub mod ws_client;

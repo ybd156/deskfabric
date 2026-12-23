@@ -83,6 +83,18 @@ pub struct PairingCode {
     pub ttl_s: u64,
 }
 
+/// Result of claiming a pairing code as a controller
+/// (`POST /api/v1/pairing/claim`, PROTOCOL.md §4.5).
+#[derive(Debug, Clone, PartialEq)]
+pub struct ControllerClaim {
+    pub controller_id: String,
+    pub controller_token: String,
+    pub host_device_id: String,
+    pub host_name: String,
+    pub host_platform: String,
+    pub proto: u64,
+}
+
 /// Blocking relay REST client (ureq). Cheap to clone; the inner agent pools
 /// nothing and opens one TCP connection per request, which is fine for the
 /// low-rate host control plane.
@@ -234,6 +246,47 @@ impl RestClient {
         self.delete(&path, device_token)?;
         Ok(())
     }
+
+    /// `POST /api/v1/pairing/claim` — a controller claims a 6-digit pairing
+    /// code and receives its `controller_id` / `controller_token` (§4.5).
+    ///
+    /// No bearer token is sent: possession of the one-time pairing code is the
+    /// proof of authorization.
+    pub fn claim_pairing(
+        &self,
+        code: &str,
+        controller_name: &str,
+        platform: &str,
+    ) -> Result<ControllerClaim, RestError> {
+        let body = json!({
+            "code": code,
+            "controller": {
+                "name": controller_name,
+                "platform": platform,
+            },
+        });
+        let (_, text) = self.post_json("/api/v1/pairing/claim", None, None, &body)?;
+        parse_controller_claim(&text)
+    }
+
+    /// `GET /api/v1/controller/pairings` — hosts paired with this controller.
+    pub fn list_controller_pairings(&self, controller_token: &str) -> Result<Value, RestError> {
+        let (_, text) = self.get("/api/v1/controller/pairings", controller_token)?;
+        serde_json::from_str(&text)
+            .map_err(|e| RestError::transport(format!("controller pairings body: {e}")))
+    }
+
+    /// `DELETE /api/v1/controller/pairings/{device_id}` — revoke the pairing
+    /// with one host.
+    pub fn delete_controller_pairing(
+        &self,
+        controller_token: &str,
+        host_device_id: &str,
+    ) -> Result<(), RestError> {
+        let path = format!("/api/v1/controller/pairings/{host_device_id}");
+        self.delete(&path, controller_token)?;
+        Ok(())
+    }
 }
 
 fn parse_registration(text: &str, fallback_id: Option<&str>) -> Result<Registration, RestError> {
@@ -253,6 +306,46 @@ fn parse_registration(text: &str, fallback_id: Option<&str>) -> Result<Registrat
     Ok(Registration {
         device_id,
         device_token,
+    })
+}
+
+fn parse_controller_claim(text: &str) -> Result<ControllerClaim, RestError> {
+    let v: Value = serde_json::from_str(text)
+        .map_err(|e| RestError::transport(format!("pairing claim body: {e}")))?;
+    let controller_id = v
+        .get("controller_id")
+        .and_then(|x| x.as_str())
+        .ok_or_else(|| RestError::transport("claim response missing `controller_id`".into()))?
+        .to_string();
+    let controller_token = v
+        .get("controller_token")
+        .and_then(|x| x.as_str())
+        .ok_or_else(|| RestError::transport("claim response missing `controller_token`".into()))?
+        .to_string();
+    let host = v.get("host");
+    let host_device_id = host
+        .and_then(|h| h.get("device_id"))
+        .and_then(|x| x.as_str())
+        .ok_or_else(|| RestError::transport("claim response missing `host.device_id`".into()))?
+        .to_string();
+    let host_name = host
+        .and_then(|h| h.get("name"))
+        .and_then(|x| x.as_str())
+        .unwrap_or("")
+        .to_string();
+    let host_platform = host
+        .and_then(|h| h.get("platform"))
+        .and_then(|x| x.as_str())
+        .unwrap_or("")
+        .to_string();
+    let proto = v.get("proto").and_then(|x| x.as_u64()).unwrap_or(1);
+    Ok(ControllerClaim {
+        controller_id,
+        controller_token,
+        host_device_id,
+        host_name,
+        host_platform,
+        proto,
     })
 }
 
@@ -454,5 +547,47 @@ mod tests {
         let err = client.healthz().unwrap_err();
         assert_eq!(err.status, None);
         assert_eq!(err.code, "TRANSPORT");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn claim_pairing_parses_controller_credentials() {
+        let body = r#"{"controller_id":"ctl_8b2d4e6f0a1c3e57","controller_token":"rdt_ctl_secret","host":{"device_id":"dev_3f9a1c02b7d4e615","name":"客厅电视","platform":"android_tv"},"proto":1}"#;
+        let (base, handle) = spawn_stub(vec![(200, body.to_string())]).await;
+        let client = RestClient::new(&base);
+        let claim = client.claim_pairing("042917", "我的 Windows", "windows").unwrap();
+        assert_eq!(claim.controller_id, "ctl_8b2d4e6f0a1c3e57");
+        assert_eq!(claim.controller_token, "rdt_ctl_secret");
+        assert_eq!(claim.host_device_id, "dev_3f9a1c02b7d4e615");
+        assert_eq!(claim.host_name, "客厅电视");
+        assert_eq!(claim.host_platform, "android_tv");
+        assert_eq!(claim.proto, 1);
+        let seen = handle.await.unwrap();
+        let req = &seen[0];
+        assert!(req.starts_with("POST /api/v1/pairing/claim HTTP/1.1"), "{req}");
+        assert!(!req.to_ascii_lowercase().contains("authorization:"), "{req}");
+        assert!(req.contains("\"code\": \"042917\""), "{req}");
+        assert!(req.contains("\"platform\": \"windows\""), "{req}");
+        assert!(req.contains("\"name\": \"我的 Windows\""), "{req}");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn lists_and_deletes_controller_pairings_with_bearer() {
+        let list_body = r#"{"hosts":[{"device_id":"dev_1","name":"Office PC","platform":"windows","paired_at":1,"online":true}]}"#;
+        let (base, handle) = spawn_stub(vec![
+            (200, list_body.to_string()),
+            (204, String::new()),
+        ])
+        .await;
+        let client = RestClient::new(&base);
+        let list = client.list_controller_pairings("rdt_ctl").unwrap();
+        assert_eq!(list["hosts"][0]["device_id"], "dev_1");
+        assert_eq!(list["hosts"][0]["online"], true);
+        client.delete_controller_pairing("rdt_ctl", "dev_1").unwrap();
+        let seen = handle.await.unwrap();
+        let low: Vec<String> = seen.iter().map(|s| s.to_ascii_lowercase()).collect();
+        assert!(low[0].starts_with("get /api/v1/controller/pairings"), "{}", seen[0]);
+        assert!(low[0].contains("authorization: bearer rdt_ctl"), "{}", seen[0]);
+        assert!(low[1].starts_with("delete /api/v1/controller/pairings/dev_1"), "{}", seen[1]);
+        assert!(low[1].contains("authorization: bearer rdt_ctl"), "{}", seen[1]);
     }
 }
