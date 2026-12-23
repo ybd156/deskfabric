@@ -246,10 +246,13 @@ final class ControllerClient: NSObject {
             self.streamState = nil
             self.stage = .closed
             if let task = task {
-                if let sid = sid,
-                   let env = ControllerMessages.sessionClose(sessionId: sid, reason: "user_closed", id: self.nextId("c")),
-                   let text = env.encode() {
-                    task.send(.string(text)) { _ in
+                if let sid = sid {
+                    let env = ControllerMessages.sessionClose(sessionId: sid, reason: "user_closed", id: self.nextId("c"))
+                    if let text = env.encode() {
+                        task.send(.string(text)) { _ in
+                            task.cancel(with: .normalClosure, reason: nil)
+                        }
+                    } else {
                         task.cancel(with: .normalClosure, reason: nil)
                     }
                 } else {

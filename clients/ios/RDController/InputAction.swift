@@ -185,7 +185,7 @@ enum ControllerInput {
     static let scrollStepPx: Double = 48.0
 
     static func clampUnit(_ v: Double) -> Double {
-        if v.isNaN() { return 0.0 }
+        if v.isNaN { return 0.0 }
         return min(max(v, 0.0), 1.0)
     }
 
@@ -247,7 +247,7 @@ enum ControllerInput {
         guard pointerEnabled(caps: caps, kind: InputAction.pointerScroll) else { return nil }
         let step = stepPx <= 0.0 ? scrollStepPx : stepPx
         func notch(_ px: Double) -> Int {
-            if px == 0.0 || px.isNaN() { return 0 }
+            if px == 0.0 || px.isNaN { return 0 }
             let raw = Int((-px / step).rounded())
             if raw == 0 { return px > 0 ? -1 : 1 }
             return min(max(raw, -InputAction.scrollLimit), InputAction.scrollLimit)
