@@ -23,6 +23,7 @@ import android.widget.Button
 import android.widget.EditText
 import android.widget.LinearLayout
 import android.widget.TextView
+import com.remotedesktop.tv.control.TvControlActivity
 import com.remotedesktop.tv.runtime.TvHostRuntime
 import com.remotedesktop.tv.ui.GuideStep
 import com.remotedesktop.tv.ui.HostPhase
@@ -55,6 +56,7 @@ class TvMainActivity : Activity() {
     private lateinit var a11yButton: Button
     private lateinit var revokeButton: Button
     private lateinit var relayButton: Button
+    private lateinit var controlButton: Button
 
     private var relayUrl: String = ""
     private var hintText: String? = null
@@ -323,11 +325,21 @@ class TvMainActivity : Activity() {
         a11yButton = tvButton("无障碍设置") { openAccessibilitySettings() }
         revokeButton = tvButton("撤销全部配对") { confirmRevokeAll() }
         relayButton = tvButton("修改中继地址") { editRelayUrl() }
+        // Controller mode: this TV drives another paired host (phone or TV). Opens TvControlActivity.
+        controlButton = tvButton(getString(R.string.action_open_controller)) {
+            startActivity(Intent(this, TvControlActivity::class.java))
+        }
 
         val bar = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
         bar.addView(buttonRow(hostButton, modeButton, projectionButton))
         bar.addView(
             buttonRow(a11yButton, revokeButton, relayButton),
+            LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT,
+            ).apply { topMargin = dp(8) },
+        )
+        bar.addView(
+            buttonRow(controlButton),
             LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT,
             ).apply { topMargin = dp(8) },
@@ -367,6 +379,12 @@ class TvMainActivity : Activity() {
         a11yButton.nextFocusUpId = hostButton.id
         revokeButton.nextFocusUpId = modeButton.id
         relayButton.nextFocusUpId = projectionButton.id
+
+        // Third row: controller mode entry. D-pad down from the second row reaches it.
+        controlButton.nextFocusUpId = a11yButton.id
+        a11yButton.nextFocusDownId = controlButton.id
+        revokeButton.nextFocusDownId = controlButton.id
+        relayButton.nextFocusDownId = controlButton.id
     }
 
     // ---------------------------------------------------------------------------------------

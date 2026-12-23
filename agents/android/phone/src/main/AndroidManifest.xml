@@ -39,6 +39,14 @@
             </intent-filter>
         </activity>
 
+        <!-- Controller mode: this phone drives another host (uses the shared core controller). -->
+        <activity
+            android:name=".ui.ControllerActivity"
+            android:configChanges="orientation|screenSize|screenLayout|keyboardHidden"
+            android:exported="false"
+            android:label="@string/controller_title"
+            android:windowSoftInputMode="adjustResize" />
+
         <!-- Keeps the host WebSocket + capture loop alive in the background. -->
         <service
             android:name=".PhoneHostService"

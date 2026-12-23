@@ -178,3 +178,43 @@ $g='D:\AItool\gradle-8.14.6\bin\gradle.bat'; $p='C:\Users\Z\AppData\Local\Temp\r
 - 帧：24 B 头 + JPEG；`magic` = `"RD"`（0x52 0x44），`version=1`，`seq` 自增，`flags` bit0 = keyframe；上限 512 KiB / 7680 px。
 - 错误码：`INVALID_REQUEST`、`UNSUPPORTED_TYPE`、`UNSUPPORTED_VERSION`、`AUTH_REQUIRED`、`AUTH_FAILED`、`FORBIDDEN`、`NOT_FOUND`、`HOST_OFFLINE`、`SESSION_BUSY`、`SESSION_NOT_FOUND`、`PAYLOAD_TOO_LARGE`、`FRAME_TOO_LARGE`、`INVALID_FRAME`、`INVALID_ACTION`、`UNSUPPORTED_ACTION`、`ACTION_FAILED`、`PAIR_CODE_INVALID`、`PAIR_CODE_EXPIRED`、`PAIR_CODE_USED`、`PAIR_ATTEMPTS_EXCEEDED`、`RATE_LIMITED`、`DEVICE_REPLACED`、`HEARTBEAT_TIMEOUT`、`SHUTDOWN`、`INTERNAL`。
 - 流策略：`low` 640 长边@8fps q55 / `balanced` 960@12 q65 / `high` 1280@15 q72；3 s 窗口 `actual_fps < 0.6×target` → 降一档；`low` 下 fps 8→6→4；只降不升，显式 `stream.configure` 重置。
+
+---
+
+## 7. 控制端（Controller）共享实现 — `com.remotedesktop.core.controller`
+
+手机 App 与 TV App 复用的原生控制端逻辑，纯 Kotlin/JVM（仅依赖 OkHttp/org.json 与 core 既有 `Json`/`Envelope`/`FrameCodec`/`InputAction`/`Transport`/`OkHttpTransport`/`Scheduler`/`ExecutorScheduler`）：
+
+| 文件 | 内容 |
+|---|---|
+| `ControllerModels.kt` | `ControllerPlatform`（`ANDROID = "android"`、`ANDROID_TV = "android_tv"`、`KNOWN`）、`ControllerCredentials(controllerId, controllerToken)`（`validate()` / `isValid()` 校验 `ctl_…`/`rdt_…` 格式）、`ControllerHost(deviceId, name, platform, pairedAt, online)`、`ControllerClaimResult(controllerId, controllerToken, host, proto)` + `credentials()`、`ControllerStage`（`IDLE, CONNECTING, HANDSHAKING, READY, REQUESTING, IN_SESSION, RECONNECT_WAIT, CLOSED, FAILED`）、`ControllerSnapshot`（`stage, sessionId, host, hostName, hostPlatform, capabilities, stream, streamState, frameSeq, dropped, lastErrorCode, lastErrorMessage, reconnectAttempt`；派生 `inSession / canSendInput / watchOnly`）、`ControllerFrame(header, jpeg)`、`ControllerFrames.decode/tryDecode`（`FrameCodec.validate` 校验 24B 头后切出 JPEG）、`ControllerMessages`（`hello`, `sessionRequest`, `sessionClose`, `input`, `streamConfigure` 的 Envelope 组装）、`parseControllerStreamState`、`ControllerInput`（`normalize/clampUnit`, `pointerEnabled/keyEnabled/textEnabled/supportedKeys`, `tap/drag/scroll/swipeScroll/key/text` 能力门控与白名单校验, `notch`）、`ControllerInputLimiter`（`Protocol.MAX_INPUT_MSG_PER_SEC` / `INPUT_BURST` 令牌桶，`tryAcquire/reset`） |
+| `ControllerRestClient.kt` | `ControllerRestClient(baseUrl, token: String? = null)`：`claim(code, controllerName, platform): ControllerClaimResult` → `POST /api/v1/pairing/claim`（body `code/name/platform`，解析 `controller_id/controller_token/host/…`）；`listPairings(): List<ControllerHost>` → `GET /api/v1/controller/pairings`；`unpair(deviceId): Boolean` → `DELETE /api/v1/controller/pairings/{deviceId}`；`wsUrl()`；伴生 `wsUrlFor(baseUrl)`、`parseClaimResponse`。401 → `AUTH_FAILED`，404 → `NOT_FOUND` |
+| `ControllerCredentialStore.kt` | `interface ControllerCredentialStore { load(): ControllerCredentials?; save(...); clear() }`；`InMemoryControllerCredentialStore`（测试/预览）；`EncryptedControllerCredentialStore(context)`（Android Keystore AES-256-GCM 加密 `controller_token`，密文+IV+非密 `controller_id` 存私有 SharedPreferences，keystore 别名与 host 的 `EncryptedTokenStore` 分离；解密失败 `load()` 返回 null 以便重新配对） |
+| `ControllerClient.kt` | `ControllerClient(rest, credentials, clientName = "Android", platform = ControllerPlatform.ANDROID, version = null, transportFactory = { OkHttpTransport() }, schedulerFactory = { ExecutorScheduler("rd-controller-client") }, clock, nanoClock, backoffMs)`。`val state: StateFlow<ControllerSnapshot>`、`currentState`、`var listener: Listener?`（`onState/onFrame/onError`）；`connect()`、`requestSession(hostDeviceId, preset = BALANCED)`、`closeSession(reason = "user_closed")`、`disconnect()`、`release()`、`configureStream(preset, fps, longEdge, quality)`、`sendInput(InputAction)`、`isActionSupported(action, caps)`、`sendTap(x, y, width, height)`、`sendDrag(fromX, fromY, toX, toY, width, height, durationMs = DRAG_DEFAULT_MS)`、`sendSwipeScroll(x, y, width, height, dxPx, dyPx)`、`sendKey(code)`、`sendText(text)`。流程：WS 连 `rest.wsUrl()` → `hello`（`role:"controller"`, `controller_id`, `controller_token`, `client{name, platform, version}`, `proto:1`）→ `hello.ok` → `READY` → `session.request` → `session.opened`（`capabilities/stream`）→ `IN_SESSION`（二进制帧 `ControllerFrames.decode` 后经 `onFrame` 交付 JPEG，`frameSeq/dropped` 记录；`stream.state` 更新 `streamState`）；`session.closed`/`closeSession()` → `READY`；传输中断 → `RECONNECT_WAIT`，退避 0.5/1/2/4/8/10 s 后重新 hello 并重发 `session.request`；致命 close code 4001/4002/4005/4006/4011 → `FAILED` 不重试。输入发送前经 `ControllerInputLimiter` 限速。 |
+
+装配示例（与 App 源码一致）：
+
+```kotlin
+val creds = EncryptedControllerCredentialStore(context).load() ?: return
+val rest = ControllerRestClient(relayUrl, creds.controllerToken)
+val client = ControllerClient(
+    rest = rest,
+    credentials = creds,
+    clientName = "Android 手机控制器",
+    platform = ControllerPlatform.ANDROID, // TV: ControllerPlatform.ANDROID_TV
+    version = BuildConfig.VERSION_NAME,
+)
+client.listener = object : ControllerClient.Listener {
+    override fun onState(state: ControllerSnapshot) { /* 阶段/能力/错误 */ }
+    override fun onFrame(frame: ControllerFrame) { /* frame.jpeg: ByteArray */ }
+    override fun onError(code: String?, message: String) { }
+}
+client.connect()
+client.requestSession(host.deviceId, Preset.BALANCED)
+```
+
+配对：`ControllerRestClient(url).claim(code, name, ControllerPlatform.ANDROID)` → `creds.save(result.credentials())`；主机列表 `ControllerRestClient(url, token).listPairings()`；解除配对 `unpair(host.deviceId)`。
+
+单测（纯 JVM，无 Robolectric）：`ControllerClientTest` 29 例（MockWebServer 真 WebSocket：hello 顺序、session.request/opened、帧解码与丢弃、输入门控与 JSON、preset/stream.configure、错误码、重连/关闭）与 `ControllerInputTest` 18 例（归一化、拖拽/滚动/限速/白名单）。合计 core 125 例通过。
+
+TV 使用 `ControllerPlatform.ANDROID_TV = "android_tv"`（relay/protocol 侧由 lead 登记为已知平台；未登记前 claim 返回的错误由 UI 原样展示）。

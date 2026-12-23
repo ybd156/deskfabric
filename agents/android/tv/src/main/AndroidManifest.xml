@@ -42,6 +42,14 @@
             </intent-filter>
         </activity>
 
+        <!-- Controller mode: this TV drives another paired host (D-pad mapped to key actions). -->
+        <activity
+            android:name=".control.TvControlActivity"
+            android:exported="false"
+            android:label="@string/controller_title"
+            android:screenOrientation="landscape"
+            android:theme="@style/Theme.RdTv" />
+
         <!-- Host service: owns the HostAgent/BackendManager runtime. -->
         <service
             android:name=".TvHostService"

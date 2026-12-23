@@ -7,4 +7,6 @@
     <!-- Pairing code card: README (zh) titles come from these; the UI code uses literals for dynamic rows. -->
     <string name="pairing_title">Pairing code</string>
     <string name="pairing_hint">Enter this 6-digit code on the controller. Valid for 5 minutes.</string>
+    <string name="action_open_controller">控制其他设备（控制端模式）</string>
+    <string name="controller_title">控制端模式</string>
 </resources>

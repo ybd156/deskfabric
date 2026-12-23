@@ -213,7 +213,7 @@ gradle '-Dorg.gradle.jvmargs=-Xmx2g -Dfile.encoding=GBK' :tv:assembleDebug :tv:t
 cd agents\android
 gradle '-Dorg.gradle.jvmargs=-Xmx2g -Dfile.encoding=GBK' :tv:testDebugUnitTest --console=plain
 # 报告：agents/android/tv/build/reports/tests/testDebugUnitTest/index.html
-# 最近一次实测：TvInputCapsTest 5 / TvBackendManagerTest 14 / TvUiModelTest 10，共 29 个用例，0 失败 0 跳过
+# 最近一次实测：TvInputCapsTest 5 / TvBackendManagerTest 14 / TvUiModelTest 10 / TvControlUiTest 17（控制端 D-pad 映射），共 46 个用例，0 失败 0 跳过
 ```
 
 - `TvInputCapsTest`：API 31+/28–30 键表、无 pointer、无障碍关闭 = `InputCapabilities.NONE`、
@@ -256,3 +256,39 @@ gradle '-Dorg.gradle.jvmargs=-Xmx2g -Dfile.encoding=GBK' :tv:testDebugUnitTest -
   手机端 `RdAccessibilityService` 已按预期移除）；`:tv:testDebugUnitTest` 29 个单测全部通过（需上面的 GBK
   守护进程规避参数，见 §7/§8）。**未做**：真机/模拟器安装运行、真机中继联调、无障碍全局动作与 MediaProjection
   的真机行为验证。
+
+---
+
+## 10. Controller mode (控制端模式，新增)
+
+The TV app is now both **Host (existing)** and **Controller (new)**: it can drive another paired host (a phone or another TV) from the remote.
+
+### 10.1 Entry & D-pad navigation
+
+- From `TvMainActivity`, press **DPAD_DOWN** from the second button row to reach the full-width button「控制其他设备（控制端模式）」(`@string/action_open_controller`) and press OK → `TvControlActivity` (landscape, platform `Activity`, no AndroidX).
+- `TvControlActivity` focus order: `btnRelay` → `etCode` → `btnClaim` → paired-host list (each host is a focusable button; OK connects, OK again disconnects) → preset buttons → right panel:
+  - `ivScreen` (remote screen, `FIT_CENTER`) is focusable. When focused, hardware D-pad keys behave as remote input: **DPAD arrows → `DpadUp/Down/Left/Right` key actions** (only when the host advertises them), **OK / ENTER → `DpadCenter` key action**, or if `DpadCenter` is unsupported but pointer `click` is supported → **pointer click at the frame center**; **BACK → `Back`**, **ESCAPE → `Escape`**, **HOME → `Home`** (each only if advertised). Unsupported keys are swallowed and an error hint is shown; when `Back` is unsupported the hardware BACK key never leaves the activity from within the session.
+  - **Long-press OK** on the focused screen releases focus back to the on-screen controls (message: 「已移出画面焦点…」); press「聚焦画面」to return.
+  - Bottom button rows (always reachable with D-pad when screen is not focused): `Back`(→`Back`), `Home`(→`Home`), `Esc`(→`Escape`), `Enter`(→`Enter`), 「点击画面中心」 (→ `pointer.click` at frame center), and 「聚焦画面 / 刷新主机 / 忘记配对 / 退出控制端」.
+  - All buttons are disabled (`isEnabled=false`, dimmed) when the host `capabilities` do not allow the action.
+- Pairing flow: edit relay URL (normalized via `TvUiModel.normalizeRelayUrl`, persisted in `tv_prefs`), enter 6-digit code, claim (`platform:"android_tv"`, name「Android TV 控制器」; credentials in `EncryptedControllerCredentialStore`), pick a paired host and connect. `session.request` → `session.opened` → live JPEG frames rendered on `ivScreen`; auto-focus moves to `ivScreen` when the session opens and back to `btnLeave` when it closes.
+
+### 10.2 Code
+
+- `src/main/kotlin/com/remotedesktop/tv/control/TvControlModels.kt` — pure logic `TvControlUi` (`screenKey(keyCode, caps)`, `keyEnabled`, `clickEnabled`, `centerPoint`, `aspectFitRect`, labels/hints)
+- `src/main/kotlin/com/remotedesktop/tv/control/TvControlActivity.kt` — native UI + `ControllerRestClient` / `ControllerClient` wiring
+- `TvMainActivity.kt` — third button row「控制其他设备（控制端模式）」with explicit `nextFocusDownId`/`nextFocusUpId` wiring; existing host UI unchanged
+- manifest — `.control.TvControlActivity` (`exported=false`, landscape, `Theme.RdTv`); strings — `action_open_controller`, `controller_title`
+- tests — `src/test/kotlin/com/remotedesktop/tv/control/TvControlUiTest.kt` (17 cases: D-pad mapping/gating, center fallback, geometry, labels/hints)
+
+### 10.3 Test/build status (local, 2026-12-23)
+
+- `:tv:testDebugUnitTest` — **46 tests, 0 failed** (TvInputCapsTest 5 / TvBackendManagerTest 14 / TvUiModelTest 10 / TvControlUiTest 17)
+- `:tv:assembleDebug` — BUILD SUCCESSFUL → `agents/android/tv/build/outputs/apk/debug/tv-debug.apk`
+- `:core:testDebugUnitTest` 125 tests and `:phone:testDebugUnitTest` 35 tests also green; `node agents/android/scripts/check_phone_static.mjs` 15/15.
+
+### 10.4 Limitations
+
+- `ControllerPlatform.TV = "android_tv"` requires relay/protocol to accept it; until then TV claim shows the relay error.
+- No real-device / TV-emulator run: D-pad focus traversal, key listener, and JPEG frame rendering are verified by compile + pure-logic unit tests only.
+- Hardware keys not listed above (volume, menu, media keys) are passed through to the local activity (not forwarded). No long-press repeat forwarding (repeat events are ignored except the OK long-press-to-release-focus gesture).

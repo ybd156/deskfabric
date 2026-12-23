@@ -1,0 +1,765 @@
+package com.remotedesktop.phone.ui
+
+import android.content.res.ColorStateList
+import android.graphics.BitmapFactory
+import android.graphics.Color
+import android.os.Build
+import android.os.Bundle
+import android.os.SystemClock
+import android.text.InputType
+import android.view.Gravity
+import android.view.MotionEvent
+import android.view.View
+import android.view.ViewGroup
+import android.widget.Button
+import android.widget.EditText
+import android.widget.FrameLayout
+import android.widget.ImageView
+import android.widget.LinearLayout
+import android.widget.ScrollView
+import android.widget.TextView
+import androidx.appcompat.app.AppCompatActivity
+import androidx.core.content.ContextCompat
+import androidx.lifecycle.lifecycleScope
+import com.remotedesktop.core.controller.ControllerClient
+import com.remotedesktop.core.controller.ControllerCredentials
+import com.remotedesktop.core.controller.ControllerFrame
+import com.remotedesktop.core.controller.ControllerHost
+import com.remotedesktop.core.controller.ControllerInput
+import com.remotedesktop.core.controller.ControllerPlatform
+import com.remotedesktop.core.controller.ControllerRestClient
+import com.remotedesktop.core.controller.ControllerSnapshot
+import com.remotedesktop.core.controller.ControllerStage
+import com.remotedesktop.core.controller.EncryptedControllerCredentialStore
+import com.remotedesktop.core.protocol.Preset
+import com.remotedesktop.phone.BuildConfig
+import com.remotedesktop.phone.ControllerGesture
+import com.remotedesktop.phone.RemoteControlUi
+import com.remotedesktop.phone.PhoneSettings
+import com.remotedesktop.phone.R
+import com.remotedesktop.phone.RelayAddress
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
+import java.util.concurrent.atomic.AtomicBoolean
+
+/**
+ * Native controller screen for the phone: claim a pairing code, list paired hosts, connect and
+ * drive the remote desktop with touch (tap / drag / swipe-scroll), on-screen keys and text.
+ *
+ * All UI is built programmatically (the phone module keeps a fixed set of 4 layout XML files);
+ * pure gesture / aspect-fit logic lives in [RemoteControlUi] and is unit-tested on the JVM.
+ * Wire work is delegated to the shared core [ControllerClient] / [ControllerRestClient].
+ */
+class ControllerActivity : AppCompatActivity() {
+
+    private lateinit var settings: PhoneSettings
+    private lateinit var credentialStore: EncryptedControllerCredentialStore
+
+    private var credentials: ControllerCredentials? = null
+    private var restClient: ControllerRestClient? = null
+    private var client: ControllerClient? = null
+    private var controllerName: String = "Android 控制器"
+    private var hosts: List<ControllerHost> = emptyList()
+    private var activeHostId: String? = null
+    private var selectedPreset: Preset = Preset.BALANCED
+    private var renderedHostsSignature: String? = null
+    private var busy = false
+    private var lastSnapshot: ControllerSnapshot = ControllerSnapshot()
+
+    // Frame state shared with the touch listener.
+    private val frameInFlight = AtomicBoolean(false)
+    @Volatile
+    private var frameWidth = 0
+    @Volatile
+    private var frameHeight = 0
+    private var downX = 0f
+    private var downY = 0f
+    private var downAt = 0L
+
+    private val keyButtons = ArrayList<Pair<Button, String>>()
+    private val presetButtons = LinkedHashMap<Preset, Button>()
+
+    private lateinit var tvStatus: TextView
+    private lateinit var tvError: TextView
+    private lateinit var tvHint: TextView
+    private lateinit var etRelay: EditText
+    private lateinit var etCode: EditText
+    private lateinit var etName: EditText
+    private lateinit var btnClaim: Button
+    private lateinit var btnRefresh: Button
+    private lateinit var btnForget: Button
+    private lateinit var hostsBox: LinearLayout
+    private lateinit var tvHostsEmpty: TextView
+    private lateinit var screenBox: FrameLayout
+    private lateinit var ivScreen: ImageView
+    private lateinit var etText: EditText
+    private lateinit var btnSendText: Button
+
+    private val listener = object : ControllerClient.Listener {
+        override fun onState(state: ControllerSnapshot) = onSnapshot(state)
+
+        override fun onFrame(frame: ControllerFrame) = onFrameReceived(frame)
+
+        override fun onError(code: String?, message: String) {
+            runOnUiThread { showError("错误 ${code ?: ""}：$message") }
+        }
+    }
+
+    // ---- lifecycle ---------------------------------------------------------------------------
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        settings = PhoneSettings(this)
+        credentialStore = EncryptedControllerCredentialStore(this)
+        credentials = runCatching { credentialStore.load() }.getOrNull()
+        val saved = settings.load()
+        controllerName = Build.MODEL?.trim().takeUnless { it.isNullOrEmpty() } ?: "Android 控制器"
+
+        setContentView(buildUi(saved.relayUrl))
+        bindUi()
+
+        if (credentials != null) {
+            ensureRest()
+            showStatus("已加载控制端凭据，正在刷新主机列表…")
+            refreshHosts()
+        } else {
+            renderHosts()
+            showStatus("未配对：在主机端生成配对码后在此领取")
+        }
+    }
+
+    override fun onDestroy() {
+        disconnectClient()
+        super.onDestroy()
+    }
+
+    // ---- UI construction ---------------------------------------------------------------------
+
+    private fun dp(v: Int): Int = (v * resources.displayMetrics.density + 0.5f).toInt()
+
+    private fun color(id: Int): Int = ContextCompat.getColor(this, id)
+
+    private fun buildUi(initialRelay: String): View {
+        val root = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setBackgroundColor(color(R.color.rd_bg))
+            setPadding(dp(16), dp(12), dp(16), dp(8))
+        }
+
+        val titleRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        titleRow.addView(TextView(this).apply {
+            text = getString(R.string.controller_title)
+            textSize = 20f
+            setTextColor(color(R.color.rd_text))
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+        })
+        tvStatus = TextView(this).apply {
+            textSize = 13f
+            setTextColor(color(R.color.rd_text_dim))
+            gravity = Gravity.END
+        }
+        titleRow.addView(tvStatus)
+        root.addView(titleRow)
+
+        tvError = TextView(this).apply {
+            textSize = 13f
+            setTextColor(color(R.color.rd_error))
+            visibility = View.GONE
+            setPadding(0, dp(4), 0, 0)
+        }
+        root.addView(tvError)
+
+        val scroll = ScrollView(this).apply {
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f,
+            )
+        }
+        val content = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(0, dp(8), 0, dp(16))
+        }
+        scroll.addView(content)
+        root.addView(scroll)
+
+        // --- pairing / relay ------------------------------------------------------------------
+        content.addView(sectionTitle(getString(R.string.controller_section_pair)))
+
+        etRelay = EditText(this).apply {
+            hint = getString(R.string.controller_hint_relay)
+            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_URI
+            setSingleLine(true)
+            setText(initialRelay)
+        }
+        content.addView(etRelay)
+
+        etCode = EditText(this).apply {
+            hint = getString(R.string.controller_hint_code)
+            inputType = InputType.TYPE_CLASS_NUMBER
+            setSingleLine(true)
+            filters = arrayOf(android.text.InputFilter.LengthFilter(6))
+        }
+        content.addView(etCode)
+
+        etName = EditText(this).apply {
+            hint = getString(R.string.controller_hint_name)
+            inputType = InputType.TYPE_CLASS_TEXT
+            setSingleLine(true)
+            setText(controllerName)
+        }
+        content.addView(etName)
+
+        btnClaim = actionButton(getString(R.string.controller_action_claim)) { onClaimClicked() }
+        content.addView(btnClaim)
+
+        val manageRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        btnRefresh = actionButton(getString(R.string.controller_action_refresh)) { refreshHosts() }
+        btnRefresh.layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+        btnForget = actionButton(getString(R.string.controller_action_forget)) { onForgetClicked() }
+        btnForget.layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+        manageRow.addView(btnRefresh)
+        manageRow.addView(btnForget)
+        content.addView(manageRow)
+
+        // --- hosts ----------------------------------------------------------------------------
+        content.addView(sectionTitle(getString(R.string.controller_section_hosts)))
+        tvHostsEmpty = TextView(this).apply {
+            text = getString(R.string.controller_hosts_empty)
+            textSize = 13f
+            setTextColor(color(R.color.rd_text_dim))
+        }
+        content.addView(tvHostsEmpty)
+        hostsBox = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        content.addView(hostsBox)
+
+        // --- remote screen --------------------------------------------------------------------
+        content.addView(sectionTitle(getString(R.string.controller_section_screen)))
+        tvHint = TextView(this).apply {
+            textSize = 12f
+            setTextColor(color(R.color.rd_text_dim))
+            setPadding(0, dp(2), 0, dp(4))
+        }
+        content.addView(tvHint)
+        screenBox = FrameLayout(this).apply {
+            setBackgroundColor(Color.BLACK)
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(240))
+        }
+        ivScreen = ImageView(this).apply {
+            scaleType = ImageView.ScaleType.FIT_CENTER
+            layoutParams = FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT,
+            )
+        }
+        screenBox.addView(ivScreen)
+        content.addView(screenBox)
+
+        // --- presets --------------------------------------------------------------------------
+        content.addView(sectionTitle(getString(R.string.controller_section_preset)))
+        val presetRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        for (preset in Preset.values()) {
+            val b = actionButton(RemoteControlUi.presetLabel(preset)) { onPresetSelected(preset) }
+            b.layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+            presetButtons[preset] = b
+            presetRow.addView(b)
+        }
+        content.addView(presetRow)
+
+        // --- on-screen keys + D-pad -----------------------------------------------------------
+        content.addView(sectionTitle(getString(R.string.controller_section_keys)))
+        val keyRow1 = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        addKeyButton(keyRow1, "Back", "返回")
+        addKeyButton(keyRow1, "Home", "主页")
+        addKeyButton(keyRow1, "Enter", "确认")
+        content.addView(keyRow1)
+
+        val keyRow2 = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        addKeyButton(keyRow2, "DpadUp", "▲")
+        addKeyButton(keyRow2, "DpadLeft", "◀")
+        addKeyButton(keyRow2, "DpadCenter", "●")
+        addKeyButton(keyRow2, "DpadRight", "▶")
+        addKeyButton(keyRow2, "DpadDown", "▼")
+        content.addView(keyRow2)
+
+        // --- text input -----------------------------------------------------------------------
+        val textRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        etText = EditText(this).apply {
+            hint = getString(R.string.controller_hint_text)
+            inputType = InputType.TYPE_CLASS_TEXT
+            setSingleLine(true)
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+        }
+        btnSendText = actionButton(getString(R.string.controller_action_send_text)) { onSendTextClicked() }
+        btnSendText.layoutParams = LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT,
+        )
+        textRow.addView(etText)
+        textRow.addView(btnSendText)
+        content.addView(textRow)
+
+        return root
+    }
+
+    private fun sectionTitle(text: String): TextView = TextView(this).apply {
+        this.text = text
+        textSize = 14f
+        setTextColor(color(R.color.rd_text))
+        setTypeface(typeface, android.graphics.Typeface.BOLD)
+        setPadding(0, dp(12), 0, dp(4))
+    }
+
+    private fun actionButton(label: String, onClick: () -> Unit): Button = Button(this).apply {
+        text = label
+        textSize = 13f
+        isAllCaps = false
+        setTextColor(color(R.color.rd_on_primary))
+        backgroundTintList = ColorStateList.valueOf(color(R.color.rd_primary))
+        minHeight = dp(44)
+        setPadding(dp(8), dp(4), dp(8), dp(4))
+        setOnClickListener { onClick() }
+    }
+
+    private fun addKeyButton(row: LinearLayout, code: String, label: String) {
+        val b = actionButton(label) { client?.sendKey(code) }
+        b.textSize = 12f
+        b.layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
+            setMargins(dp(2), dp(2), dp(2), dp(2))
+        }
+        row.addView(b)
+        keyButtons.add(b to code)
+    }
+
+    // ---- UI wiring ---------------------------------------------------------------------------
+
+    private fun bindUi() {
+        ivScreen.setOnTouchListener { v, event ->
+            val c = client
+            when (event.actionMasked) {
+                MotionEvent.ACTION_DOWN -> {
+                    downX = event.x
+                    downY = event.y
+                    downAt = SystemClock.elapsedRealtime()
+                    true
+                }
+                MotionEvent.ACTION_UP -> {
+                    if (c != null) handleScreenTouch(c, v, event)
+                    true
+                }
+                MotionEvent.ACTION_CANCEL -> true
+                else -> true
+            }
+        }
+        updatePresetButtons()
+    }
+
+    private fun handleScreenTouch(c: ControllerClient, view: View, event: MotionEvent) {
+        val fw = frameWidth
+        val fh = frameHeight
+        if (fw <= 0 || fh <= 0 || view.width <= 0 || view.height <= 0) return
+        val duration = SystemClock.elapsedRealtime() - downAt
+        val gesture = RemoteControlUi.classifyTouch(
+            downX, downY, event.x, event.y, duration,
+            view.width.toFloat(), view.height.toFloat(), fw, fh,
+            slopPx = RemoteControlUi.TAP_SLOP_PX * resources.displayMetrics.density,
+        ) ?: return
+        when (gesture) {
+            is ControllerGesture.Tap -> c.sendTap(gesture.x.toDouble(), gesture.y.toDouble(), fw, fh)
+            is ControllerGesture.Drag -> c.sendDrag(
+                gesture.fromX.toDouble(), gesture.fromY.toDouble(),
+                gesture.toX.toDouble(), gesture.toY.toDouble(),
+                fw, fh, gesture.durationMs,
+            )
+            is ControllerGesture.Scroll -> c.sendSwipeScroll(
+                gesture.x.toDouble(), gesture.y.toDouble(), fw, fh,
+                gesture.dxPx.toDouble(), gesture.dyPx.toDouble(),
+            )
+        }
+    }
+
+    // ---- user actions ------------------------------------------------------------------------
+
+    private fun relayUrlOrDefault(): String {
+        val typed = RelayAddress.normalize(etRelay.text.toString())
+        return typed.ifEmpty { RelayAddress.normalize(settings.load().relayUrl) }
+    }
+
+    private fun persistRelayUrl(url: String) {
+        val cur = settings.load()
+        if (cur.relayUrl != url) settings.save(url, cur.deviceName, cur.enrollSecret)
+    }
+
+    private fun controllerDisplayName(): String =
+        etName.text.toString().trim().ifEmpty { "Android 控制器" }.take(64)
+
+    private fun onClaimClicked() {
+        val code = etCode.text.toString().trim()
+        if (!Regex("\\d{6}").matches(code)) {
+            showError("请输入主机上显示的 6 位数字配对码")
+            return
+        }
+        val url = relayUrlOrDefault()
+        if (url.isEmpty()) {
+            showError("请填写中继地址")
+            return
+        }
+        persistRelayUrl(url)
+        val name = controllerDisplayName()
+        if (busy) return
+        setBusy(true)
+        lifecycleScope.launch {
+            val result = withContext(Dispatchers.IO) {
+                runCatching {
+                    val rest = ControllerRestClient(url)
+                    val claimed = rest.claim(code, name, ControllerPlatform.ANDROID)
+                    controllerName = name
+                    claimed
+                }
+            }
+            setBusy(false)
+            result.onSuccess { claimed ->
+                val creds = claimed.credentials()
+                credentials = creds
+                runCatching { credentialStore.save(creds) }
+                restClient = ControllerRestClient(url, creds.controllerToken)
+                etCode.setText("")
+                hideError()
+                showStatus("配对成功：${claimed.host.name}")
+                refreshHosts()
+            }.onFailure { showError("配对失败：${describe(it)}") }
+        }
+    }
+
+    private fun onForgetClicked() {
+        disconnectClient()
+        runCatching { credentialStore.clear() }
+        credentials = null
+        restClient = null
+        hosts = emptyList()
+        activeHostId = null
+        renderedHostsSignature = null
+        renderHosts()
+        hideError()
+        showStatus("已清除控制端凭据，可重新领取配对码")
+    }
+
+    private fun ensureRest(): ControllerRestClient? {
+        val creds = credentials ?: return null
+        restClient?.let { return it }
+        val rest = ControllerRestClient(relayUrlOrDefault(), creds.controllerToken)
+        restClient = rest
+        return rest
+    }
+
+    private fun refreshHosts() {
+        val creds = credentials
+        if (creds == null) {
+            renderHosts()
+            showStatus("未配对：请先领取配对码")
+            return
+        }
+        val url = relayUrlOrDefault()
+        persistRelayUrl(url)
+        if (busy) return
+        setBusy(true)
+        lifecycleScope.launch {
+            val result = withContext(Dispatchers.IO) {
+                runCatching {
+                    val rest = restClient ?: ControllerRestClient(url, creds.controllerToken).also { restClient = it }
+                    rest.token = creds.controllerToken
+                    rest.listPairings()
+                }
+            }
+            setBusy(false)
+            result.onSuccess { list ->
+                hosts = list
+                renderedHostsSignature = null
+                renderHosts()
+                hideError()
+                showStatus("已配对主机 ${list.size} 台")
+            }.onFailure { showError("刷新主机失败：${describe(it)}") }
+        }
+    }
+
+    private fun onUnpairClicked(host: ControllerHost) {
+        val rest = ensureRest() ?: return
+        if (activeHostId == host.deviceId) disconnectClient()
+        if (busy) return
+        setBusy(true)
+        lifecycleScope.launch {
+            val result = withContext(Dispatchers.IO) { runCatching { rest.unpair(host.deviceId) } }
+            setBusy(false)
+            result.onSuccess {
+                hideError()
+                showStatus(if (it) "已解除与 ${host.name} 的配对" else "主机已不存在")
+                refreshHosts()
+            }.onFailure { showError("解除配对失败：${describe(it)}") }
+        }
+    }
+
+    private fun onConnectClicked(host: ControllerHost) {
+        if (activeHostId == host.deviceId && client != null) {
+            disconnectClient()
+            activeHostId = null
+            renderedHostsSignature = null
+            renderHosts()
+            ivScreen.setImageDrawable(null)
+            frameWidth = 0
+            frameHeight = 0
+            showStatus("已断开与 ${host.name} 的连接")
+            return
+        }
+        val creds = credentials
+        if (creds == null) {
+            showError("请先领取配对码完成配对")
+            return
+        }
+        val url = relayUrlOrDefault()
+        persistRelayUrl(url)
+        disconnectClient()
+        val rest = ControllerRestClient(url, creds.controllerToken)
+        val name = controllerDisplayName()
+        val c = ControllerClient(
+            rest = rest,
+            credentials = creds,
+            clientName = name,
+            platform = ControllerPlatform.ANDROID,
+            version = BuildConfig.VERSION_NAME,
+        )
+        c.listener = listener
+        restClient = rest
+        client = c
+        activeHostId = host.deviceId
+        hideError()
+        showStatus("正在连接 ${host.name}…")
+        c.connect()
+        c.requestSession(host.deviceId, selectedPreset)
+        renderedHostsSignature = null
+        renderHosts()
+    }
+
+    private fun onPresetSelected(preset: Preset) {
+        selectedPreset = preset
+        updatePresetButtons()
+        val c = client
+        val inSession = c != null && c.currentState.inSession
+        if (c != null && inSession) {
+            val ok = c.configureStream(preset = preset)
+            showStatus(if (ok) "已切换画面预设：${RemoteControlUi.presetLabel(preset)}" else "切换预设失败")
+        } else {
+            showStatus("已选择画面预设：${RemoteControlUi.presetLabel(preset)}（连接后生效）")
+        }
+    }
+
+    private fun onSendTextClicked() {
+        val c = client ?: return
+        val text = etText.text.toString()
+        if (text.isEmpty()) return
+        if (c.sendText(text)) {
+            etText.setText("")
+            hideError()
+        } else {
+            showError("发送文本失败：主机未开放文本注入或当前不在会话中")
+        }
+    }
+
+    // ---- controller events -------------------------------------------------------------------
+
+    private fun onSnapshot(state: ControllerSnapshot) {
+        runOnUiThread {
+            if (isFinishing || isDestroyed) return@runOnUiThread
+            lastSnapshot = state
+            showStatus(statusText(state))
+            updateControlGating(state)
+            val sig = hostsSignature(state)
+            if (sig != renderedHostsSignature) {
+                renderedHostsSignature = sig
+                renderHosts(state)
+            }
+        }
+    }
+
+    private fun onFrameReceived(frame: ControllerFrame) {
+        if (!frameInFlight.compareAndSet(false, true)) return
+        val bitmap = try {
+            BitmapFactory.decodeByteArray(frame.jpeg, 0, frame.jpeg.size)
+        } catch (t: Throwable) {
+            null
+        }
+        if (bitmap == null) {
+            frameInFlight.set(false)
+            return
+        }
+        runOnUiThread {
+            if (isFinishing || isDestroyed) {
+                frameInFlight.set(false)
+                return@runOnUiThread
+            }
+            if (frame.width > 0 && frame.height > 0) {
+                frameWidth = frame.width
+                frameHeight = frame.height
+            }
+            ivScreen.setImageBitmap(bitmap)
+            frameInFlight.set(false)
+        }
+    }
+
+    // ---- rendering ---------------------------------------------------------------------------
+
+    private fun statusText(s: ControllerSnapshot): String {
+        val base = RemoteControlUi.stageLabel(s.stage)
+        if (!s.inSession) {
+            val host = s.host?.name ?: hosts.firstOrNull { it.deviceId == activeHostId }?.name
+            return if (host != null && s.stage != ControllerStage.READY) "$base · $host" else base
+        }
+        val spec = s.streamState?.spec
+        val parts = ArrayList<String>()
+        parts.add(base)
+        s.hostName?.let { parts.add(it) }
+        if (spec != null) {
+            parts.add(
+                RemoteControlUi.streamSummary(
+                    spec.preset, spec.longEdge, spec.fps, s.streamState?.actualFps ?: 0.0,
+                ),
+            )
+        }
+        if (s.frameSeq > 0) parts.add("帧 ${s.frameSeq}")
+        if (s.dropped > 0) parts.add("丢帧 ${s.dropped}")
+        return parts.joinToString(" · ")
+    }
+
+    private fun updateControlGating(s: ControllerSnapshot) {
+        val caps = s.capabilities
+        val canInput = s.canSendInput
+        for ((button, code) in keyButtons) {
+            button.isEnabled = canInput && ControllerInput.keyEnabled(caps, code)
+            button.alpha = if (button.isEnabled) 1f else 0.4f
+        }
+        val textOk = canInput && ControllerInput.textEnabled(caps)
+        etText.isEnabled = textOk
+        btnSendText.isEnabled = textOk
+        btnSendText.alpha = if (textOk) 1f else 0.4f
+
+        tvHint.text = when {
+            !s.inSession -> getString(R.string.controller_hint_waiting)
+            caps == null -> getString(R.string.controller_hint_waiting)
+            !canInput -> getString(R.string.controller_hint_watch_only)
+            else -> {
+                val pointer = caps.input.pointer
+                val click = pointer.contains(ControllerInput.POINTER_CLICK)
+                val drag = pointer.contains(ControllerInput.POINTER_DRAG)
+                val scroll = pointer.contains(ControllerInput.POINTER_SCROLL)
+                val mode = when {
+                    click && drag && scroll -> "点按 / 拖动 / 上下滑动滚动"
+                    click && drag -> "点按 / 拖动"
+                    click -> "点按"
+                    else -> "主机未开放指针输入"
+                }
+                getString(R.string.controller_hint_gestures, mode)
+            }
+        }
+    }
+
+    private fun updatePresetButtons() {
+        for ((preset, button) in presetButtons) {
+            val selected = preset == selectedPreset
+            button.backgroundTintList = ColorStateList.valueOf(
+                color(if (selected) R.color.rd_success else R.color.rd_primary),
+            )
+            button.alpha = if (selected) 1f else 0.75f
+        }
+    }
+
+    private fun hostsSignature(s: ControllerSnapshot): String {
+        val active = if (s.inSession || s.stage == ControllerStage.REQUESTING ||
+            s.stage == ControllerStage.CONNECTING || s.stage == ControllerStage.HANDSHAKING
+        ) {
+            activeHostId
+        } else {
+            null
+        }
+        return hosts.joinToString(";") { "${it.deviceId}:${it.online}:${it.name}" } + "|" + (active ?: "") + "|" + busy
+    }
+
+    private fun renderHosts(snapshot: ControllerSnapshot = lastSnapshot) {
+        hostsBox.removeAllViews()
+        tvHostsEmpty.visibility = if (hosts.isEmpty()) View.VISIBLE else View.GONE
+        val connectedId = if (snapshot.inSession || snapshot.stage == ControllerStage.REQUESTING ||
+            snapshot.stage == ControllerStage.CONNECTING || snapshot.stage == ControllerStage.HANDSHAKING
+        ) {
+            activeHostId
+        } else {
+            null
+        }
+        val dateFormat = SimpleDateFormat("yyyy-MM-dd HH:mm", Locale.getDefault())
+        for (host in hosts) {
+            val row = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                setPadding(0, dp(4), 0, dp(4))
+            }
+            val connected = host.deviceId == connectedId
+            val info = TextView(this).apply {
+                val paired = if (host.pairedAt > 0) " · 配对于 ${dateFormat.format(Date(host.pairedAt))}" else ""
+                text = "${host.name}\n${host.platform} · ${RemoteControlUi.onlineLabel(host.online)}$paired" +
+                    if (connected) " · 已连接" else ""
+                textSize = 13f
+                setTextColor(color(if (host.online) R.color.rd_text else R.color.rd_text_dim))
+                layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+            }
+            row.addView(info)
+            val connect = actionButton(if (connected) "断开" else "连接") { onConnectClicked(host) }
+            connect.layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT,
+            ).apply { setMargins(dp(4), 0, dp(4), 0) }
+            connect.isEnabled = host.online || connected
+            connect.alpha = if (connect.isEnabled) 1f else 0.4f
+            row.addView(connect)
+            val unpair = actionButton("解除") { onUnpairClicked(host) }
+            unpair.textSize = 12f
+            row.addView(unpair)
+            hostsBox.addView(row)
+        }
+    }
+
+    // ---- small helpers -----------------------------------------------------------------------
+
+    private fun disconnectClient() {
+        val c = client ?: return
+        client = null
+        runCatching { if (c.currentState.inSession) c.closeSession() }
+        runCatching { c.disconnect() }
+        runCatching { c.release() }
+    }
+
+    private fun setBusy(value: Boolean) {
+        busy = value
+        btnClaim.isEnabled = !value
+        btnRefresh.isEnabled = !value
+        btnForget.isEnabled = !value
+        renderedHostsSignature = null
+        renderHosts()
+    }
+
+    private fun showStatus(text: String) {
+        tvStatus.text = text
+    }
+
+    private fun showError(text: String) {
+        tvError.text = text
+        tvError.visibility = View.VISIBLE
+    }
+
+    private fun hideError() {
+        if (tvError.visibility != View.GONE) {
+            tvError.text = ""
+            tvError.visibility = View.GONE
+        }
+    }
+
+    private fun describe(t: Throwable): String {
+        val msg = t.message?.takeIf { it.isNotBlank() }
+        return msg ?: t.javaClass.simpleName
+    }
+}

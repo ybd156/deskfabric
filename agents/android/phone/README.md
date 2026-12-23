@@ -195,3 +195,38 @@ node agents/android/scripts/check_phone_static.mjs [--verbose]
 - 配对二维码负载 `rd://pair?relay=…&code=…` 是给控制端扫码用的约定；当前 PWA 控制端通过输入 6 位配对码完成配对，二维码需 iOS 控制端后续接入。
 - 修改「远程切换」开关会短暂重建 `HostAgent` 连接（因为 `remoteSwitchAllowed` 是构造期策略）。
 - 首次构建需联网拉取 AndroidX/OkHttp/zxing 依赖（本机已缓存后可 `--offline`）。
+
+---
+
+## 7. 控制端模式（Controller，新增）
+
+手机 App 现在同时是 **Host（既有）** 与 **Controller（新增原生界面）**。入口：主页标题栏右侧按钮「控制其他设备」（`@string/action_open_controller`）→ `ControllerActivity`。
+
+### 7.1 操作步骤
+
+1. 在另一台设备（Android 手机/TV/桌面 Host）打开 Host 模式，生成 6 位配对码（5 分钟有效）。
+2. 在本机进入「控制其他设备」：
+   - **中继地址**：可编辑并保存到 `PhoneSettings`（默认 `BuildConfig.RD_RELAY_URL`）；留空/非法会提示错误。
+   - **配对码**：6 位数字，点「配对」→ `POST /api/v1/pairing/claim`（`platform:"android"`；控制器名称输入框默认 `Android 控制器`，可改，≤64 字符）；凭证经 `EncryptedControllerCredentialStore` 持久化。
+3. **已配对主机**：列出 `/api/v1/controller/pairings`（主机名、平台、在线/离线）；点主机卡片上的「连接」进入会话，按钮变「断开」可再次点击断开；「解除」调用 `unpair(deviceId)`（`DELETE`）并清理对应状态；「刷新」「忘记配对」分别刷新列表/清除本地 controller 凭证。
+4. 连接后进入远程画面（`session.request`，`session.opened` 后显示 JPEG 帧，`FIT_CENTER` aspect-fit）：
+   - 轻触画面 → 归一化 `pointer.click`（`x,y,frame_w,frame_h`）；
+   - 按住拖动 → `sendDrag`（`pointer.drag`，含起止点、`durationMs`）；
+   - 纵向滑动 → `sendSwipeScroll`（`pointer.scroll`，按手势方向取 `dx/dy` 滚轮刻度）；
+   - 所有手势输入均按 `capabilities.input.pointer` 门控，不接受则禁用并提示。
+5. 按键区（Back/Home/Enter/方向键/OK）：仅当 `capabilities.input.keys` 包含对应键名时启用，否则置灰；文本输入框 + 「发送文本」受 `capabilities.input.text` 门控（`text.accessibility`/`clipboard` 才可用）。
+6. 画质预设 `low / balanced / high` 按钮 → `stream.configure`；画面状态行显示阶段、流规格、帧序号、丢帧数；错误显示在底部。
+7. 返回/销毁时自动 `session.close` + 断开 WebSocket；控制器凭证与中继地址跨启动保留。
+
+### 7.2 代码位置
+
+- `src/main/kotlin/com/remotedesktop/phone/ui/ControllerActivity.kt`（原生界面，纯代码布局，无新增 layout XML）
+- `src/main/kotlin/com/remotedesktop/phone/ControllerUi.kt`（`RemoteControlUi`：手势分类/坐标归一化/aspect-fit 等纯逻辑）
+- 核心复用：`com.remotedesktop.core.controller.*`（见 `agents/android/core/README.md` §7）
+- 单测：`src/test/kotlin/com/remotedesktop/phone/ControllerUiTest.kt`（25 例）；host 既有测试 `PhoneSettingsTest`/`RelayAddressTest`/`PhoneUiModelTest` 10 例保留。
+
+### 7.3 限制
+
+- `android_tv` 平台常量已在 `ControllerPlatform.TV` 就绪；中继若尚未登记该枚举，TV 认领配对码会返回 `INVALID_REQUEST`/`PAIR_*` 错误（UI 展示错误文本），待 relay/protocol 更新后生效。
+- 真机联调（relay + 双端）未执行，见 §5.3 未验证项。
+- 画面为 ImageView 位图刷新（非 Surface 硬解），高帧率下有一定 CPU 开销。

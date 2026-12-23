@@ -57,6 +57,12 @@ class MainActivity : AppCompatActivity() {
         handleIntent(intent)
         requestNotificationPermissionIfNeeded()
 
+        // Controller mode lives in its own activity so the host flow (runtime, service, fragments)
+        // is untouched; both roles share the core controller client.
+        findViewById<android.view.View>(R.id.btnController)?.setOnClickListener {
+            startActivity(Intent(this, ControllerActivity::class.java))
+        }
+
         lifecycleScope.launch {
             repeatOnLifecycle(Lifecycle.State.STARTED) {
                 runtime.state.collect { onState(it) }
