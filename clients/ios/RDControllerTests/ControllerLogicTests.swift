@@ -227,7 +227,15 @@ final class ControllerLogicTests: XCTestCase {
         }
         XCTAssertFalse(noneCaps.hasCaptureBackend)
         XCTAssertEqual(noneCaps.backend.fallbackReason, "root_denied")
-        XCTAssertNil(ControllerInput.tap(x: 0.5, y: 0.5, caps: noneCaps))
+        // tap 只受 input.pointer 门控（与 Kotlin ControllerInput 一致）；无 pointer 能力时为 nil。
+        var noPointer = capsDict
+        noPointer["input"] = [
+            "pointer": [], "keys": ["Enter"], "key_injection": "none", "text": "none",
+        ]
+        guard let noPointerCaps = Capabilities.from(noPointer) else {
+            return XCTFail("caps without pointer must parse")
+        }
+        XCTAssertNil(ControllerInput.tap(x: 0.5, y: 0.5, caps: noPointerCaps))
     }
 
     func testInputLimiter() {
