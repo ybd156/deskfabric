@@ -1,0 +1,352 @@
+{
+  "started_at": "2026-12-23T05:54:56Z",
+  "coordinator": {
+    "pid": 26560,
+    "integrity": {
+      "rid": "0x3000",
+      "name": "High",
+      "sid": "S-1-16-12288",
+      "elevated": true
+    },
+    "admin": true,
+    "session_id": 1,
+    "desktop": {
+      "input_desktop": "Default",
+      "open_input_desktop_ok": true,
+      "thread_desktop": "Default"
+    }
+  },
+  "original_cursor": [
+    2287,
+    1590
+  ],
+  "steps": {
+    "medium_selftest": {
+      "task_name": "RDPcUipiself26560",
+      "tr": "\"C:\\Users\\Z\\.dsh\\dsh-runtimes\\dsh-primary-runtime\\dependencies\\python\\pythonw.exe\" \"C:\\Users\\Z\\AppData\\Local\\Temp\\t4a_26560_6b09\\uipi_test.py\" --role self --job \"C:\\Users\\Z\\AppData\\Local\\Temp\\t4j_26560_f3ea\"",
+      "tr_len": 207,
+      "out": {
+        "role": "medium-selftest",
+        "ok": true,
+        "integrity": {
+          "rid": "0x2000",
+          "name": "Medium",
+          "sid": "S-1-16-8192",
+          "elevated": false
+        },
+        "admin": false,
+        "session_id": 1,
+        "desktop": {
+          "input_desktop": "Default",
+          "open_input_desktop_ok": true,
+          "thread_desktop": "Default"
+        },
+        "ready": {
+          "pid": 39000,
+          "title": "t4-input-target",
+          "hwnd": 12192900,
+          "client_origin": [
+            1671,
+            1025
+          ],
+          "client_size": [
+            760,
+            460
+          ],
+          "window_rect": [
+            1660,
+            980,
+            782,
+            516
+          ],
+          "entry_rect": [
+            1683,
+            1039,
+            736,
+            49
+          ],
+          "entry_center": [
+            2051,
+            1063
+          ],
+          "scaling": 1.9980334316617503,
+          "t": 845599228756600
+        },
+        "awareness": {
+          "context_handle": "0x22",
+          "awareness": 2,
+          "awareness_name": "per-monitor-aware"
+        },
+        "virtual_screen": {
+          "left": 0,
+          "top": 0,
+          "width": 2560,
+          "height": 1600,
+          "monitor_count": 1,
+          "remote_session": false
+        },
+        "foreground_ok": true,
+        "fg": {
+          "hwnd": 12192900,
+          "root": 12192900,
+          "pid": 39000,
+          "title": "t4-input-target"
+        },
+        "move_ok": true,
+        "cursor_at_entry": [
+          2051,
+          1063
+        ],
+        "expected_text": "uipi-medium-selftest",
+        "events": {
+          "counts": {
+            "focus": 2,
+            "btn-down": 1,
+            "btn-up": 1,
+            "key-down": 40,
+            "key-up": 40,
+            "entry": 40
+          },
+          "entry_values": [
+            "u",
+            "ui",
+            "uip",
+            "uipi",
+            "uipi-",
+            "uipi-m",
+            "uipi-me",
+            "uipi-med",
+            "uipi-medi",
+            "uipi-mediu",
+            "uipi-medium",
+            "uipi-medium-",
+            "uipi-medium-s",
+            "uipi-medium-se",
+            "uipi-medium-sel",
+            "uipi-medium-self",
+            "uipi-medium-selft",
+            "uipi-medium-selfte",
+            "uipi-medium-selftes",
+            "uipi-medium-selftest"
+          ],
+          "final_entry": "uipi-medium-selftest"
+        },
+        "received_text": "uipi-medium-selftest"
+      },
+      "elapsed_s": 8.92,
+      "schtasks": {
+        "create": {
+          "rc": 0,
+          "out": "SUCCESS: The scheduled task \"RDPcUipiself26560\" has successfully been created."
+        },
+        "run": {
+          "rc": 0,
+          "out": "SUCCESS: Attempted to run the scheduled task \"RDPcUipiself26560\"."
+        },
+        "delete": {
+          "rc": 0
+        }
+      }
+    },
+    "elevated_target": {
+      "pid": 21408,
+      "hwnd": 17369756,
+      "entry_center": [
+        2051,
+        1063
+      ],
+      "integrity": {
+        "pid": 21408,
+        "rid": "0x3000",
+        "name": "High"
+      },
+      "session_id": 1,
+      "ready": {
+        "pid": 21408,
+        "title": "t4-input-target",
+        "hwnd": 17369756,
+        "client_origin": [
+          1671,
+          1025
+        ],
+        "client_size": [
+          760,
+          460
+        ],
+        "window_rect": [
+          1660,
+          980,
+          782,
+          516
+        ],
+        "entry_rect": [
+          1683,
+          1039,
+          736,
+          49
+        ],
+        "entry_center": [
+          2051,
+          1063
+        ],
+        "scaling": 1.9980334316617503,
+        "t": 845600343741500
+      },
+      "foreground_ok": true
+    },
+    "cursor_before_medium_send": {
+      "ok": true,
+      "cursor": [
+        2051,
+        1063
+      ],
+      "target_point": [
+        2051,
+        1063
+      ]
+    },
+    "medium_send": {
+      "task_name": "RDPcUipisend26560",
+      "tr": "\"C:\\Users\\Z\\.dsh\\dsh-runtimes\\dsh-primary-runtime\\dependencies\\python\\pythonw.exe\" \"C:\\Users\\Z\\AppData\\Local\\Temp\\t4a_26560_6b09\\uipi_test.py\" --role send --job \"C:\\Users\\Z\\AppData\\Local\\Temp\\t4j_26560_f3ea\"",
+      "tr_len": 207,
+      "out": {
+        "role": "medium-send",
+        "sent": true,
+        "integrity": {
+          "rid": "0x2000",
+          "name": "Medium",
+          "sid": "S-1-16-8192",
+          "elevated": false
+        },
+        "admin": false,
+        "session_id": 1,
+        "desktop": {
+          "input_desktop": "Default",
+          "open_input_desktop_ok": true,
+          "thread_desktop": "Default"
+        },
+        "expected_hwnd": 17369756,
+        "expected_text": "uipi-medium-probe",
+        "fg": {
+          "hwnd": 17369756,
+          "root": 17369756,
+          "pid": 21408,
+          "title": "t4-input-target"
+        },
+        "fg_integrity": {
+          "pid": 21408,
+          "rid": "0x3000",
+          "name": "High"
+        },
+        "foreground_ok": true,
+        "target_point": [
+          2051,
+          1063
+        ],
+        "cursor_before": [
+          2051,
+          1063
+        ],
+        "on_target_at_start": true,
+        "move_methods": {},
+        "cursor_on_target": true,
+        "sent_mouse": true,
+        "sent_text": true
+      },
+      "elapsed_s": 2.0,
+      "schtasks": {
+        "create": {
+          "rc": 0,
+          "out": "SUCCESS: The scheduled task \"RDPcUipisend26560\" has successfully been created."
+        },
+        "run": {
+          "rc": 0,
+          "out": "SUCCESS: Attempted to run the scheduled task \"RDPcUipisend26560\"."
+        },
+        "delete": {
+          "rc": 0
+        }
+      }
+    },
+    "elevated_events_after_medium": {
+      "counts": {
+        "focus": 2
+      },
+      "entry_values": [],
+      "final_entry": ""
+    },
+    "foreground_after_medium": {
+      "hwnd": 17369756,
+      "root": 17369756,
+      "pid": 21408,
+      "title": "t4-input-target",
+      "integrity": {
+        "pid": 21408,
+        "rid": "0x3000",
+        "name": "High"
+      }
+    },
+    "control_high_to_high": {
+      "move_ok": true,
+      "cursor": [
+        2051,
+        1063
+      ],
+      "expected_text": "uipi-control-probe",
+      "events": {
+        "counts": {
+          "btn-down": 1,
+          "btn-up": 1,
+          "key-down": 36,
+          "key-up": 36,
+          "entry": 36
+        },
+        "entry_values": [
+          "u",
+          "ui",
+          "uip",
+          "uipi",
+          "uipi-",
+          "uipi-c",
+          "uipi-co",
+          "uipi-con",
+          "uipi-cont",
+          "uipi-contr",
+          "uipi-contro",
+          "uipi-control",
+          "uipi-control-",
+          "uipi-control-p",
+          "uipi-control-pr",
+          "uipi-control-pro",
+          "uipi-control-prob",
+          "uipi-control-probe"
+        ],
+        "final_entry": "uipi-control-probe"
+      }
+    }
+  },
+  "verdict": {
+    "medium_to_medium_delivered": true,
+    "medium_to_elevated_attempted": true,
+    "medium_to_elevated_blocked": true,
+    "medium_to_elevated_received": {
+      "counts": {
+        "focus": 2
+      },
+      "entry_values": [],
+      "final_entry": ""
+    },
+    "medium_mouse_targeted": true,
+    "medium_move_methods": {},
+    "high_to_elevated_control_ok": true,
+    "conclusion": "UIPI blocks medium-IL SendInput into a high-IL foreground window; high-IL control delivered; medium->medium control delivered"
+  },
+  "task_script_dir": "C:\\Users\\Z\\AppData\\Local\\Temp\\t4a_26560_6b09",
+  "finished_at": "2026-12-23T05:55:08Z",
+  "_meta": {
+    "script": "uipi_test.py",
+    "timestamp_utc": "2026-12-23T05:55:08Z",
+    "python": "3.12.14",
+    "platform": "win32"
+  }
+}

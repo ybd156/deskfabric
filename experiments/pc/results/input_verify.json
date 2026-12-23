@@ -1,0 +1,367 @@
+{
+  "awareness_promotion": {
+    "call": "SetProcessDpiAwarenessContext(PER_MONITOR_AWARE_V2)",
+    "succeeded": true,
+    "last_error": 0,
+    "before": {
+      "context_handle": "0x6010",
+      "awareness": 0,
+      "awareness_name": "unaware"
+    },
+    "after": {
+      "context_handle": "0x22",
+      "awareness": 2,
+      "awareness_name": "per-monitor-aware"
+    }
+  },
+  "virtual_screen": {
+    "left": 0,
+    "top": 0,
+    "width": 2560,
+    "height": 1600,
+    "monitor_count": 1,
+    "remote_session": false
+  },
+  "original_cursor": [
+    2000,
+    1000
+  ],
+  "window_request": {
+    "x": 1660,
+    "y": 980,
+    "w": 760,
+    "h": 460
+  },
+  "tests": [
+    {
+      "id": "foreground_target",
+      "status": "pass",
+      "how": "SetForegroundWindow",
+      "foreground_root": 29623964,
+      "target_root": 29623964
+    },
+    {
+      "id": "abs_move_accuracy",
+      "status": "pass",
+      "points": [
+        {
+          "point": "screen_tl",
+          "want": [
+            5,
+            5
+          ],
+          "got": [
+            5,
+            5
+          ],
+          "err_px": 0,
+          "attempts": 1
+        },
+        {
+          "point": "screen_center",
+          "want": [
+            1280,
+            800
+          ],
+          "got": [
+            1280,
+            800
+          ],
+          "err_px": 0,
+          "attempts": 1
+        },
+        {
+          "point": "screen_br",
+          "want": [
+            2555,
+            1595
+          ],
+          "got": [
+            2555,
+            1595
+          ],
+          "err_px": 0,
+          "attempts": 1
+        },
+        {
+          "point": "win_center",
+          "want": [
+            2051,
+            1255
+          ],
+          "got": [
+            2051,
+            1255
+          ],
+          "err_px": 0,
+          "attempts": 1
+        },
+        {
+          "point": "win_left",
+          "want": [
+            1711,
+            1255
+          ],
+          "got": [
+            1711,
+            1255
+          ],
+          "err_px": 0,
+          "attempts": 1
+        },
+        {
+          "point": "win_right",
+          "want": [
+            2406,
+            1460
+          ],
+          "got": [
+            2406,
+            1460
+          ],
+          "err_px": 0,
+          "attempts": 1
+        },
+        {
+          "point": "entry",
+          "want": [
+            2051,
+            1063
+          ],
+          "got": [
+            2051,
+            1063
+          ],
+          "err_px": 0,
+          "attempts": 1
+        }
+      ]
+    },
+    {
+      "id": "left_click",
+      "status": "pass",
+      "want": [
+        2051,
+        1255
+      ],
+      "got": [
+        2051,
+        1255
+      ],
+      "attempts": 1,
+      "t_inj": 842982824547000,
+      "latency_ms": 3.768
+    },
+    {
+      "id": "right_click",
+      "status": "pass",
+      "got": [
+        2051,
+        1255
+      ],
+      "attempts": 1,
+      "t_inj": 842982866484200,
+      "latency_ms": 24.528
+    },
+    {
+      "id": "double_click",
+      "status": "pass",
+      "btn_down_count": 2,
+      "spacing_ms": 116.01
+    },
+    {
+      "id": "wheel",
+      "status": "pass",
+      "deltas": [
+        120,
+        -120
+      ]
+    },
+    {
+      "id": "relative_move",
+      "status": "pass",
+      "cases": [
+        {
+          "case": "single_37_23",
+          "req": [
+            37,
+            23
+          ],
+          "got": [
+            98,
+            61
+          ]
+        },
+        {
+          "case": "single_10_0",
+          "req": [
+            10,
+            0
+          ],
+          "got": [
+            15,
+            0
+          ]
+        },
+        {
+          "case": "single_1_0_x5",
+          "req": [
+            5,
+            0
+          ],
+          "got": [
+            5,
+            0
+          ]
+        },
+        {
+          "case": "steps_10x_6_3",
+          "req": [
+            60,
+            30
+          ],
+          "got": [
+            86,
+            43
+          ]
+        }
+      ],
+      "note": "relative MOUSEEVENTF_MOVE passes Windows pointer ballistics; exact deltas not guaranteed"
+    },
+    {
+      "id": "unicode_text",
+      "status": "pass",
+      "expected": "Hello, 世界! 123",
+      "got": "Hello, 世界! 123"
+    },
+    {
+      "id": "special_keys",
+      "status": "pass",
+      "entry_after_backspace": "ab",
+      "left_keysym": "Left",
+      "entry_after_left_X": "aXb"
+    },
+    {
+      "id": "return_key",
+      "status": "pass",
+      "keysym": "Return"
+    },
+    {
+      "id": "shift_combo",
+      "status": "pass",
+      "expected": "A",
+      "got": "A"
+    },
+    {
+      "id": "scancode_key",
+      "status": "pass",
+      "expected": "b",
+      "got": "b"
+    },
+    {
+      "id": "emoji_surrogate",
+      "status": "info",
+      "got": "",
+      "got_codepoints": [],
+      "note": "KEYEVENTF_UNICODE surrogate pair delivered as two UTF-16 units"
+    },
+    {
+      "id": "click_burst_50",
+      "status": "pass",
+      "sent": 50,
+      "btn_down": 50,
+      "btn_up": 50,
+      "latency_ms": {
+        "n": 50,
+        "mean": 2.849,
+        "min": 0.53,
+        "p50": 0.674,
+        "p95": 22.882,
+        "max": 24.438
+      },
+      "sendinput_call_us": {
+        "n": 50,
+        "mean": 2585.342,
+        "min": 303.9,
+        "p50": 400.5,
+        "p95": 22631.4,
+        "max": 24180.5
+      }
+    },
+    {
+      "id": "bulk_text_200",
+      "status": "pass",
+      "chars": 200,
+      "sendinput_call_ms": 6.553,
+      "received_chars": 200,
+      "received_exact": true,
+      "delivery_upper_bound_ms": 1184.89
+    },
+    {
+      "id": "middle_click",
+      "status": "pass",
+      "attempts": 1,
+      "t_inj": 842987840017200,
+      "latency_ms": 20.892
+    }
+  ],
+  "foreground": {
+    "ok": true,
+    "how": "SetForegroundWindow",
+    "foreground_hwnd": 29623964,
+    "foreground_root": 29623964,
+    "target_hwnd": 29623964
+  },
+  "contention": {
+    "cursor_retries": 0,
+    "foreground_retries": 0,
+    "test_retries": 0
+  },
+  "ready": {
+    "pid": 35032,
+    "title": "t4-input-target",
+    "hwnd": 29623964,
+    "client_origin": [
+      1671,
+      1025
+    ],
+    "client_size": [
+      760,
+      460
+    ],
+    "window_rect": [
+      1660,
+      980,
+      782,
+      516
+    ],
+    "entry_rect": [
+      1683,
+      1039,
+      736,
+      49
+    ],
+    "entry_center": [
+      2051,
+      1063
+    ],
+    "scaling": 1.9980334316617503,
+    "t": 842982547776900
+  },
+  "cursor_restored": [
+    2000,
+    1000
+  ],
+  "summary": {
+    "passed": 15,
+    "failed": 0,
+    "info": 1,
+    "skipped": 0
+  },
+  "_meta": {
+    "script": "verify_input.py",
+    "timestamp_utc": "2026-12-23T05:11:33Z",
+    "python": "3.12.14",
+    "platform": "win32"
+  }
+}

@@ -1,0 +1,129 @@
+{
+  "awareness_initial": {
+    "context_handle": "0x6010",
+    "awareness": 0,
+    "awareness_name": "unaware"
+  },
+  "virtual_screen_unaware": {
+    "left": 0,
+    "top": 0,
+    "width": 1707,
+    "height": 1067,
+    "monitor_count": 1,
+    "remote_session": false
+  },
+  "cursor_pos_unaware": [
+    800,
+    666
+  ],
+  "dpi_promotion": {
+    "call": "SetProcessDpiAwarenessContext(PER_MONITOR_AWARE_V2)",
+    "succeeded": true,
+    "last_error": 0,
+    "before": {
+      "context_handle": "0x6010",
+      "awareness": 0,
+      "awareness_name": "unaware"
+    },
+    "after": {
+      "context_handle": "0x22",
+      "awareness": 2,
+      "awareness_name": "per-monitor-aware"
+    }
+  },
+  "virtual_screen_aware": {
+    "left": 0,
+    "top": 0,
+    "width": 2560,
+    "height": 1600,
+    "monitor_count": 1,
+    "remote_session": false
+  },
+  "monitors": [
+    {
+      "device": "\\\\.\\DISPLAY1",
+      "primary": true,
+      "rect": [
+        0,
+        0,
+        2560,
+        1600
+      ],
+      "work": [
+        0,
+        0,
+        2560,
+        1540
+      ],
+      "dpi_x": 144,
+      "dpi_y": 144,
+      "scale_percent": 150,
+      "device_scale_factor": 150
+    }
+  ],
+  "cursor_pos_aware": [
+    1200,
+    999
+  ],
+  "pillow_child": {
+    "pillow": "12.3.0",
+    "before_grab": {
+      "awareness": 0,
+      "cx": 1707,
+      "cy": 1067
+    },
+    "grab_size": [
+      2560,
+      1600
+    ],
+    "after_grab": {
+      "awareness": 0,
+      "cx": 1707,
+      "cy": 1067
+    }
+  },
+  "session": {
+    "session_id": 1,
+    "connect_state": 0,
+    "connect_state_name": "Active",
+    "protocol_type": 0,
+    "protocol_name": "console",
+    "user": "Z"
+  },
+  "integrity": {
+    "rid": "0x3000",
+    "name": "System",
+    "sid": "S-1-16-12288",
+    "elevated": true
+  },
+  "desktop": {
+    "input_desktop": "Default",
+    "open_input_desktop_ok": true,
+    "thread_desktop": "Default"
+  },
+  "foreground": {
+    "hwnd": 5310838,
+    "title": "DSH Desktop",
+    "class": "Chrome_WidgetWin_1",
+    "visible": true
+  },
+  "screensaver_running": false,
+  "versions": {
+    "windows": "Windows-10-10.0.19045-SP0",
+    "winver": [
+      "10",
+      "10.0.19045",
+      "SP0",
+      "Multiprocessor Free"
+    ],
+    "python": "3.12.14",
+    "pillow": "12.3.0",
+    "numpy": "2.3.5"
+  },
+  "_meta": {
+    "script": "probe_env.py",
+    "timestamp_utc": "2026-12-23T05:03:40Z",
+    "python": "3.12.14",
+    "platform": "win32"
+  }
+}

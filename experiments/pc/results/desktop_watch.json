@@ -1,0 +1,106 @@
+{
+  "seconds": 4.0,
+  "interval_s": 0.5,
+  "samples": 8,
+  "transitions": [
+    {
+      "t": 1798004951.238,
+      "mono": 845245.328,
+      "input_desktop": "Default",
+      "open_ok": true,
+      "fg_hwnd": 71897680,
+      "fg_title": "magpie - Google Chrome",
+      "fg_class": "Chrome_WidgetWin_1",
+      "event": "start"
+    }
+  ],
+  "last": {
+    "t": 1798004954.743,
+    "mono": 845248.828,
+    "input_desktop": "Default",
+    "open_ok": true,
+    "fg_hwnd": 71897680,
+    "fg_title": "magpie - Google Chrome",
+    "fg_class": "Chrome_WidgetWin_1"
+  },
+  "note": "Win+L / UAC 交互不会由脚本触发; 运行中手动锁屏或触发 UAC 可观察 Default<->Winlogon 迁移",
+  "initial_snapshot": {
+    "t": 1798004955.2430253,
+    "pid": 41232,
+    "admin": true,
+    "integrity": {
+      "rid": "0x3000",
+      "name": "High",
+      "sid": "S-1-16-12288",
+      "elevated": true
+    },
+    "awareness": {
+      "context_handle": "0x6010",
+      "awareness": 0,
+      "awareness_name": "unaware"
+    },
+    "virtual_screen": {
+      "left": 0,
+      "top": 0,
+      "width": 1707,
+      "height": 1067,
+      "monitor_count": 1,
+      "remote_session": false
+    },
+    "monitors": [
+      {
+        "device": "\\\\.\\DISPLAY1",
+        "primary": true,
+        "rect": [
+          0,
+          0,
+          1707,
+          1067
+        ],
+        "work": [
+          0,
+          0,
+          1707,
+          1027
+        ],
+        "dpi_x": 96,
+        "dpi_y": 96,
+        "scale_percent": 100,
+        "device_scale_factor": 150
+      }
+    ],
+    "session": {
+      "session_id": 1,
+      "connect_state": 0,
+      "connect_state_name": "Active",
+      "protocol_type": 0,
+      "protocol_name": "console",
+      "user": "Z"
+    },
+    "desktop": {
+      "input_desktop": "Default",
+      "open_input_desktop_ok": true,
+      "thread_desktop": "Default"
+    },
+    "foreground": {
+      "hwnd": 71897680,
+      "title": "magpie - Google Chrome",
+      "class": "Chrome_WidgetWin_1",
+      "visible": true
+    },
+    "screen_saver_running": false,
+    "cursor": [
+      720,
+      461
+    ],
+    "secure_desktop_active": false,
+    "input_desktop_open_failed": false,
+    "input_blocked_reason": null
+  },
+  "_meta": {
+    "script": "probe_limits.py",
+    "timestamp_utc": "2026-12-23T05:49:15Z",
+    "python": "3.12.14",
+    "platform": "win32"
+  }
+}

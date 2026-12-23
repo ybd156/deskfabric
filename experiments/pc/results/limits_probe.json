@@ -1,0 +1,79 @@
+{
+  "t": 1798003826.1947548,
+  "pid": 21904,
+  "admin": true,
+  "integrity": {
+    "rid": "0x3000",
+    "name": "High",
+    "sid": "S-1-16-12288",
+    "elevated": true
+  },
+  "awareness": {
+    "context_handle": "0x22",
+    "awareness": 2,
+    "awareness_name": "per-monitor-aware"
+  },
+  "virtual_screen": {
+    "left": 0,
+    "top": 0,
+    "width": 2560,
+    "height": 1600,
+    "monitor_count": 1,
+    "remote_session": false
+  },
+  "monitors": [
+    {
+      "device": "\\\\.\\DISPLAY1",
+      "primary": true,
+      "rect": [
+        0,
+        0,
+        2560,
+        1600
+      ],
+      "work": [
+        0,
+        0,
+        2560,
+        1540
+      ],
+      "dpi_x": 144,
+      "dpi_y": 144,
+      "scale_percent": 150,
+      "device_scale_factor": 150
+    }
+  ],
+  "session": {
+    "session_id": 1,
+    "connect_state": 0,
+    "connect_state_name": "Active",
+    "protocol_type": 0,
+    "protocol_name": "console",
+    "user": "Z"
+  },
+  "desktop": {
+    "input_desktop": "Default",
+    "open_input_desktop_ok": true,
+    "thread_desktop": "Default"
+  },
+  "foreground": {
+    "hwnd": 5310838,
+    "title": "DSH Desktop",
+    "class": "Chrome_WidgetWin_1",
+    "visible": true
+  },
+  "screen_saver_running": false,
+  "cursor": [
+    1449,
+    225
+  ],
+  "secure_desktop_active": false,
+  "input_desktop_open_failed": false,
+  "input_blocked_reason": null,
+  "_meta": {
+    "script": "probe_limits.py",
+    "timestamp_utc": "2026-12-23T05:30:26Z",
+    "python": "3.12.14",
+    "platform": "win32"
+  }
+}
