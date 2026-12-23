@@ -49,6 +49,8 @@ xcuserdata/
 
 # 运行时数据与日志
 runtime/
+# 例外：Android TV 的 Kotlin 源码包名目录（不是运行时数据目录，必须提交）
+!agents/android/tv/src/main/kotlin/com/remotedesktop/tv/runtime/
 data/
 logs/
 *.db
