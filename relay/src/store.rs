@@ -1,0 +1,701 @@
+//! SQLite persistence (SECURITY.md §7, ARCHITECTURE.md §7).
+//!
+//! Frozen tables: `devices`, `controllers`, `pair_codes`, `pairings`, `audit_log`.
+//! Tokens and pairing codes are never stored in plaintext: only `sha256(token)`
+//! is persisted. The 6-digit pairing code is stored as-is (needed for lookup)
+//! and is short-lived (TTL 300 s).
+
+use std::sync::Mutex;
+use std::time::Duration;
+
+use rusqlite::{params, Connection, OptionalExtension};
+use serde_json::Value;
+
+use rd_protocol::ErrorCode;
+
+use crate::util::{self, Clock};
+
+const SCHEMA: &str = r#"
+CREATE TABLE IF NOT EXISTS devices (
+  device_id      TEXT PRIMARY KEY,
+  name           TEXT NOT NULL,
+  platform       TEXT NOT NULL CHECK (platform IN ('windows','android_phone','android_tv')),
+  client_version TEXT NOT NULL DEFAULT '',
+  token_hash     TEXT NOT NULL UNIQUE,
+  created_at     INTEGER NOT NULL,
+  last_seen_at   INTEGER,
+  revoked_at     INTEGER
+);
+
+CREATE TABLE IF NOT EXISTS controllers (
+  controller_id TEXT PRIMARY KEY,
+  name          TEXT NOT NULL,
+  platform      TEXT NOT NULL CHECK (platform IN ('web','ios','windows','android')),
+  token_hash    TEXT NOT NULL UNIQUE,
+  created_at    INTEGER NOT NULL,
+  last_seen_at  INTEGER,
+  revoked_at    INTEGER
+);
+
+CREATE TABLE IF NOT EXISTS pair_codes (
+  code_id        INTEGER PRIMARY KEY AUTOINCREMENT,
+  device_id      TEXT NOT NULL,
+  code           TEXT NOT NULL,
+  expires_at     INTEGER NOT NULL,
+  attempts       INTEGER NOT NULL DEFAULT 0,
+  created_at     INTEGER NOT NULL,
+  used_at        INTEGER,
+  invalidated_at INTEGER
+);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_pair_codes_active
+  ON pair_codes(code) WHERE used_at IS NULL AND invalidated_at IS NULL;
+CREATE INDEX IF NOT EXISTS idx_pair_codes_device ON pair_codes(device_id);
+
+CREATE TABLE IF NOT EXISTS pairings (
+  controller_id TEXT NOT NULL,
+  device_id     TEXT NOT NULL,
+  created_at    INTEGER NOT NULL,
+  PRIMARY KEY (controller_id, device_id)
+);
+CREATE INDEX IF NOT EXISTS idx_pairings_device ON pairings(device_id);
+
+CREATE TABLE IF NOT EXISTS audit_log (
+  id         INTEGER PRIMARY KEY AUTOINCREMENT,
+  ts         INTEGER NOT NULL,
+  event      TEXT NOT NULL,
+  actor_type TEXT NOT NULL,
+  actor_id   TEXT,
+  peer_id    TEXT,
+  ip         TEXT,
+  detail     TEXT NOT NULL DEFAULT '{}'
+);
+CREATE INDEX IF NOT EXISTS idx_audit_ts ON audit_log(ts);
+"#;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Host {
+    pub device_id: String,
+    pub name: String,
+    pub platform: String,
+    pub client_version: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Controller {
+    pub controller_id: String,
+    pub name: String,
+    pub platform: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Principal {
+    Host(Host),
+    Controller(Controller),
+}
+
+impl Principal {
+    pub fn role(&self) -> &'static str {
+        match self {
+            Principal::Host(_) => "host",
+            Principal::Controller(_) => "controller",
+        }
+    }
+    pub fn id(&self) -> &str {
+        match self {
+            Principal::Host(h) => &h.device_id,
+            Principal::Controller(c) => &c.controller_id,
+        }
+    }
+    pub fn platform(&self) -> &str {
+        match self {
+            Principal::Host(h) => &h.platform,
+            Principal::Controller(c) => &c.platform,
+        }
+    }
+    pub fn name(&self) -> &str {
+        match self {
+            Principal::Host(h) => &h.name,
+            Principal::Controller(c) => &c.name,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct HostPairing {
+    pub controller_id: String,
+    pub name: String,
+    pub platform: String,
+    pub paired_at: u64,
+}
+
+#[derive(Debug, Clone)]
+pub struct ControllerPairing {
+    pub device_id: String,
+    pub name: String,
+    pub platform: String,
+    pub paired_at: u64,
+}
+
+#[derive(Debug, Clone)]
+pub struct Claimed {
+    pub controller: Controller,
+    pub controller_token: String,
+    pub host: Host,
+}
+
+#[derive(Debug, Clone)]
+pub struct AuditEntry {
+    pub id: i64,
+    pub ts: u64,
+    pub event: String,
+    pub actor_type: String,
+    pub actor_id: Option<String>,
+    pub peer_id: Option<String>,
+    pub ip: Option<String>,
+    pub detail: Value,
+}
+
+pub struct Store {
+    conn: Mutex<Connection>,
+    clock: Clock,
+}
+
+fn row_host(r: &rusqlite::Row<'_>) -> rusqlite::Result<Host> {
+    Ok(Host {
+        device_id: r.get(0)?,
+        name: r.get(1)?,
+        platform: r.get(2)?,
+        client_version: r.get(3)?,
+    })
+}
+
+fn row_controller(r: &rusqlite::Row<'_>) -> rusqlite::Result<Controller> {
+    Ok(Controller {
+        controller_id: r.get(0)?,
+        name: r.get(1)?,
+        platform: r.get(2)?,
+    })
+}
+
+impl Store {
+    pub fn open(path: &str) -> Result<Store, String> {
+        Self::open_with_clock(path, util::system_clock())
+    }
+
+    pub fn open_with_clock(path: &str, clock: Clock) -> Result<Store, String> {
+        if let Some(parent) = std::path::Path::new(path).parent() {
+            if !parent.as_os_str().is_empty() {
+                std::fs::create_dir_all(parent)
+                    .map_err(|e| format!("create db dir {}: {e}", parent.display()))?;
+            }
+        }
+        let conn = Connection::open(path).map_err(|e| format!("open db {path}: {e}"))?;
+        Self::init(conn, clock).map_err(|e| format!("init db {path}: {e}"))
+    }
+
+    pub fn open_in_memory(clock: Clock) -> Result<Store, String> {
+        let conn = Connection::open_in_memory().map_err(|e| format!("open in-memory db: {e}"))?;
+        Self::init(conn, clock).map_err(|e| format!("init in-memory db: {e}"))
+    }
+
+    fn init(conn: Connection, clock: Clock) -> Result<Store, rusqlite::Error> {
+        conn.busy_timeout(Duration::from_secs(5))?;
+        conn.execute_batch("PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA foreign_keys=ON;")?;
+
+        // Detect a database left over from the t14 PoC (different `devices` schema).
+        let has_devices: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='devices'",
+            [],
+            |r| r.get(0),
+        )?;
+        if has_devices > 0 {
+            let mut stmt = conn.prepare("PRAGMA table_info(devices)")?;
+            let cols: Vec<String> = stmt
+                .query_map([], |r| r.get::<_, String>(1))?
+                .collect::<Result<_, _>>()?;
+            if !cols.iter().any(|c| c == "client_version") {
+                return Err(rusqlite::Error::InvalidParameterName(
+                    "legacy PoC schema detected (devices table lacks client_version); \
+                     delete the old PoC database or point RELAY_DB_PATH at a new file"
+                        .to_string(),
+                ));
+            }
+        }
+
+        conn.execute_batch(SCHEMA)?;
+        Ok(Store {
+            conn: Mutex::new(conn),
+            clock,
+        })
+    }
+
+    pub fn clock(&self) -> Clock {
+        self.clock.clone()
+    }
+
+    // ---- devices ---------------------------------------------------------
+
+    pub fn register_host(
+        &self,
+        name: &str,
+        platform: &str,
+        client_version: &str,
+    ) -> Result<(Host, String), ErrorCode> {
+        let now = (self.clock)() as i64;
+        let device_id = util::random_id("dev_");
+        let token = util::random_token();
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "INSERT INTO devices (device_id, name, platform, client_version, token_hash, created_at) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            params![device_id, name, platform, client_version, util::sha256_hex(&token), now],
+        )
+        .map_err(|_| ErrorCode::Internal)?;
+        Ok((
+            Host {
+                device_id,
+                name: name.to_string(),
+                platform: platform.to_string(),
+                client_version: client_version.to_string(),
+            },
+            token,
+        ))
+    }
+
+    pub fn rotate_token(&self, host_id: &str) -> Option<String> {
+        let token = util::random_token();
+        let conn = self.conn.lock().unwrap();
+        let n = conn
+            .execute(
+                "UPDATE devices SET token_hash = ?1 WHERE device_id = ?2 AND revoked_at IS NULL",
+                params![util::sha256_hex(&token), host_id],
+            )
+            .ok()?;
+        if n == 1 {
+            Some(token)
+        } else {
+            None
+        }
+    }
+
+    /// Resolve a bearer token to its principal (host or controller).
+    pub fn auth_token(&self, token: &str) -> Option<Principal> {
+        if token.is_empty() || token.len() > 512 {
+            return None;
+        }
+        let hash = util::sha256_hex(token);
+        let conn = self.conn.lock().unwrap();
+        let host: Option<Host> = conn
+            .query_row(
+                "SELECT device_id, name, platform, client_version FROM devices \
+                 WHERE token_hash = ?1 AND revoked_at IS NULL",
+                params![hash],
+                row_host,
+            )
+            .optional()
+            .ok()
+            .flatten();
+        if let Some(h) = host {
+            return Some(Principal::Host(h));
+        }
+        conn.query_row(
+            "SELECT controller_id, name, platform FROM controllers \
+             WHERE token_hash = ?1 AND revoked_at IS NULL",
+            params![hash],
+            row_controller,
+        )
+        .optional()
+        .ok()
+        .flatten()
+        .map(Principal::Controller)
+    }
+
+    /// Verify `token` belongs to the principal identified by `role` + `id`.
+    pub fn verify_identity(&self, role: &str, id: &str, token: &str) -> Option<Principal> {
+        if id.is_empty() || token.is_empty() || token.len() > 512 {
+            return None;
+        }
+        let hash = util::sha256_hex(token);
+        let conn = self.conn.lock().unwrap();
+        match role {
+            "host" => conn
+                .query_row(
+                    "SELECT device_id, name, platform, client_version FROM devices \
+                     WHERE device_id = ?1 AND token_hash = ?2 AND revoked_at IS NULL",
+                    params![id, hash],
+                    row_host,
+                )
+                .optional()
+                .ok()
+                .flatten()
+                .map(Principal::Host),
+            "controller" => conn
+                .query_row(
+                    "SELECT controller_id, name, platform FROM controllers \
+                     WHERE controller_id = ?1 AND token_hash = ?2 AND revoked_at IS NULL",
+                    params![id, hash],
+                    row_controller,
+                )
+                .optional()
+                .ok()
+                .flatten()
+                .map(Principal::Controller),
+            _ => None,
+        }
+    }
+
+    pub fn touch_seen(&self, role: &str, id: &str) {
+        let now = (self.clock)() as i64;
+        let conn = self.conn.lock().unwrap();
+        let sql = match role {
+            "host" => "UPDATE devices SET last_seen_at = ?1 WHERE device_id = ?2",
+            _ => "UPDATE controllers SET last_seen_at = ?1 WHERE controller_id = ?2",
+        };
+        let _ = conn.execute(sql, params![now, id]);
+    }
+
+    // ---- pairing codes ---------------------------------------------------
+
+    /// Create a fresh 6-digit code for `host_id`, invalidating the host's previous
+    /// unused code. Returns `(code, expires_at_ms)`.
+    pub fn create_pair_code(&self, host_id: &str, ttl_ms: u64) -> Result<(String, u64), ErrorCode> {
+        let now = (self.clock)() as i64;
+        let expires_at = (now as u64).saturating_add(ttl_ms);
+        let mut guard = self.conn.lock().unwrap();
+        let tx = guard.transaction().map_err(|_| ErrorCode::Internal)?;
+        tx.execute(
+            "UPDATE pair_codes SET invalidated_at = ?1 \
+             WHERE device_id = ?2 AND used_at IS NULL AND invalidated_at IS NULL",
+            params![now, host_id],
+        )
+        .map_err(|_| ErrorCode::Internal)?;
+
+        // Rejection sampling for an unbiased value in 0..1_000_000.
+        const LIMIT: u32 = (u32::MAX as u64 / 1_000_000 * 1_000_000) as u32;
+        for _ in 0..64 {
+            let raw = u32::from_le_bytes(util::rand_bytes(4).try_into().unwrap());
+            if raw >= LIMIT {
+                continue;
+            }
+            let code = format!("{:06}", raw % 1_000_000);
+            let res = tx.execute(
+                "INSERT INTO pair_codes (device_id, code, expires_at, attempts, created_at) \
+                 VALUES (?1, ?2, ?3, 0, ?4)",
+                params![host_id, code, expires_at as i64, now],
+            );
+            match res {
+                Ok(_) => {
+                    tx.commit().map_err(|_| ErrorCode::Internal)?;
+                    return Ok((code, expires_at));
+                }
+                Err(rusqlite::Error::SqliteFailure(e, _))
+                    if e.code == rusqlite::ErrorCode::ConstraintViolation =>
+                {
+                    continue;
+                }
+                Err(_) => return Err(ErrorCode::Internal),
+            }
+        }
+        Err(ErrorCode::Internal)
+    }
+
+    /// Redeem a pairing code: creates the controller, consumes the code and writes
+    /// the pairing. Wrong codes consume one of the code's 5 attempts.
+    pub fn claim_pair_code(
+        &self,
+        code: &str,
+        cname: &str,
+        cplatform: &str,
+        max_attempts: u32,
+    ) -> Result<Claimed, ErrorCode> {
+        let now = (self.clock)() as i64;
+        let max_attempts = max_attempts.max(1) as i64;
+        let mut guard = self.conn.lock().unwrap();
+        let tx = guard.transaction().map_err(|_| ErrorCode::Internal)?;
+
+        // 1. Active (unused, un-invalidated) row for this code.
+        let active: Option<(i64, String, i64)> = tx
+            .query_row(
+                "SELECT code_id, device_id, expires_at FROM pair_codes \
+                 WHERE code = ?1 AND used_at IS NULL AND invalidated_at IS NULL \
+                 ORDER BY code_id DESC LIMIT 1",
+                params![code],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .optional()
+            .map_err(|_| ErrorCode::Internal)?;
+
+        if let Some((code_id, device_id, expires_at)) = active {
+            if expires_at <= now {
+                return Err(ErrorCode::PairCodeExpired);
+            }
+            let host: Option<Host> = tx
+                .query_row(
+                    "SELECT device_id, name, platform, client_version FROM devices \
+                     WHERE device_id = ?1 AND revoked_at IS NULL",
+                    params![device_id],
+                    row_host,
+                )
+                .optional()
+                .map_err(|_| ErrorCode::Internal)?;
+            let Some(host) = host else {
+                return Err(ErrorCode::Internal);
+            };
+            let controller_id = util::random_id("ctl_");
+            let token = util::random_token();
+            tx.execute(
+                "INSERT INTO controllers (controller_id, name, platform, token_hash, created_at) \
+                 VALUES (?1, ?2, ?3, ?4, ?5)",
+                params![controller_id, cname, cplatform, util::sha256_hex(&token), now],
+            )
+            .map_err(|_| ErrorCode::Internal)?;
+            let n = tx
+                .execute(
+                    "UPDATE pair_codes SET used_at = ?1 WHERE code_id = ?2 AND used_at IS NULL",
+                    params![now, code_id],
+                )
+                .map_err(|_| ErrorCode::Internal)?;
+            if n != 1 {
+                return Err(ErrorCode::PairCodeUsed);
+            }
+            tx.execute(
+                "INSERT OR IGNORE INTO pairings (controller_id, device_id, created_at) \
+                 VALUES (?1, ?2, ?3)",
+                params![controller_id, device_id, now],
+            )
+            .map_err(|_| ErrorCode::Internal)?;
+            tx.commit().map_err(|_| ErrorCode::Internal)?;
+            return Ok(Claimed {
+                controller: Controller {
+                    controller_id,
+                    name: cname.to_string(),
+                    platform: cplatform.to_string(),
+                },
+                controller_token: token,
+                host,
+            });
+        }
+
+        // 2. No active row: diagnose using the most recent row for this code.
+        let last: Option<(i64, i64, Option<i64>)> = tx
+            .query_row(
+                "SELECT attempts, expires_at, used_at FROM pair_codes \
+                 WHERE code = ?1 ORDER BY code_id DESC LIMIT 1",
+                params![code],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .optional()
+            .map_err(|_| ErrorCode::Internal)?;
+        if let Some((attempts, expires_at, used_at)) = last {
+            if used_at.is_some() {
+                return Err(ErrorCode::PairCodeUsed);
+            }
+            if attempts >= max_attempts {
+                return Err(ErrorCode::PairAttemptsExceeded);
+            }
+            if expires_at <= now {
+                return Err(ErrorCode::PairCodeExpired);
+            }
+            // Invalidated by a newer code from the same host.
+            return Err(ErrorCode::PairCodeInvalid);
+        }
+
+        // 3. Code was never issued: consume one attempt on every active code; a code
+        //    that reaches the cap is burned (invalidated) and answers
+        //    PAIR_ATTEMPTS_EXCEEDED from the next attempt on.
+        let active_codes: Vec<(i64, i64)> = {
+            let mut stmt = tx
+                .prepare(
+                    "SELECT code_id, attempts FROM pair_codes \
+                     WHERE used_at IS NULL AND invalidated_at IS NULL AND expires_at > ?1",
+                )
+                .map_err(|_| ErrorCode::Internal)?;
+            let rows = stmt
+                .query_map(params![now], |r| Ok((r.get(0)?, r.get(1)?)))
+                .map_err(|_| ErrorCode::Internal)?;
+            rows.collect::<Result<Vec<_>, _>>().map_err(|_| ErrorCode::Internal)?
+        };
+        if active_codes.is_empty() {
+            let burned: bool = tx
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM pair_codes WHERE attempts >= ?1 AND expires_at > ?2)",
+                    params![max_attempts, now],
+                    |r| r.get(0),
+                )
+                .map_err(|_| ErrorCode::Internal)?;
+            return Err(if burned {
+                ErrorCode::PairAttemptsExceeded
+            } else {
+                ErrorCode::PairCodeInvalid
+            });
+        }
+        for (code_id, attempts) in &active_codes {
+            let next = attempts + 1;
+            if next >= max_attempts {
+                tx.execute(
+                    "UPDATE pair_codes SET attempts = ?1, invalidated_at = ?2 WHERE code_id = ?3",
+                    params![next, now, code_id],
+                )
+                .map_err(|_| ErrorCode::Internal)?;
+            } else {
+                tx.execute(
+                    "UPDATE pair_codes SET attempts = ?1 WHERE code_id = ?2",
+                    params![next, code_id],
+                )
+                .map_err(|_| ErrorCode::Internal)?;
+            }
+        }
+        tx.commit().map_err(|_| ErrorCode::Internal)?;
+        Err(ErrorCode::PairCodeInvalid)
+    }
+
+    // ---- pairings --------------------------------------------------------
+
+    pub fn is_paired(&self, device_id: &str, controller_id: &str) -> bool {
+        let conn = self.conn.lock().unwrap();
+        conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM pairings WHERE device_id = ?1 AND controller_id = ?2)",
+            params![device_id, controller_id],
+            |r| r.get::<_, bool>(0),
+        )
+        .unwrap_or(false)
+    }
+
+    pub fn list_host_pairings(&self, device_id: &str) -> Vec<HostPairing> {
+        let conn = self.conn.lock().unwrap();
+        let mut out = Vec::new();
+        let Ok(mut stmt) = conn.prepare(
+            "SELECT p.controller_id, c.name, c.platform, p.created_at FROM pairings p \
+             JOIN controllers c ON c.controller_id = p.controller_id \
+             WHERE p.device_id = ?1 AND c.revoked_at IS NULL \
+             ORDER BY p.created_at DESC, p.controller_id",
+        ) else {
+            return out;
+        };
+        if let Ok(rows) = stmt.query_map(params![device_id], |r| {
+            Ok(HostPairing {
+                controller_id: r.get(0)?,
+                name: r.get(1)?,
+                platform: r.get(2)?,
+                paired_at: r.get::<_, i64>(3)? as u64,
+            })
+        }) {
+            out.extend(rows.flatten());
+        }
+        out
+    }
+
+    pub fn list_controller_pairings(&self, controller_id: &str) -> Vec<ControllerPairing> {
+        let conn = self.conn.lock().unwrap();
+        let mut out = Vec::new();
+        let Ok(mut stmt) = conn.prepare(
+            "SELECT p.device_id, d.name, d.platform, p.created_at FROM pairings p \
+             JOIN devices d ON d.device_id = p.device_id \
+             WHERE p.controller_id = ?1 AND d.revoked_at IS NULL \
+             ORDER BY p.created_at DESC, p.device_id",
+        ) else {
+            return out;
+        };
+        if let Ok(rows) = stmt.query_map(params![controller_id], |r| {
+            Ok(ControllerPairing {
+                device_id: r.get(0)?,
+                name: r.get(1)?,
+                platform: r.get(2)?,
+                paired_at: r.get::<_, i64>(3)? as u64,
+            })
+        }) {
+            out.extend(rows.flatten());
+        }
+        out
+    }
+
+    pub fn unpair(&self, device_id: &str, controller_id: &str) -> bool {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "DELETE FROM pairings WHERE device_id = ?1 AND controller_id = ?2",
+            params![device_id, controller_id],
+        )
+        .map(|n| n > 0)
+        .unwrap_or(false)
+    }
+
+    // ---- audit log -------------------------------------------------------
+
+    /// Append an audit row and emit a structured `tracing` line. NEVER pass tokens,
+    /// pairing codes, input text or frame payloads in `detail`.
+    pub fn audit(
+        &self,
+        event: &str,
+        actor_type: &str,
+        actor_id: Option<&str>,
+        peer_id: Option<&str>,
+        ip: Option<&str>,
+        detail: Value,
+    ) {
+        let ts = (self.clock)() as i64;
+        let detail_str = detail.to_string();
+        tracing::info!(
+            target: "relay::audit",
+            event = event,
+            actor_type = actor_type,
+            actor_id = actor_id.unwrap_or("-"),
+            peer_id = peer_id.unwrap_or("-"),
+            ip = ip.unwrap_or("-"),
+            detail = %detail_str,
+            "audit"
+        );
+        let conn = self.conn.lock().unwrap();
+        if let Err(e) = conn.execute(
+            "INSERT INTO audit_log (ts, event, actor_type, actor_id, peer_id, ip, detail) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            params![ts, event, actor_type, actor_id, peer_id, ip, detail_str],
+        ) {
+            tracing::error!(error = %e, event = event, "failed to persist audit row");
+        }
+    }
+
+    pub fn audit_entries(&self, limit: usize) -> Vec<AuditEntry> {
+        let conn = self.conn.lock().unwrap();
+        let mut out = Vec::new();
+        let Ok(mut stmt) = conn.prepare(
+            "SELECT id, ts, event, actor_type, actor_id, peer_id, ip, detail \
+             FROM audit_log ORDER BY id ASC LIMIT ?1",
+        ) else {
+            return out;
+        };
+        if let Ok(rows) = stmt.query_map(params![limit as i64], |r| {
+            let detail: String = r.get(7)?;
+            Ok(AuditEntry {
+                id: r.get(0)?,
+                ts: r.get::<_, i64>(1)? as u64,
+                event: r.get(2)?,
+                actor_type: r.get(3)?,
+                actor_id: r.get(4)?,
+                peer_id: r.get(5)?,
+                ip: r.get(6)?,
+                detail: serde_json::from_str(&detail).unwrap_or(Value::Null),
+            })
+        }) {
+            out.extend(rows.flatten());
+        }
+        out
+    }
+
+    /// Startup / periodic cleanup: drop audit rows older than `retention_days`
+    /// and pairing-code rows that expired more than one hour ago.
+    pub fn purge_old(&self, retention_days: u64) -> usize {
+        let now = (self.clock)() as i64;
+        let audit_cutoff = now - (retention_days.min(3650) as i64) * 86_400_000;
+        let conn = self.conn.lock().unwrap();
+        let a = conn
+            .execute("DELETE FROM audit_log WHERE ts < ?1", params![audit_cutoff])
+            .unwrap_or(0);
+        let b = conn
+            .execute(
+                "DELETE FROM pair_codes WHERE expires_at < ?1",
+                params![now - 3_600_000],
+            )
+            .unwrap_or(0);
+        a + b
+    }
+}

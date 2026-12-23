@@ -441,7 +441,7 @@ relay 仅在**活动会话**内转发 host 的二进制帧给对应 controller�
 2. `magic/version/flags 保留位(==0)` 合法。
 3. `width,height ∈ [1,7680]`；`jpeg_bytes ≥ 4`；`data[24]==0xFF && data[25]==0xD8`；`data[last-1]==0xFF && data[last]==0xD9`。
 4. 帧数 `seq` 允许跳号（relay 可能丢帧）；controller 以最大 `seq` 统计丢帧 `drop = (seq - last_seq - 1)`。
-5. relay 处理：不合法帧**丢弃**并发 `error{code:"INVALID_FRAME", retryable:false}`（对 sender 限频 1 条/秒）；同一连接 10 s 内累计 10 个非法帧 → close `4003`。
+5. relay 处理：不合法帧**丢弃**并发 `error{code:"INVALID_FRAME", retryable:true}`（对 sender 限频 1 条/秒）；同一连接 10 s 内累计 10 个非法帧 → close `4003`。
 6. 超过 512 KiB → `error{code:"FRAME_TOO_LARGE"}` 并 close `4009`（1 MiB 以上由传输层 close `1009`）。
 7. 背压策略：**drop-oldest**。relay 对每个 controller 连接维护有界发送队列（容量 8 帧 / 4 MiB，先到先服务）；队列满时丢弃**队头最旧帧**再入队新帧并计数 `frames_dropped`（仅日志/指标，不逐帧通知）。不缓冲超过上限。
 
