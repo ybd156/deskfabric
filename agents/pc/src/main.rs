@@ -29,7 +29,7 @@ use rd_pc_agent::session::{self, ConsoleCmd, HostBackends, HostOptions};
 use rd_protocol::presets::Preset;
 
 /// Non-common default port (captain rule: never 8787 / 8080 in defaults).
-const DEFAULT_RELAY: &str = "http://127.0.0.1:27183";
+const DEFAULT_RELAY: &str = "https://relay.683868.xyz";
 
 const HELP: &str = "\
 rd-pc-agent — Windows PC host agent (remote desktop MVP)
@@ -55,7 +55,7 @@ COMMANDS:
 GLOBAL OPTIONS:
   --config <path>          Config file (default: <data-dir>/config.json)
   --data-dir <dir>         Data directory for config/token/logs (env RDPC_AGENT_DATA_DIR)
-  --relay <url>            Relay HTTP base (default: http://127.0.0.1:27183; env RDPC_AGENT_RELAY)
+  --relay <url>            Relay HTTP base (default: https://relay.683868.xyz; env RDPC_AGENT_RELAY)
   --name <name>            Device display name shown to controllers (env RDPC_AGENT_NAME)
   --preset <p>             Default stream preset: low | balanced | high (env RDPC_AGENT_PRESET)
   --log-level <l>          error | warn | info | debug (env RDPC_AGENT_LOG_LEVEL)

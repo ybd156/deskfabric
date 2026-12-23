@@ -14,7 +14,7 @@ use crate::host_child::{
 };
 use crate::theme;
 
-const DEFAULT_RELAY: &str = "http://127.0.0.1:27183";
+const DEFAULT_RELAY: &str = "https://relay.683868.xyz";
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Tone {

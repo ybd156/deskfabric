@@ -22,7 +22,7 @@ use serde_json::Value;
 
 use crate::theme;
 
-const DEFAULT_RELAY: &str = "http://127.0.0.1:27183";
+const DEFAULT_RELAY: &str = "https://relay.683868.xyz";
 const MOVE_INTERVAL: Duration = Duration::from_millis(30);
 const FPS_WINDOW: Duration = Duration::from_millis(500);
 const FPS_STALE: Duration = Duration::from_millis(1500);

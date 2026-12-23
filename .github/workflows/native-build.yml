@@ -178,3 +178,31 @@ jobs:
             relay/target/release/relay.exe
           if-no-files-found: error
           retention-days: 14
+
+  relay-linux:
+    name: relay · linux binary
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            crates/rd-protocol -> target
+            relay -> target
+      - name: Build relay release (linux)
+        run: cargo build --locked --release --manifest-path relay/Cargo.toml
+      - name: Collect relay-linux artifact
+        run: |
+          mkdir -p relay-linux
+          cp relay/target/release/relay relay-linux/relay
+          cp -r clients/web relay-linux/web
+          tar -czf relay-linux.tar.gz -C relay-linux .
+          ls -lh relay-linux.tar.gz
+          sha256sum relay-linux.tar.gz
+      - uses: actions/upload-artifact@v4
+        with:
+          name: relay-linux
+          path: relay-linux.tar.gz
+          if-no-files-found: error
+          retention-days: 14

@@ -34,7 +34,7 @@ fn print_usage(program: &str) {
   -h, --help          显示本帮助
 
 环境变量:
-  RDPC_RELAY_URL      可覆盖默认中继地址（默认 http://127.0.0.1:27183）
+  RDPC_RELAY_URL      可覆盖默认中继地址（默认 https://relay.683868.xyz）
 
 被控程序:
   默认使用与 rd-pc-client.exe 同目录的 rd-pc-agent.exe；也可在「本机被控」页填写其他路径。

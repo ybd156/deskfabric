@@ -3,11 +3,10 @@ plugins {
     id("org.jetbrains.kotlin.android")
 }
 
-// Default relay address baked into BuildConfig.RD_RELAY_URL. Override on the command line:
-//   gradle :tv:assembleDebug -PrdRelayUrl=http://192.168.1.20:27183
-// It can also be edited in-app (saved to SharedPreferences) or passed as an intent extra
-// (`adb shell am start -n com.remotedesktop.tv/.TvMainActivity --es relay_url http://<IP>:27183`).
-val rdRelayUrl: String = (project.findProperty("rdRelayUrl") as String?) ?: "http://10.0.2.2:27183"
+// Default relay address baked into BuildConfig.RD_RELAY_URL（公网默认中继，装机即用，用户无需填写）。
+// 本地开发可覆盖：gradle :tv:assembleDebug -PrdRelayUrl=http://192.168.1.20:27183
+// App 内仍可改成自建/局域网地址（SharedPreferences），或用 intent extra `relay_url` 传入。
+val rdRelayUrl: String = (project.findProperty("rdRelayUrl") as String?) ?: "https://relay.683868.xyz"
 
 android {
     namespace = "com.remotedesktop.tv"

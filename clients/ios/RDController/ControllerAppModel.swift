@@ -25,7 +25,9 @@ final class ControllerAppModel: ObservableObject {
     init() {
         let defaults = UserDefaults.standard
         let saved = defaults.string(forKey: Self.relayKey) ?? ""
-        let fallback = ShellConfig.launchURL?.absoluteString ?? ""
+        // 默认用内置公网中继（RelayPublicURL）；RelayDebugURL 只是局域网调试时的可选覆盖，
+        // 不再作为首次启动的默认值，保证「装完就用」。
+        let fallback = ShellConfig.relayURL?.absoluteString ?? ""
         relayURLText = saved.isEmpty ? fallback : saved
         controllerName = defaults.string(forKey: Self.nameKey) ?? "iOS"
         credentials = store.load()

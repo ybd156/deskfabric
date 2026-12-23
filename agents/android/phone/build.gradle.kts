@@ -3,11 +3,10 @@ plugins {
     id("org.jetbrains.kotlin.android")
 }
 
-// Default relay address baked into BuildConfig.RD_RELAY_URL. Override on the command line:
-//   gradle :phone:assembleDebug -PrdRelayUrl=http://192.168.1.20:27183
-// It can also be edited in-app (saved to SharedPreferences). For a USB-connected phone talking to a
-// relay on the dev PC: `adb reverse tcp:27183 tcp:27183` and keep the default http://127.0.0.1:27183.
-val rdRelayUrl: String = (project.findProperty("rdRelayUrl") as String?) ?: "http://127.0.0.1:27183"
+// Default relay address baked into BuildConfig.RD_RELAY_URL（公网默认中继，装机即用，用户无需填写）。
+// 本地开发可覆盖：gradle :phone:assembleDebug -PrdRelayUrl=http://192.168.1.20:27183
+// App 内「高级」仍可改成自建/局域网地址（保存到 SharedPreferences）。
+val rdRelayUrl: String = (project.findProperty("rdRelayUrl") as String?) ?: "https://relay.683868.xyz"
 
 android {
     namespace = "com.remotedesktop.phone"

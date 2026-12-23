@@ -25,7 +25,7 @@
 	<key>ITSAppUsesNonExemptEncryption</key>
 	<false/>
 	<key>RelayPublicURL</key>
-	<string>https://relay.example.invalid/</string>
+	<string>https://relay.683868.xyz/</string>
 	<!-- 仅 Debug 构建：允许访问局域网明文中继（例如 http://192.168.1.10:27183/）。
 	     这不是 NSAllowsArbitraryLoads；公网明文仍被 ATS 拒绝。 -->
 	<key>RelayDebugURL</key>
