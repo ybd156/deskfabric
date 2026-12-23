@@ -1,0 +1,208 @@
+# 测试报告 — 远程桌面 MVP 端到端与安全验收（t12）
+
+- 版本基线：`docs/PROTOCOL.md` **v1.2**（proto 仍 1，无线上格式变化；commit `1acae30`）、`docs/SECURITY.md`
+- 报告时间：2026-12-23
+- 执行人：qa（测试与安全验收工程师，t12 委派任务）
+- 被测物：`relay/`（Rust 中继，`relay/target/debug/relay.exe`，2026-12-23 15:29:31 重建，含 `relay/src/ws.rs` 的 >1MiB 优雅 1009 修复，该修复后提交为 `6149b62`）、`clients/web`（PWA 静态壳 + 单元测试）、`agents/pc`（`rd-pc-agent.exe` release，2026-12-23 15:34:30 构建）
+- 测试资产：`tests/e2e/`（黑盒假 host / 假 controller 客户端、帧向量、假中继、逐用例独立 relay 进程）
+
+## 1. 结论摘要
+
+| 测试面 | 结果 |
+| --- | --- |
+| `tests/e2e` 真 relay 端到端（21 个用例） | **20 PASS / 0 FAIL / 1 SKIP**（`tests/e2e/reports/full-run-2026-12-23.json`） |
+| `agents/pc` 真 `rd-pc-agent.exe` + 真 relay 端到端 | **22/22 检查 PASS** |
+| `clients/web` 单元测试（`node --test clients/web/tests/*.test.mjs`） | **49/49 PASS** |
+| `relay` 自带集成测试（`cargo test`） | **29/29 PASS**（15:36 连跑 2 次均全绿；15:35 首次曾出现 1 次偶发失败，见 §5.7） |
+| 缺少真机而未验证 | Android 手机 / Android TV Agent、iOS 控制端、真实浏览器 UI 交互、配对码过期（E2E-07 SKIP） |
+
+**准出判断**：协议冻结范围内、可由本机（Windows + Node + Rust 工具链）验证的中继与 PC Agent 链路**全部实测通过**；发现并处置了 1 个中继缺陷（>1 MiB 帧未发 close 1009，已由 relay-dev 修复并复测通过）。Android/iOS/TV 真机链路属于未验证项，不能以本报告作为已验收依据。
+
+## 2. 环境与方法
+
+- 主机：Windows（`win32 x64`），Node.js **v24.21.0**，cargo 1.100.1（`C:\Users\Z\.cargo\bin\cargo.exe`，不在默认 PATH，需自行加入）。
+- 方法：**黑盒**。每个用例由 `tests/e2e/lib/relay.mjs` 启动一个**全新**的 `relay.exe` 子进程（临时目录、全新 SQLite、全新限流计数），用例通过 `tests/e2e/lib/wsraw.mjs`（原生 WebSocket 客户端，可精确控制帧/时序/非法输入）与 `tests/e2e/lib/api.mjs` 扮演 host 与 controller。**不 mock relay**。
+- 帧向量：`tests/e2e/vectors/frames.json`（v1.1 勘误：`jpeg_bytes` 为 u32 BE 偏移 20..23；golden 完整帧 `5244010100000001000001A2A126BC0003C0021C0000000CFFD8FFE000104A464946FFD9`；正向边界 65536 / 102400 / 524264；反例与 524289 超限见 §13）。
+- 假中继 `tests/e2e/mock/mock-relay.mjs`：仅用于校验用例自身的判别力（在无 `relay.exe` 时验证用例能跑通并会变红），不作为验收证据。
+
+### 2.1 运行命令
+
+```powershell
+# 全量（每个用例独立 relay）
+node tests/e2e/run.mjs
+# 只跑指定用例
+node tests/e2e/run.mjs --only E2E-12,E2E-16,E2E-22
+# 列出用例
+node tests/e2e/run.mjs --list
+# 报告输出
+tests/e2e/reports/last-run.json            # 每次覆盖
+tests/e2e/reports/full-run-2026-12-23.json # 本次归档
+```
+
+```powershell
+# 重建 relay（cargo 不在默认 PATH）
+$env:Path = "$env:USERPROFILE\.cargo\bin;$env:Path"
+cd relay; cargo build; cargo test
+
+# PC Agent 端到端（会短暂移动鼠标指针，不注入点击/按键）
+cd agents/pc; cargo build --release
+cd ../..
+$env:RDPC_AGENT_EXE = "$PWD\agents\pc\target\release\rd-pc-agent.exe"
+node agents/pc/tests/e2e_with_relay.mjs
+
+# Web 客户端单元测试
+node --test "clients/web/tests/*.test.mjs"
+```
+
+## 3. 用例清单与结果
+
+| ID | 主题 | 结果 |
+| --- | --- | --- |
+| E2E-01 | 注册 → 配对码 → claim → 配对列表 online 状态 | PASS |
+| E2E-01b | 配对码：创建限速 1/5s、新码作废旧码、旧码 claim 失败 | PASS |
+| E2E-02 | 会话建立 + 6 帧转发（含 512 KiB 边界）+ 帧头字段正确 + 关闭 | PASS |
+| E2E-03 | §6 全部合法动作（含边界值）原样转发到 host | PASS |
+| E2E-04 | `mode.state` 转发 / `mode.get` / `mode.set` 应答 / `active=none` → `backend_lost` | PASS |
+| E2E-05 | `stream.configure` 合法转发 / 越界 → `INVALID_REQUEST`（不转发）→ host `stream.state` 广播；第 6 次/秒 `RATE_LIMITED` | PASS |
+| E2E-06 | 两端断线分别通知对方 + `HOST_OFFLINE` + 重连重开会话 | PASS |
+| E2E-07 | 配对码过期 → `410 PAIR_CODE_EXPIRED` | **SKIP**（见 §4.1） |
+| E2E-10 | 未配对 `session.request` → `FORBIDDEN` 且 host 无 invite；不存在的 host_device_id 同样 `FORBIDDEN` | PASS |
+| E2E-11 | 两会话并行隔离：帧/输入/关闭均不可跨会话；非成员引用 session_id → `FORBIDDEN` / close 4006 | PASS |
+| E2E-12 | REST/WS 鉴权失败路径 + 角色/身份/platform/proto 校验 + token 轮换失效（close 4002/4001/4005/4003） | PASS |
+| E2E-13 | 5 次错误尝试后正确码也 `429 PAIR_ATTEMPTS_EXCEEDED`；新码冷却后可用 | PASS |
+| E2E-14 | controller 发二进制帧 → error `FORBIDDEN` + close 4006（会话外/会话内） | PASS |
+| E2E-15 | 非法帧向量逐个 → `INVALID_FRAME`（不转发）；累计 10 个/10s → close 4003；>512 KiB → `FRAME_TOO_LARGE` + close 4009 | PASS |
+| E2E-16 | 文本 65536B 合法 / 65537B → `PAYLOAD_TOO_LARGE`；二进制 1 MiB+1 → 连接关闭（1009/1006）不转发；600000B → `FRAME_TOO_LARGE` + close 4009 | PASS |
+| E2E-17 | 持续超速输入（~140/s 共 8s）→ `RATE_LIMITED` 错误 + close 4004 | PASS |
+| E2E-18 | 同身份新连接顶替旧连接 → 旧 close 4011；新连接可开会话 | PASS |
+| E2E-19 | host/controller 双向撤销配对：活跃会话关闭 `rejected`/`unpaired` + 后续 `FORBIDDEN` + 列表清空 + 404 | PASS |
+| E2E-20 | 日志/响应/DB（除设计内的 pair_codes 明文码）不含完整 token、配对码明文、输入文本明文 | PASS |
+| E2E-21 | `remote_switch_allowed=false` → `mode.set` `FORBIDDEN`；21 个非法动作 → `INVALID_ACTION` 不转发；合法 input 仍转发 | PASS |
+| E2E-22 | relay 托管的 PWA 静态壳可加载 + 安全响应头（CSP/nosniff/X-Frame-Options 等）+ 路径穿越防护 + 未鉴权 401 | PASS |
+
+最终全量运行时间 2026-12-23 15:30:43（`relay.exe` 15:29:31 构建，`relay/src/ws.rs` 已含 >1 MiB 修复）。
+
+## 4. 已实测 PASS 项的证据要点
+
+### 4.1 配对与凭据（E2E-01 / 01b / 13 / 19）
+- 注册 → host 生成 6 位码 → controller `claim` → 配对列表 `online` 状态流转正确；`claim` 后 host 侧 token/identity 鉴权可用。
+- 配对码生命周期：创建限速 1 次/5s；host 生成新码后旧码立即作废（旧码 claim 返回 4xx，未建立配对）。
+- 错误尝试：连续 5 次错误后，**正确码**也返回 `429 PAIR_ATTEMPTS_EXCEEDED`；冷却后新码可用（E2E-13）。
+- 撤销：host 与 controller 双向 `DELETE` 配对均生效；活跃会话收到 `session.closed`（`rejected` / `unpaired`），后续 `session.request` → `FORBIDDEN`，配对列表清空，重复撤销 → 404（E2E-19）。
+- **未验证**：配对码 300s 过期（E2E-07 SKIP）。relay 固定 TTL 300s，无 `RELAY_PAIR_TTL_S` 之类的可注入测试开关（尝试设置无效），无法在合理时间内实测；过期逻辑由 relay 自带单测覆盖，**E2E 层未实测**。
+
+### 4.2 鉴权与握手（E2E-12，按 PROTOCOL v1.2 §2.2/§5.1/§10.1 判定顺序）
+- REST：无 token / 错误 token / 角色不符 → 401/403 且错误体为协议 `error.code`；host token 轮换后旧 token 立即失效。
+- WS 首条消息判定顺序逐条实测：
+  1. 首帧为**二进制** → close 4001；
+  2. 首帧文本 > 64 KiB → close 4001；
+  3. 信封非法（非法 JSON、`{}` 缺 `type`、字段类型错）→ close **4003** `PROTOCOL_ERROR`；
+  4. 信封合法但 `type` ≠ `hello`（`{type:"register"}`）→ close 4001；
+  5. 5 s 内未发 hello → close 4001。
+- hello 字段校验：`proto` ≠ 1 → 4005；身份/角色不匹配 → 4002；同一 token 重复登录/被顶替 → 4011（E2E-18）。
+- 连接内其余错误码：4001/4002/4003/4005 均已实测触发。
+
+### 4.3 会话隔离（E2E-10 / 11 / 14 / 18）
+- 未配对 controller 的 `session.request` → `FORBIDDEN`，host 端无 `session.invite` 下发（E2E-10）。
+- 两个并行会话（A、B）：A 的帧/输入不会到达 B 的 host/controller；非成员引用对方 `session_id` 发消息 → error `FORBIDDEN` 并 close 4006；跨会话关闭被拒绝（E2E-11）。
+- controller 发送二进制帧 → error `FORBIDDEN` + close 4006（会话外与会话内均如此）（E2E-14）。
+- 同身份新连接顶替旧连接：旧连接 close 4011，新连接可正常开会话（E2E-18）。
+
+### 4.4 断线清理与会话生命周期（E2E-06 / 19）
+- host 断线：controller 收到 `session.closed`（`host_disconnected`），重连后重新 `session.request` 可开新会话；controller 断线同理通知 host。
+- 配对撤销导致的会话关闭、`HOST_OFFLINE` 错误码均实测。
+
+### 4.5 二进制帧格式与非法帧（E2E-02 / 15 / 16）
+- golden 帧与边界帧（`jpeg_bytes` = 65536 / 102400 / 524264，总长 65560 / 102424 / 524288）全部原样转发到 controller，帧头字段（magic/version/flags/seq/ts/size/`jpeg_bytes`）逐字段校验通过（E2E-02）。
+- 非法帧向量逐个注入 → error `INVALID_FRAME`（`retryable=true`），**不转发**；累计 10 个/10s → close 4003；>512 KiB → `FRAME_TOO_LARGE` + close 4009（E2E-15）。覆盖：magic 错误、version=02、flags=02、`jpeg_bytes=0`、`jpeg_bytes` 与长度不符（`0000000D` 而载荷 12B；`00010000` 而总长 36）、缺 FFD9、总长 24。
+- 控制消息大小：65536B 合法（relay 重新序列化后转发，按字段断言）；65537B → error `PAYLOAD_TOO_LARGE` 且不转发；二进制 >1 MiB → 连接被关闭（close ∈ {1009, 1006} 或传输层重置）且不转发；512 KiB < len ≤ 1 MiB（600000B）→ error `FRAME_TOO_LARGE` + close 4009（E2E-16）。
+- 注：转发语义按 v1.2 —— relay 重新序列化并补 `ts`（relay 毫秒）与 `session_id`，`type/id/payload` 原样；转发后字节长度可大于入站（65536 → 65555），用例一律按解析后字段断言。
+
+### 4.6 输入动作与 root / 非 root 模式（E2E-03 / 04 / 21）
+- PROTOCOL §6 全部合法动作（含坐标/键码边界值）经 relay 原样转发到 host；21 个非法动作 → `INVALID_ACTION` 不转发（E2E-03 / 21）。
+- `mode.get` → `mode.state`（`active` / `root_available` / `remote_switch_allowed`）转发；`mode.set` 合法 → relay 应答并转发；host 处于 `active=none` 时输入触发 `backend_lost`（E2E-04）。
+- root/非 root 切换协议：`remote_switch_allowed=false` 时 `mode.set` → `FORBIDDEN`（不转发）；合法 `input` 仍转发（E2E-21）。PC Agent 侧实测 `mode.get` → `active=nonroot root_available=false`、`mode.set(root)` → `FORBIDDEN`（PC E2E `mode.get` / `mode.set_root_forbidden`）。
+- **未验证**：Android 手机 / TV 的真实 root / 非 root 后端切换（`MediaProjection` ↔ `su` 采集、`AccessibilityService` 等）——无真机/模拟器，仅在协议与 PC Agent 非 root 路径上验证。
+
+### 4.7 流参数、限流与配额（E2E-05 / 17）
+- `stream.configure`：合法值转发；越界（fps 100、fps 0、long_edge 4000、quality 100、preset `ultra`）→ `INVALID_REQUEST`（带 `payload.ref`）且不转发；host 的 `stream.state` 广播到 controller；同一秒第 6 次 → `RATE_LIMITED`；等待后可恢复（E2E-05）。
+- 输入限流：持续超速（~140/s，共 8 s）→ 期间收到 `RATE_LIMITED` 错误，随后 close 4004（E2E-17）。注：relay 仅在**有入站消息到达时**评估 5 s 持续超限（无独立定时器），因此用例以连续 8 s 洪泛触发，属实现细节、已与协议一致。
+- 说明：`RATE_LIMITED` 错误体只含 `code`/`message`/`retryable`，无 `retry_after_ms`（协议未要求，用例已按此断言）。
+
+### 4.8 凭据与日志脱敏（E2E-20）
+- 检查面：REST 响应、WS 错误帧、relay 日志文件、`audit_log` 表（`node:sqlite` 只读查询）、SQLite 数据库原始字节。
+- 结论：完整 host/controller token 不出现在响应/日志/DB 字节中；配对码明文不出现在 REST/WS 响应、日志、`audit_log` 中；controller 输入文本明文不出现在日志/DB 中。
+- 已知设计内残余风险（`docs/SECURITY.md` §8/§11，v1.2 已记录）：relay SQLite `pair_codes` 表仅保存**活跃码**明文（TTL ≤ 300 s、单次使用、错 5 次作废、claim 需 token + 同 IP 限流）；post-MVP 改为 HMAC/加盐哈希。MVP 接受。
+
+### 4.9 Web / PWA 托管（E2E-22）
+- `GET /` → 200 静态壳；`manifest.webmanifest`（`display: standalone`，≥2 图标）；`/sw.js`、`/app.js`、`/styles.css` 200 且 content-type 正确，`sw.js` 不缓存。
+- 安全响应头：`X-Content-Type-Options: nosniff`、`X-Frame-Options: DENY`、`Referrer-Policy: no-referrer`、`Permissions-Policy: camera=()`、`Content-Security-Policy`（`default-src 'self'`、`script-src 'self'`、`frame-ancestors 'none'` 等）。
+- 未鉴权访问 `/api/v1/host/pairings` → 401 `AUTH_REQUIRED` JSON；未知 API → 404 JSON。
+- 路径穿越尝试（`/..%2f..%2fREADME.md`、`/%2e%2e/%2e%2e/README.md`、`..%5c..`、`/%2e%2e/%2e%2e/relay/Cargo.toml`）均无法读出仓库根 `README.md` 或 `relay/Cargo.toml`。
+- 说明：`clients/web/README.md`（8.4 KB，无敏感信息）位于静态目录内，会被公开读取（`tower-http ServeDir` 将 `..` 限制在 root 内）；建议后续把它移出 `static` 或拒绝 `*.md`（非阻塞，见 §5.6）。
+
+### 4.10 Web 客户端单元测试
+- `node --test "clients/web/tests/*.test.mjs"` → **49/49 PASS**（协议编解码、帧输入、状态机、静态资源等纯逻辑测试）。
+- **未验证**：真实浏览器中的 UI 交互、PWA 安装、Service Worker 离线缓存、真实 WebSocket 画面渲染（无浏览器自动化执行，仅 HTTP 层与单测覆盖）。
+
+### 4.11 PC Agent 端到端（`agents/pc/tests/e2e_with_relay.mjs`，22/22 PASS）
+- 真实 `rd-pc-agent.exe`（release，15:34:30 构建）+ 真实 relay + 假 controller：
+  - 注册 → 配对码 → claim → WS `hello.ok` → `session.request` → agent 自动 accept → `session.opened`（`stream=high/15fps/1280px/q72`）。
+  - `capabilities`：`capture=gdi text=sendinput keys=34 pointer=move,click,down,up,scroll,drag`。
+  - 帧：GDI 采集 1280x800 / 960x600 JPEG（21 帧，seq 1..21，平均 ~92 KB），~8.4 fps（目标 15，受本机采集耗时限制）；自适应降档 `high` → 实际 960x600；`stream.state` 推送；`stream.configure` 切 `low`（8fps/640px/q55）后帧尺寸 640x400。
+  - `mode.get` → `active=nonroot root_available=false`；`mode.set(root)` → `FORBIDDEN`；非法 input → `INVALID_ACTION`。
+  - `pointer.move`：目标 (640,400) 与 (1920,1200) 实际光标到达一致（屏幕 2560x1600）。
+  - `session.close` 后帧停止（stray frames 0）、可重新开会话；CLI `pairings` 列出 controller，`unpair` 成功。
+- 说明：该 E2E 会移动鼠标指针（仅 `pointer.move`，不注入点击/按键）；在无人值守机器上运行前需注意。
+
+## 5. 发现与处置
+
+| # | 发现 | 级别 | 处置 |
+| --- | --- | --- | --- |
+| F-1 | **>1 MiB 二进制帧未按协议发 close 1009**：旧版 relay 在 tungstenite `Capacity(MessageTooLong)` 后流已失败，close(1009) 无法写出，客户端观察到 `ECONNRESET`（close code `null`）。E2E-16 12 次运行 10 次失败、2 次通过。 | 中（协议行为不符） | 已报 relay-dev。relay-dev 修改 `relay/src/ws.rs`（提高 WS 库读上限 `WS_READ_HARD_LIMIT_BYTES`，由 relay 自行判定 >1 MiB → 优雅 close 1009）；同时 architect 在 PROTOCOL v1.2 冻结「1009 或 1006 均合规」。重建 `relay.exe`（15:29:31）后 E2E-16 连跑 5 次全 PASS、全量 PASS。**已关闭**。 |
+| F-2 | `error` 帧不保证带 `ref`（`PAYLOAD_TOO_LARGE` 等无 `ref`/顶层 `id`） | 低（协议澄清） | 已报 architect；v1.2 明确 `ref` 非必填、客户端 MUST 容忍缺失。用例改为按 `code` 断言。**已关闭（协议澄清）**。 |
+| F-3 | relay 转发时重新序列化并补 `ts`、`session_id`，转发字节长度 ≠ 入站长度（65536 → 65555） | 低（协议澄清） | 已报 architect；v1.2 写明转发语义，用例按解析后字段断言。**已关闭（协议澄清）**。 |
+| F-4 | 4004（持续超速关闭）只在有入站消息时评估，无独立定时器；桶耗尽约 1.5 s，close 约 6.5 s | 低（实现细节） | 用例以 8 s 连续洪泛触发；协议未规定定时器语义。**记录，不阻塞**。 |
+| F-5 | `pair_codes` 表活跃码明文 | 低（设计内残余风险） | `docs/SECURITY.md` §8/§11 已记录；MVP 接受，post-MVP 改哈希。**已关闭（接受风险）**。 |
+| F-6 | 静态目录内 `clients/web/README.md` 可被公开读取（无敏感信息） | 低（加固建议） | 建议移出静态目录或对 `*.md` 返回 404；不阻塞。**建议**。 |
+| F-7 | `cargo test` 首次运行出现 1 次偶发失败：`relay_api::input_rate_limit_and_sustained_overflow_close` panic `closed without frame`（`tests/relay_api.rs:1661`）；单独重跑与随后 2 次全量均 29/29 PASS | 低（测试时序抖动） | 记录并建议 relay-dev 关注（并行测试负载下 close 帧与连接关闭的时序）；E2E-17 对同一行为 5 次以上稳定 PASS。**观察项**。 |
+| F-8 | relay 修复（`relay/src/ws.rs`）与 `relay/tests/relay_api.rs` 当时为未提交工作区改动；E2E 依赖 `relay/target/debug/relay.exe` 需先 `cargo build` | 流程 | 报告基于 15:29:31 重建的二进制；relay-dev 已于 15:39 提交为 **`6149b62`**（仅上述两文件，含 4 条回归测试），提交后 `cargo test` 29 passed ×3、`node tests/e2e/run.mjs` 20 passed/1 skipped、`--only E2E-16` PASS。**已闭环**。 |
+
+## 6. 未验证项（明确列出）
+
+1. **E2E-07 配对码过期**（SKIP）：relay 固定 TTL 300 s 且无可注入测试开关，无法实测 410 `PAIR_CODE_EXPIRED`；仅 relay 单测覆盖。
+2. **Android 手机 Agent**（root / 非 root 采集、输入注入、`mode.set` 切换、配对/会话）：无真机或模拟器，未运行。
+3. **Android TV Agent**：同上，未运行。
+4. **iOS 控制端**（仅控制端）：无 iOS 设备/模拟器，未运行；协议层与 Web/PWA 客户端共用部分已由 Web 单测与 relay E2E 间接覆盖。
+5. **PC Agent 与 Android/TV 互控矩阵**：仅验证了「假 controller → relay → PC Agent」；「Android 手机 ↔ PC」「PC → TV」等跨端组合未验证。
+6. **Web 客户端真实浏览器 UI**：未做浏览器自动化（点击/渲染/Service Worker/离线），仅静态托管 HTTP 层 + 49 项单测。
+7. **公网部署链路**（Cloudflare Tunnel、`deploy/`）：未在本次验收范围内运行。
+8. **性能/长时间稳定性**：未做长稳、内存/CPU 基线、弱网（高延迟/丢包）测试；PC Agent 帧率实测 ~8.4 fps（本机 GDI 采集能力），非性能验收结论。
+
+## 7. 测试资产清单
+
+```
+tests/e2e/
+  run.mjs                     # 运行器：--only / --base-url / --relay-cmd / --json / --list
+  lib/wsraw.mjs               # 原生 WS 客户端（帧级控制、非法输入、close 捕获）
+  lib/api.mjs                 # REST 客户端 + 注册/配对/连接/会话辅助
+  lib/frames.mjs              # 帧编解码（u32 BE jpeg_bytes）
+  lib/relay.mjs               # 每用例启动独立 relay 子进程（临时 DB/端口）
+  lib/runner.mjs              # 用例执行/超时/报告
+  vectors/frames.json         # §13 帧向量（v1.1）
+  vectors/frame_vectors.mjs   # 向量生成/自检
+  mock/mock-relay.mjs         # 假中继（仅自检用例判别力，非验收证据）
+  cases/01..22-*.mjs          # 21 个用例（E2E-01, 01b, 02..07, 10..22）
+  reports/last-run.json       # 最近一次运行
+  reports/full-run-2026-12-23.json  # 本报告归档
+agents/pc/tests/e2e_with_relay.mjs  # PC Agent 真进程 E2E（22 项）
+clients/web/tests/*.test.mjs        # Web 客户端单测（49 项）
+```
+
+## 8. 复现与回归建议
+
+1. `cargo build` 重建 relay（确认二进制时间戳晚于 `relay/src` 最新修改）→ `node tests/e2e/run.mjs`，预期 20 PASS / 0 FAIL / 1 SKIP。
+2. `agents/pc` 构建并运行 `agents/pc/tests/e2e_with_relay.mjs`，预期 22/22。
+3. `node --test "clients/web/tests/*.test.mjs"`，预期 49/49。
+4. relay-dev 提交 `ws.rs` 修复后复跑全量；若 `cargo test` 再出现 `input_rate_limit_and_sustained_overflow_close` 失败，请转 relay-dev 定位（见 F-7）。
+5. 有真机后，按 §6 清单补测 Android 手机 / TV / iOS，并在本报告追加「真机验证」章节。
