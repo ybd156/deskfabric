@@ -1,0 +1,170 @@
+name: native-build
+
+# Builds the platform-native clients on GitHub-hosted runners:
+#   - Android phone + Android TV debug APKs (Kotlin, Gradle)
+#   - iOS controller simulator app + unit tests (SwiftUI, XcodeGen/Xcode)
+#   - Windows PC agent + relay release executables (Rust, MSVC)
+# Signing is intentionally disabled in CI; artifacts are unsigned development builds.
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'agents/android/**'
+      - 'clients/ios/**'
+      - 'agents/pc/**'
+      - 'crates/rd-protocol/**'
+      - 'relay/**'
+      - '.github/workflows/native-build.yml'
+  pull_request:
+    paths:
+      - 'agents/android/**'
+      - 'clients/ios/**'
+      - 'agents/pc/**'
+      - 'crates/rd-protocol/**'
+      - 'relay/**'
+      - '.github/workflows/native-build.yml'
+  workflow_dispatch:
+
+concurrency:
+  group: native-build-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  android:
+    name: android · phone + tv apk
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: android-actions/setup-android@v3
+      - name: Install Android SDK platform 35 + build-tools 35
+        run: |
+          yes | sdkmanager --licenses >/dev/null || true
+          sdkmanager "platforms;android-35" "build-tools;35.0.0"
+      - uses: gradle/actions/setup-gradle@v4
+      - name: Gradle tests + debug APKs
+        working-directory: agents/android
+        run: |
+          chmod +x gradlew
+          ./gradlew :core:testDebugUnitTest :phone:testDebugUnitTest :tv:testDebugUnitTest \
+            :phone:assembleDebug :tv:assembleDebug --console=plain --no-daemon --stacktrace
+      - name: Collect APK metadata
+        run: |
+          ls -lh agents/android/phone/build/outputs/apk/debug/phone-debug.apk
+          ls -lh agents/android/tv/build/outputs/apk/debug/tv-debug.apk
+          sha256sum agents/android/phone/build/outputs/apk/debug/phone-debug.apk \
+                    agents/android/tv/build/outputs/apk/debug/tv-debug.apk
+      - uses: actions/upload-artifact@v4
+        with:
+          name: android-apks
+          path: |
+            agents/android/phone/build/outputs/apk/debug/phone-debug.apk
+            agents/android/tv/build/outputs/apk/debug/tv-debug.apk
+          if-no-files-found: error
+          retention-days: 14
+
+  ios:
+    name: ios · simulator app + tests
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install XcodeGen
+        run: brew install xcodegen
+      - name: Generate Xcode project
+        working-directory: clients/ios
+        run: xcodegen generate
+      - name: Build simulator app (no signing)
+        working-directory: clients/ios
+        run: |
+          xcodebuild -project RDController.xcodeproj -scheme RDController \
+            -configuration Debug -sdk iphonesimulator \
+            -destination 'generic/platform=iOS Simulator' \
+            -derivedDataPath build CODE_SIGNING_ALLOWED=NO build
+      - name: Unit tests on simulator
+        working-directory: clients/ios
+        run: |
+          xcodebuild -project RDController.xcodeproj -scheme RDController \
+            -configuration Debug -sdk iphonesimulator \
+            -destination 'platform=iOS Simulator,name=iPhone 16,OS=latest' \
+            -derivedDataPath build CODE_SIGNING_ALLOWED=NO test
+      - name: Build unsigned device app
+        working-directory: clients/ios
+        run: |
+          xcodebuild -project RDController.xcodeproj -scheme RDController \
+            -configuration Release -sdk iphoneos \
+            -destination 'generic/platform=iOS' \
+            -derivedDataPath build-device \
+            CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO build
+      - name: Package simulator app
+        working-directory: clients/ios
+        run: |
+          ditto -c -k --sequesterRsrc --keepParent \
+            build/Build/Products/Debug-iphonesimulator/RDController.app \
+            ios-simulator-app.zip
+      - name: Package unsigned device app
+        working-directory: clients/ios
+        run: |
+          ditto -c -k --sequesterRsrc --keepParent \
+            build-device/Build/Products/Release-iphoneos/RDController.app \
+            ios-device-unsigned.zip
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ios-apps-unsigned
+          path: |
+            clients/ios/ios-simulator-app.zip
+            clients/ios/ios-device-unsigned.zip
+          if-no-files-found: error
+          retention-days: 14
+
+  windows:
+    name: windows · pc agent + relay exe
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            crates/rd-protocol -> target
+            relay -> target
+            agents/pc -> target
+      - name: rd-protocol + relay tests
+        run: |
+          cargo test --locked --manifest-path crates/rd-protocol/Cargo.toml
+          cargo test --locked --manifest-path relay/Cargo.toml
+      - name: PC agent tests
+        run: cargo test --locked --manifest-path agents/pc/Cargo.toml --lib
+      - name: Build PC agent release
+        run: cargo build --locked --release --manifest-path agents/pc/Cargo.toml
+      - name: Build relay release
+        run: cargo build --locked --release --manifest-path relay/Cargo.toml
+      - name: Collect release metadata
+        shell: pwsh
+        run: |
+          $files = @(
+            'agents/pc/target/release/rd-pc-agent.exe',
+            'relay/target/release/relay.exe'
+          )
+          foreach ($f in $files) {
+            if (-not (Test-Path $f)) { throw "missing build output: $f" }
+            Get-Item $f | Select-Object FullName, Length
+            Get-FileHash $f -Algorithm SHA256
+          }
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows-exes
+          path: |
+            agents/pc/target/release/rd-pc-agent.exe
+            relay/target/release/relay.exe
+          if-no-files-found: error
+          retention-days: 14
