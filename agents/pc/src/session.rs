@@ -1,0 +1,952 @@
+//! Host session engine: WebSocket hello, invite/accept, the frame pump,
+//! input dispatch, stream/mode state, and the reconnect loop.
+//!
+//! The engine is generic over the WebSocket stream so the exact same code path
+//! is exercised by the mock-relay integration tests (fake capture / fake input)
+//! and by the real relay (`GdiCapture` + `SendInputBackend`).
+
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use futures_util::{SinkExt, StreamExt};
+use rd_protocol::{
+    build_frame, validate_action_value, ErrorCode, InputAction, Preset,
+};
+use serde_json::{json, Value};
+use tokio::sync::mpsc;
+use tokio_tungstenite::tungstenite::error::Error as WsError;
+use tokio_tungstenite::tungstenite::Message;
+
+use crate::backoff::Backoff;
+use crate::caps;
+use crate::capture::FrameSource;
+use crate::config::Config;
+use crate::display::{self, ScreenMetrics};
+use crate::encode::encode_jpeg_bgra;
+use crate::input::{InputBackend, InputError, InputExecutor};
+use crate::rest::RestClient;
+use crate::secrets;
+use crate::stream::StreamController;
+use crate::timeutil::{format_utc, now_ms};
+
+macro_rules! error {
+    ($($arg:tt)*) => { crate::logger::error(&format!($($arg)*)) };
+}
+macro_rules! warn {
+    ($($arg:tt)*) => { crate::logger::warn(&format!($($arg)*)) };
+}
+macro_rules! info {
+    ($($arg:tt)*) => { crate::logger::info(&format!($($arg)*)) };
+}
+macro_rules! debug {
+    ($($arg:tt)*) => { crate::logger::debug(&format!($($arg)*)) };
+}
+
+/// Console commands coming from stdin (or tests).
+#[derive(Debug, Clone, PartialEq)]
+pub enum ConsoleCmd {
+    /// Create a pairing code and print it.
+    PairCode,
+    /// List paired controllers.
+    Pairings,
+    /// Revoke a paired controller.
+    Unpair(String),
+    /// Rotate the device token and reconnect with the new one.
+    TokenRotate,
+    /// Exit the agent.
+    Quit,
+}
+
+/// One validated input action queued for the input worker.
+#[derive(Debug, Clone)]
+pub struct InputJob {
+    pub session_id: String,
+    pub id: Option<String>,
+    pub action: InputAction,
+    pub epoch: u64,
+}
+
+/// Result of a failed input execution, routed back to the session loop.
+#[derive(Debug)]
+pub struct InputResult {
+    pub session_id: String,
+    pub id: Option<String>,
+    pub error: InputError,
+}
+
+/// Backends injected into the host engine.
+pub struct HostBackends {
+    pub capture: Option<Box<dyn crate::capture::CaptureBackend>>,
+    pub input: Box<dyn InputBackend>,
+}
+
+/// Per-connection mutable host state.
+pub struct HostEngine {
+    pub cfg: Config,
+    pub token: String,
+    pub token_path: Option<PathBuf>,
+    pub metrics: ScreenMetrics,
+    pub default_preset: Preset,
+    pub capture: Option<Box<dyn crate::capture::CaptureBackend>>,
+    pub input_tx: mpsc::UnboundedSender<InputJob>,
+    pub active_flag: Arc<AtomicBool>,
+    pub epoch: Arc<AtomicU64>,
+    pub rest: RestClient,
+    pub active: Option<ActiveSession>,
+    pub frames_sent_total: u64,
+}
+
+/// State of an accepted session.
+pub struct ActiveSession {
+    pub session_id: String,
+    pub controller_id: String,
+    pub stream: StreamController,
+    pub next_frame: tokio::time::Instant,
+    pub epoch: u64,
+    pub capture_failures: u32,
+}
+
+/// Why a connection ended.
+#[derive(Debug, Clone, PartialEq)]
+pub enum ConnectionEnd {
+    /// Reconnect with backoff.
+    Reconnect { reason: String },
+    /// Relay rejected the device token: rotate it and reconnect.
+    TokenInvalid { reason: String },
+    /// User asked to rotate the token.
+    RotateRequested,
+    /// User asked to quit.
+    Quit,
+}
+
+/// Spawn the input worker. It executes queued actions sequentially on its own
+/// task so a slow drag never stalls the capture pump. Jobs from a closed or
+/// superseded session are skipped via the shared `active_flag` + `epoch`.
+pub fn spawn_input_worker(
+    mut backend: Box<dyn InputBackend>,
+    metrics: ScreenMetrics,
+    mut jobs: mpsc::UnboundedReceiver<InputJob>,
+    results: mpsc::UnboundedSender<InputResult>,
+    active_flag: Arc<AtomicBool>,
+    epoch: Arc<AtomicU64>,
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        let mut executor = InputExecutor::new(metrics);
+        while let Some(job) = jobs.recv().await {
+            if !active_flag.load(Ordering::SeqCst) || job.epoch != epoch.load(Ordering::SeqCst) {
+                debug!("input skipped (session no longer active)");
+                continue;
+            }
+            match executor.execute(backend.as_mut(), &job.action).await {
+                Ok(()) => debug!("input executed: id={:?} {:?}", job.id, job.action),
+                Err(error) => {
+                warn!("input execution failed: {} ({})", error.message(), error.code());
+                let _ = results.send(InputResult {
+                    session_id: job.session_id,
+                    id: job.id,
+                    error,
+                });
+                }
+            }
+        }
+    })
+}
+
+async fn send_env<S>(sink: &mut S, value: Value) -> Result<(), WsError>
+where
+    S: futures_util::Sink<Message, Error = WsError> + Unpin,
+{
+    sink.send(Message::Text(value.to_string().into())).await
+}
+
+fn error_envelope(session_id: Option<&str>, id: &str, code: ErrorCode, message: &str, ref_id: Option<&str>) -> Value {
+    let mut payload = json!({
+        "code": code.as_str(),
+        "message": message,
+        "retryable": false,
+    });
+    if let Some(r) = ref_id {
+        payload["ref"] = Value::String(r.to_string());
+    }
+    let mut env = json!({"type": "error", "id": id, "payload": payload});
+    if let Some(sid) = session_id {
+        env["session_id"] = Value::String(sid.to_string());
+    }
+    env
+}
+
+fn state_envelope(kind: &str, session_id: &str, payload: Value) -> Value {
+    json!({"type": kind, "session_id": session_id, "payload": payload})
+}
+
+/// Run one connection over `ws` until it closes or the user quits.
+pub async fn run_connection<WS>(
+    ws: WS,
+    engine: &mut HostEngine,
+    console_rx: &mut Option<mpsc::UnboundedReceiver<ConsoleCmd>>,
+    input_rx: &mut mpsc::UnboundedReceiver<InputResult>,
+    connected: &mut bool,
+) -> ConnectionEnd
+where
+    WS: futures_util::Stream<Item = Result<Message, WsError>>
+        + futures_util::Sink<Message, Error = WsError>
+        + Unpin,
+{
+    let (mut sink, mut stream) = ws.split();
+    let hello = json!({
+        "type": "hello",
+        "id": "h-1",
+        "payload": {
+            "proto": 1,
+            "role": "host",
+            "device_id": engine.cfg.device_id,
+            "token": engine.token,
+            "client": {
+                "name": engine.cfg.name,
+                "platform": "windows",
+                "version": engine.cfg.client_version,
+            }
+        }
+    });
+    if let Err(e) = send_env(&mut sink, hello).await {
+        return ConnectionEnd::Reconnect {
+            reason: format!("sending hello: {e}"),
+        };
+    }
+
+    // ---- wait for hello.ok (relay gives us 5 s; allow 10 s for slow links) ----
+    let hello_deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        match tokio::time::timeout_at(hello_deadline, stream.next()).await {
+            Err(_) => {
+                return ConnectionEnd::Reconnect {
+                    reason: "hello.ok timeout".into(),
+                }
+            }
+            Ok(None) => {
+                return ConnectionEnd::Reconnect {
+                    reason: "connection closed during hello".into(),
+                }
+            }
+            Ok(Some(Err(e))) => {
+                return ConnectionEnd::Reconnect {
+                    reason: format!("ws error during hello: {e}"),
+                }
+            }
+            Ok(Some(Ok(Message::Text(t)))) => {
+                let v: Value = match serde_json::from_str(&t) {
+                    Ok(v) => v,
+                    Err(_) => continue,
+                };
+                match v.get("type").and_then(|x| x.as_str()) {
+                    Some("hello.ok") => {
+                        let limits = &v["payload"]["limits"];
+                        *connected = true;
+                        info!(
+                            "connected to relay: hello.ok (device_id={}, hello_timeout_ms={})",
+                            engine.cfg.device_id, limits["hello_timeout_ms"]
+                        );
+                        break;
+                    }
+                    Some("error") => {
+                        let code = v["payload"]["code"].as_str().unwrap_or("").to_string();
+                        let message = v["payload"]["message"].as_str().unwrap_or("").to_string();
+                        if code.starts_with("AUTH") {
+                            return ConnectionEnd::TokenInvalid {
+                                reason: format!("hello rejected: {code} {message}"),
+                            };
+                        }
+                        return ConnectionEnd::Reconnect {
+                            reason: format!("hello rejected: {code} {message}"),
+                        };
+                    }
+                    _ => continue,
+                }
+            }
+            Ok(Some(Ok(Message::Ping(p)))) => {
+                let _ = sink.send(Message::Pong(p)).await;
+            }
+            Ok(Some(Ok(_))) => {}
+        }
+    }
+
+    // ---- main loop ----
+    let mut next_frame: Option<tokio::time::Instant> = None;
+    let mut err_seq: u32 = 0;
+    let mut next_err_id = || {
+        err_seq = err_seq.wrapping_add(1);
+        format!("e-{err_seq}")
+    };
+
+    loop {
+        let frame_sleep = async {
+            match next_frame {
+                Some(t) => tokio::time::sleep_until(t).await,
+                None => std::future::pending::<()>().await,
+            }
+        };
+        let cmd_fut = async {
+            match console_rx.as_mut() {
+                Some(rx) => rx.recv().await,
+                None => std::future::pending().await,
+            }
+        };
+        tokio::select! {
+            biased;
+            msg = stream.next() => {
+                let Some(msg) = msg else {
+                    return ConnectionEnd::Reconnect { reason: "relay closed the connection".into() };
+                };
+                let msg = match msg {
+                    Ok(m) => m,
+                    Err(e) => return ConnectionEnd::Reconnect { reason: format!("ws error: {e}") },
+                };
+                match msg {
+                    Message::Text(t) => {
+                        let v: Value = match serde_json::from_str(&t) {
+                            Ok(v) => v,
+                            Err(e) => { warn!("ignoring non-JSON control message: {e}"); continue; }
+                        };
+                        let mtype = v.get("type").and_then(|x| x.as_str()).unwrap_or("").to_string();
+                        match mtype.as_str() {
+                            "session.invite" => {
+                                let sid = v.get("session_id").and_then(|x| x.as_str()).unwrap_or("").to_string();
+                                let controller = &v["payload"]["controller"];
+                                let controller_id = controller["controller_id"].as_str().unwrap_or("").to_string();
+                                let controller_name = controller["name"].as_str().unwrap_or("controller").to_string();
+                                let controller_platform = controller["platform"].as_str().unwrap_or("").to_string();
+                                let requested = v["payload"]["requested"]["preset"]
+                                    .as_str()
+                                    .and_then(Preset::parse)
+                                    .unwrap_or(engine.default_preset);
+
+                                if engine.active.is_some() {
+                                    info!("session.invite from {controller_name}: rejecting (busy)");
+                                    let reject = json!({
+                                        "type": "session.reject", "session_id": sid,
+                                        "payload": {"reason": "busy", "detail": "host is already in a session"}
+                                    });
+                                    if send_env(&mut sink, reject).await.is_err() {
+                                        return ConnectionEnd::Reconnect { reason: "ws send failed".into() };
+                                    }
+                                    continue;
+                                }
+                                let Some(cap) = engine.capture.as_mut() else {
+                                    info!("session.invite from {controller_name}: rejecting (unsupported: no capture backend)");
+                                    let reject = json!({
+                                        "type": "session.reject", "session_id": sid,
+                                        "payload": {"reason": "unsupported", "detail": "capture unavailable"}
+                                    });
+                                    if send_env(&mut sink, reject).await.is_err() {
+                                        return ConnectionEnd::Reconnect { reason: "ws send failed".into() };
+                                    }
+                                    continue;
+                                };
+                                let spec = requested.spec();
+                                if let Err(e) = cap.set_target(spec.long_edge) {
+                                    warn!("capture set_target failed: {e}");
+                                    let reject = json!({
+                                        "type": "session.reject", "session_id": sid,
+                                        "payload": {"reason": "unsupported", "detail": "capture backend failed"}
+                                    });
+                                    if send_env(&mut sink, reject).await.is_err() {
+                                        return ConnectionEnd::Reconnect { reason: "ws send failed".into() };
+                                    }
+                                    continue;
+                                }
+                                let caps_payload = caps::capabilities_for(cap.name());
+                                let accept = json!({
+                                    "type": "session.accept",
+                                    "session_id": sid,
+                                    "payload": {
+                                        "capabilities": caps_payload,
+                                        "stream": {
+                                            "preset": spec.preset,
+                                            "fps": spec.fps,
+                                            "long_edge": spec.long_edge,
+                                            "quality": spec.quality,
+                                        }
+                                    }
+                                });
+                                info!(
+                                    "session.invite from {controller_name} ({controller_id}/{controller_platform}): accepting (preset={} fps={} long_edge={} q={})",
+                                    spec.preset, spec.fps, spec.long_edge, spec.quality
+                                );
+                                if send_env(&mut sink, accept).await.is_err() {
+                                    return ConnectionEnd::Reconnect { reason: "ws send failed".into() };
+                                }
+                                let now = tokio::time::Instant::now();
+                                let epoch = engine.epoch.fetch_add(1, Ordering::SeqCst) + 1;
+                                engine.active_flag.store(true, Ordering::SeqCst);
+                                engine.active = Some(ActiveSession {
+                                    session_id: sid,
+                                    controller_id,
+                                    stream: StreamController::new(spec),
+                                    next_frame: now,
+                                    epoch,
+                                    capture_failures: 0,
+                                });
+                                next_frame = Some(now);
+                            }
+                            "session.opened" => {
+                                if let Some(active) = engine.active.as_mut() {
+                                    debug!("session.opened echoed by relay for {}", active.session_id);
+                                }
+                            }
+                            "session.closed" => {
+                                let sid = v.get("session_id").and_then(|x| x.as_str()).unwrap_or("");
+                                let reason = v["payload"]["reason"].as_str().unwrap_or("");
+                                let matches = match engine.active.as_ref() {
+                                    Some(a) => sid.is_empty() || a.session_id == sid,
+                                    None => false,
+                                };
+                                if matches {
+                                    let active = engine.active.take().unwrap();
+                                    let seq = active.stream.frame_seq();
+                                    engine.active_flag.store(false, Ordering::SeqCst);
+                                    // invalidate queued input for the old session
+                                    engine.epoch.fetch_add(1, Ordering::SeqCst);
+                                    next_frame = None;
+                                    info!("session {} closed by relay (reason={reason}); streaming stopped after {seq} frames", active.session_id);
+                                } else {
+                                    debug!("ignoring session.closed for {} (reason={reason})", sid);
+                                }
+                            }
+                            "input" => {
+                                let sid = v.get("session_id").and_then(|x| x.as_str()).unwrap_or("").to_string();
+                                let id = v.get("id").and_then(|x| x.as_str()).map(|s| s.to_string());
+                                let ref_id = id.as_deref();
+                                let Some(active) = engine.active.as_ref() else {
+                                    debug!("input received with no active session; ignored");
+                                    continue;
+                                };
+                                if active.session_id != sid {
+                                    debug!("input for non-active session {sid}; ignored");
+                                    continue;
+                                }
+                                let epoch = active.epoch;
+                                let action_val = v.get("payload").and_then(|p| p.get("action"));
+                                match action_val.map(validate_action_value) {
+                                    Some(Ok(action)) => {
+                                        let job = InputJob { session_id: sid.clone(), id, action, epoch };
+                                        if engine.input_tx.send(job).is_err() {
+                                            error!("input worker is gone");
+                                        }
+                                    }
+                                    Some(Err(e)) => {
+                                        let eid = next_err_id();
+                                        let env = error_envelope(Some(&sid), &eid, ErrorCode::InvalidAction, &e.message, ref_id);
+                                        let _ = send_env(&mut sink, env).await;
+                                    }
+                                    None => {
+                                        let eid = next_err_id();
+                                        let env = error_envelope(Some(&sid), &eid, ErrorCode::InvalidAction, "payload.action required", ref_id);
+                                        let _ = send_env(&mut sink, env).await;
+                                    }
+                                }
+                            }
+                            "stream.configure" => {
+                                let sid = v.get("session_id").and_then(|x| x.as_str()).unwrap_or("").to_string();
+                                let id = v.get("id").and_then(|x| x.as_str()).map(|s| s.to_string());
+                                let Some(active) = engine.active.as_mut() else {
+                                    debug!("stream.configure with no active session; ignored");
+                                    continue;
+                                };
+                                if active.session_id != sid {
+                                    debug!("stream.configure for non-active session; ignored");
+                                    continue;
+                                }
+                                let payload = &v["payload"];
+                                let preset = payload.get("preset").and_then(|x| x.as_str());
+                                let fps = payload.get("fps").and_then(|x| x.as_i64());
+                                let long_edge = payload.get("long_edge").and_then(|x| x.as_i64());
+                                let quality = payload.get("quality").and_then(|x| x.as_i64());
+                                let now_std = Instant::now();
+                                match active.stream.apply_configure(preset, fps, long_edge, quality, now_std) {
+                                    Ok(changed) => {
+                                        let spec = active.stream.spec();
+                                        if let Some(cap) = engine.capture.as_mut() {
+                                            if let Err(e) = cap.set_target(spec.long_edge) {
+                                                warn!("capture set_target failed: {e}");
+                                            }
+                                        }
+                                        let period = active.stream.period();
+                                        let next = tokio::time::Instant::now() + period;
+                                        active.next_frame = next;
+                                        next_frame = Some(next);
+                                        info!(
+                                            "stream.configure: preset={} fps={} long_edge={} quality={} (changed={changed})",
+                                            spec.preset, spec.fps, spec.long_edge, spec.quality
+                                        );
+                                        if let Some(state) = active.stream.state_due(now_std, true) {
+                                            let env = state_envelope("stream.state", &active.session_id, state);
+                                            if send_env(&mut sink, env).await.is_err() {
+                                                return ConnectionEnd::Reconnect { reason: "ws send failed".into() };
+                                            }
+                                        }
+                                        let _ = id;
+                                    }
+                                    Err(msg) => {
+                                        let eid = next_err_id();
+                                        let env = error_envelope(Some(&sid), &eid, ErrorCode::InvalidRequest, &msg, id.as_deref());
+                                        let _ = send_env(&mut sink, env).await;
+                                    }
+                                }
+                            }
+                            "mode.get" => {
+                                let sid = v.get("session_id").and_then(|x| x.as_str()).unwrap_or("").to_string();
+                                let env = state_envelope("mode.state", &sid, caps::mode_state_payload());
+                                if send_env(&mut sink, env).await.is_err() {
+                                    return ConnectionEnd::Reconnect { reason: "ws send failed".into() };
+                                }
+                            }
+                            "mode.set" => {
+                                let sid = v.get("session_id").and_then(|x| x.as_str()).unwrap_or("").to_string();
+                                let id = v.get("id").and_then(|x| x.as_str()).map(|s| s.to_string());
+                                let mode = v["payload"]["mode"].as_str().unwrap_or("");
+                                match mode {
+                                    "nonroot" | "auto" => {}
+                                    "root" => {
+                                        let eid = next_err_id();
+                                        let env = error_envelope(
+                                            Some(&sid), &eid, ErrorCode::UnsupportedAction,
+                                            "root mode is not available on Windows", id.as_deref(),
+                                        );
+                                        let _ = send_env(&mut sink, env).await;
+                                    }
+                                    other => {
+                                        let eid = next_err_id();
+                                        let env = error_envelope(
+                                            Some(&sid), &eid, ErrorCode::InvalidAction,
+                                            &format!("mode must be auto|root|nonroot (got {other:?})"), id.as_deref(),
+                                        );
+                                        let _ = send_env(&mut sink, env).await;
+                                    }
+                                }
+                                // `mode.state` is the only confirmation of `mode.set`.
+                                let env = state_envelope("mode.state", &sid, caps::mode_state_payload());
+                                if send_env(&mut sink, env).await.is_err() {
+                                    return ConnectionEnd::Reconnect { reason: "ws send failed".into() };
+                                }
+                            }
+                            "error" => {
+                                let code = v["payload"]["code"].as_str().unwrap_or("");
+                                let msg = v["payload"]["message"].as_str().unwrap_or("");
+                                let rf = v["payload"]["ref"].as_str().unwrap_or("");
+                                warn!("relay error {code}: {msg} (ref={rf})");
+                            }
+                            "ping" => { /* relay answers pings itself; ignore */ }
+                            "pong" => {}
+                            other => {
+                                debug!("ignoring unsupported message type from relay: {other}");
+                            }
+                        }
+                    }
+                    Message::Binary(b) => {
+                        warn!("unexpected binary message from relay ({} bytes); ignored", b.len());
+                    }
+                    Message::Ping(p) => {
+                        if sink.send(Message::Pong(p)).await.is_err() {
+                            return ConnectionEnd::Reconnect { reason: "ws send failed".into() };
+                        }
+                    }
+                    Message::Pong(_) | Message::Frame(_) => {}
+                    Message::Close(frame) => {
+                        let (code, reason) = match frame {
+                            Some(f) => (u16::from(f.code), f.reason.to_string()),
+                            None => (0, String::new()),
+                        };
+                        if code == 4002 {
+                            return ConnectionEnd::TokenInvalid {
+                                reason: format!("relay closed with 4002 AUTH_FAILED ({reason})"),
+                            };
+                        }
+                        return ConnectionEnd::Reconnect {
+                            reason: format!("relay closed connection: code={code} reason={reason}"),
+                        };
+                    }
+                }
+            }
+            res = input_rx.recv() => {
+                if let Some(res) = res {
+                    if let Some(active) = engine.active.as_ref() {
+                        if active.session_id == res.session_id {
+                            let eid = next_err_id();
+                            let code = if res.error.code() == "UNSUPPORTED_ACTION" {
+                                ErrorCode::UnsupportedAction
+                            } else {
+                                ErrorCode::ActionFailed
+                            };
+                            let env = error_envelope(Some(&active.session_id), &eid, code, res.error.message(), res.id.as_deref());
+                            if send_env(&mut sink, env).await.is_err() {
+                                return ConnectionEnd::Reconnect { reason: "ws send failed".into() };
+                            }
+                        }
+                    }
+                }
+            }
+            _ = frame_sleep => {
+                let Some(active) = engine.active.as_mut() else {
+                    next_frame = None;
+                    continue;
+                };
+                let period = active.stream.period();
+                let due = active.next_frame;
+                let started = Instant::now();
+
+                // ---- capture ----
+                let captured = match engine.capture.as_mut() {
+                    Some(c) => c.capture(),
+                    None => Err("capture backend unavailable".to_string()),
+                };
+                let mut stepped = false;
+                let mut close_session: Option<String> = None;
+                match captured {
+                    Ok(FrameSource::Fresh { width, height, bgra }) => {
+                        active.capture_failures = 0;
+                        let quality = active.stream.spec().quality;
+                        match encode_jpeg_bgra(&bgra, width, height, quality) {
+                            Ok(jpeg) => {
+                                let seq = active.stream.frame_seq().wrapping_add(1);
+                                let frame = build_frame(seq, now_ms(), width as u16, height as u16, &jpeg);
+                                let frame_len = frame.len();
+                                if let Err(e) = sink.send(Message::Binary(frame.into())).await {
+                                    return ConnectionEnd::Reconnect { reason: format!("ws send failed: {e}") };
+                                }
+                                let cost = started.elapsed();
+                                let now_std = Instant::now();
+                                active.stream.on_frame_sent(seq, cost, now_std);
+                                engine.frames_sent_total += 1;
+                                if seq == 1 || seq % 60 == 0 {
+                                    debug!(
+                                        "frame seq={seq} {width}x{height} {} bytes cost={}ms",
+                                        frame_len,
+                                        cost.as_millis()
+                                    );
+                                }
+                                // ---- adaptive step-down ----
+                                if let Some(spec) = active.stream.maybe_step_down(now_std) {
+                                    info!(
+                                        "adaptive stepdown → preset={} fps={} long_edge={} quality={}",
+                                        spec.preset, spec.fps, spec.long_edge, spec.quality
+                                    );
+                                    if let Some(cap) = engine.capture.as_mut() {
+                                        if let Err(e) = cap.set_target(spec.long_edge) {
+                                            warn!("capture set_target failed: {e}");
+                                        }
+                                    }
+                                    stepped = true;
+                                }
+                                // ---- stream.state (≤1/s unless forced) ----
+                                if let Some(state) = active.stream.state_due(now_std, stepped) {
+                                    let env = state_envelope("stream.state", &active.session_id, state);
+                                    if send_env(&mut sink, env).await.is_err() {
+                                        return ConnectionEnd::Reconnect { reason: "ws send failed".into() };
+                                    }
+                                }
+                            }
+                            Err(e) => {
+                                warn!("JPEG encode failed: {e}");
+                            }
+                        }
+                    }
+                    Ok(FrameSource::Unchanged) => {
+                        debug!("capture reported Unchanged; no frame sent");
+                    }
+                    Err(e) => {
+                        active.capture_failures += 1;
+                        warn!("capture failed ({} consecutive): {e}", active.capture_failures);
+                        if active.capture_failures >= 3 {
+                            close_session = Some(active.session_id.clone());
+                        }
+                    }
+                }
+                if let Some(sid) = close_session {
+                    let env = json!({
+                        "type": "session.close", "session_id": sid,
+                        "payload": {"reason": "backend_lost"}
+                    });
+                    let _ = send_env(&mut sink, env).await;
+                    if let Some(old) = engine.active.take() {
+                        info!(
+                            "capture backend lost; closed session {} (sent {} frames)",
+                            old.session_id,
+                            old.stream.frame_seq()
+                        );
+                    }
+                    engine.active_flag.store(false, Ordering::SeqCst);
+                    engine.epoch.fetch_add(1, Ordering::SeqCst);
+                    next_frame = None;
+                    continue;
+                }
+
+                // ---- pacing: schedule next frame, count skipped ticks as dropped ----
+                let active = match engine.active.as_mut() {
+                    Some(a) => a,
+                    None => {
+                        next_frame = None;
+                        continue;
+                    }
+                };
+                let now_tok = tokio::time::Instant::now();
+                let period_tok = tokio::time::Duration::from_micros(period.as_micros() as u64);
+                let mut next = due + period_tok;
+                if stepped {
+                    next = now_tok + period_tok;
+                } else if now_tok > next + period_tok {
+                    let missed = ((now_tok - next).as_micros() / period.as_micros().max(1)) as u64 + 1;
+                    active.stream.note_dropped(missed);
+                    debug!("stream behind schedule; dropped {missed} tick(s)");
+                    next = now_tok + period_tok;
+                }
+                active.next_frame = next;
+                next_frame = Some(next);
+            }
+            cmd = cmd_fut => {
+                match cmd {
+                    Some(ConsoleCmd::Quit) => return ConnectionEnd::Quit,
+                    Some(ConsoleCmd::TokenRotate) => return ConnectionEnd::RotateRequested,
+                    Some(ConsoleCmd::PairCode) => {
+                        let rest = engine.rest.clone();
+                        let token = engine.token.clone();
+                        match tokio::task::spawn_blocking(move || rest.create_pairing_code(&token)).await {
+                            Ok(Ok(pc)) => print_pair_code(&pc.code, pc.ttl_s, pc.expires_at),
+                            Ok(Err(e)) => println!("创建配对码失败: {e}"),
+                            Err(e) => println!("创建配对码任务失败: {e}"),
+                        }
+                    }
+                    Some(ConsoleCmd::Pairings) => {
+                        let rest = engine.rest.clone();
+                        let token = engine.token.clone();
+                        match tokio::task::spawn_blocking(move || rest.list_pairings(&token)).await {
+                            Ok(Ok(v)) => print_pairings(&v),
+                            Ok(Err(e)) => println!("获取配对列表失败: {e}"),
+                            Err(e) => println!("获取配对列表任务失败: {e}"),
+                        }
+                    }
+                    Some(ConsoleCmd::Unpair(cid)) => {
+                        let rest = engine.rest.clone();
+                        let token = engine.token.clone();
+                        let cid2 = cid.clone();
+                        match tokio::task::spawn_blocking(move || rest.delete_pairing(&token, &cid2)).await {
+                            Ok(Ok(())) => println!("已解除配对: {cid}"),
+                            Ok(Err(e)) => println!("解除配对失败: {e}"),
+                            Err(e) => println!("解除配对任务失败: {e}"),
+                        }
+                    }
+                    None => {
+                        // console closed; disable the branch instead of spinning
+                        *console_rx = None;
+                    }
+                }
+            }
+        }
+    }
+}
+
+pub fn print_pair_code(code: &str, ttl_s: u64, expires_at: u64) {
+    let exp = if expires_at > 0 {
+        format!("{} ({} ms)", format_utc(expires_at), expires_at)
+    } else {
+        "?".to_string()
+    };
+    println!();
+    println!("  ┌──────────────────────────────────────────┐");
+    println!("  │  配对码: {code}                             │");
+    println!("  │  有效期: {ttl_s} 秒，过期时间 {exp} │");
+    println!("  │  在控制端输入该配对码完成配对             │");
+    println!("  └──────────────────────────────────────────┘");
+    println!();
+}
+
+pub fn print_pairings(v: &Value) {
+    let list = v["controllers"].as_array().cloned().unwrap_or_default();
+    if list.is_empty() {
+        println!("尚未有任何已配对的控制端。输入 code 创建配对码。");
+        return;
+    }
+    println!("已配对控制端 ({}):", list.len());
+    for c in list {
+        println!(
+            "  - {}  name={}  platform={}  online={}  paired_at={}",
+            c["controller_id"].as_str().unwrap_or("?"),
+            c["name"].as_str().unwrap_or("?"),
+            c["platform"].as_str().unwrap_or("?"),
+            c["online"].as_bool().unwrap_or(false),
+            c["paired_at"].as_u64().unwrap_or(0),
+        );
+    }
+    println!("使用 `unpair <controller_id>` 解除某个配对。");
+}
+
+/// Connection + backoff loop. Returns when the user quits, `max_seconds`
+/// elapses (tests/CI), or a fatal local error occurs.
+pub struct HostOptions {
+    pub console_rx: Option<mpsc::UnboundedReceiver<ConsoleCmd>>,
+    pub max_seconds: Option<u64>,
+    pub max_frames: Option<u64>,
+}
+
+pub async fn run_host(
+    cfg: Config,
+    token: String,
+    token_path: Option<PathBuf>,
+    backends: HostBackends,
+    opts: HostOptions,
+) -> Result<u64, String> {
+    let metrics = display::ScreenMetrics::current();
+    let rest = RestClient::new(cfg.http_base());
+    let default_preset = Preset::parse(&cfg.preset).unwrap_or(Preset::Balanced);
+
+    let (input_tx, input_rx) = mpsc::unbounded_channel::<InputJob>();
+    let (res_tx, mut res_rx) = mpsc::unbounded_channel::<InputResult>();
+    let active_flag = Arc::new(AtomicBool::new(false));
+    let epoch = Arc::new(AtomicU64::new(0));
+    let worker = spawn_input_worker(
+        backends.input,
+        metrics,
+        input_rx,
+        res_tx,
+        active_flag.clone(),
+        epoch.clone(),
+    );
+
+    let mut engine = HostEngine {
+        cfg,
+        token,
+        token_path,
+        metrics,
+        default_preset,
+        capture: backends.capture,
+        input_tx,
+        active_flag,
+        epoch,
+        rest,
+        active: None,
+        frames_sent_total: 0,
+    };
+
+    let mut console_rx = opts.console_rx;
+    let mut backoff = Backoff::new();
+    let started = tokio::time::Instant::now();
+    let deadline = opts.max_seconds.map(|s| started + Duration::from_secs(s));
+
+    let end_reason: ConnectionEnd = loop {
+        if let Some(max) = opts.max_frames {
+            if engine.frames_sent_total >= max {
+                info!("max_frames={max} reached (test mode); stopping");
+                break ConnectionEnd::Quit;
+            }
+        }
+        if let Some(d) = deadline {
+            if tokio::time::Instant::now() >= d {
+                break ConnectionEnd::Quit;
+            }
+        }
+        let url = engine.cfg.ws_url();
+        info!("connecting to relay {url}");
+        match tokio_tungstenite::connect_async(&url).await {
+            Err(e) => {
+                let delay = backoff.next_delay();
+                warn!(
+                    "connect to {url} failed: {e}; retrying in {} ms",
+                    delay.as_millis()
+                );
+                if let Some(rest_secs) = remaining(deadline) {
+                    if rest_secs <= delay {
+                        tokio::time::sleep(rest_secs).await;
+                        break ConnectionEnd::Quit;
+                    }
+                }
+                tokio::time::sleep(delay).await;
+            }
+            Ok((ws, _resp)) => {
+                let mut connected = false;
+                let end = run_connection(ws, &mut engine, &mut console_rx, &mut res_rx, &mut connected).await;
+                if connected {
+                    // a healthy connection resets the reconnect backoff
+                    backoff.reset();
+                }
+                match end {
+                    ConnectionEnd::Quit => break ConnectionEnd::Quit,
+                    ConnectionEnd::TokenInvalid { reason } => {
+                        warn!("device token rejected ({reason}); rotating token");
+                        match rotate_and_save(&engine).await {
+                            Ok(new_token) => {
+                                engine.token = new_token;
+                                backoff.reset();
+                            }
+                            Err(e) => {
+                                error!("token rotation failed: {e}");
+                                let delay = backoff.next_delay();
+                                if let Some(rest_secs) = remaining(deadline) {
+                                    if rest_secs <= delay {
+                                        tokio::time::sleep(rest_secs).await;
+                                        break ConnectionEnd::Quit;
+                                    }
+                                }
+                                tokio::time::sleep(delay).await;
+                            }
+                        }
+                    }
+                    ConnectionEnd::RotateRequested => {
+                        info!("token rotation requested from console");
+                        match rotate_and_save(&engine).await {
+                            Ok(new_token) => {
+                                engine.token = new_token;
+                                backoff.reset();
+                            }
+                            Err(e) => error!("token rotation failed: {e}"),
+                        }
+                    }
+                    ConnectionEnd::Reconnect { reason } => {
+                        let delay = backoff.next_delay();
+                        info!("connection ended ({reason}); reconnecting in {} ms", delay.as_millis());
+                        if let Some(rest_secs) = remaining(deadline) {
+                            if rest_secs <= delay {
+                                tokio::time::sleep(rest_secs).await;
+                                break ConnectionEnd::Quit;
+                            }
+                        }
+                        tokio::time::sleep(delay).await;
+                    }
+                }
+            }
+        }
+    };
+
+    worker.abort();
+    info!(
+        "agent stopped ({:?}); frames sent this process: {}",
+        end_reason, engine.frames_sent_total
+    );
+    Ok(engine.frames_sent_total)
+}
+
+fn remaining(deadline: Option<tokio::time::Instant>) -> Option<Duration> {
+    deadline.map(|d| d.saturating_duration_since(tokio::time::Instant::now()))
+}
+
+async fn rotate_and_save(engine: &HostEngine) -> Result<String, String> {
+    let rest = engine.rest.clone();
+    let old = engine.token.clone();
+    let reg = tokio::task::spawn_blocking(move || rest.rotate_token(&old))
+        .await
+        .map_err(|e| format!("rotate task failed: {e}"))?
+        .map_err(|e| e.to_string())?;
+    if reg.device_id != engine.cfg.device_id {
+        warn!(
+            "token rotation returned device_id {} (expected {})",
+            reg.device_id, engine.cfg.device_id
+        );
+    }
+    if let Some(path) = &engine.token_path {
+        secrets::save_token(path, &reg.device_token)?;
+        info!("new device token saved to {}", path.display());
+    } else {
+        warn!("no token path configured; rotated token is kept in memory only");
+    }
+    Ok(reg.device_token)
+}
