@@ -1,65 +1,156 @@
 import SwiftUI
 
-/// 根视图：全屏 WKWebView + 加载/离线覆盖层。
+/// 根视图：中继地址、配对码配对、已配对主机列表，进入原生会话界面。
 struct RootView: View {
-    @StateObject private var model = ShellModel()
-    private let bg = Color(red: 0x0b / 255.0, green: 0x12 / 255.0, blue: 0x20 / 255.0)
+    @StateObject private var model = ControllerAppModel()
 
     var body: some View {
-        ZStack {
-            bg.ignoresSafeArea()
-            WebShellView(model: model).ignoresSafeArea()
-
-            if model.state == .loading {
-                ProgressView()
-                    .progressViewStyle(.circular)
-                    .tint(.white)
-                    .padding(14)
-                    .background(Color.black.opacity(0.35), in: RoundedRectangle(cornerRadius: 12))
-                    .allowsHitTesting(false)
-                    .accessibilityLabel("正在连接中继")
+        NavigationStack {
+            Form {
+                relaySection
+                pairSection
+                if model.credentials != nil {
+                    hostsSection
+                }
+                statusSection
+                if model.credentials != nil {
+                    Section {
+                        Button("忘记配对", role: .destructive) {
+                            model.forgetPairing()
+                        }
+                    } footer: {
+                        Text("忘记配对会删除本机的控制器凭据，需重新输入配对码。")
+                    }
+                }
             }
-
-            if case .offline(let message) = model.state {
-                OfflineOverlay(message: message, retry: { model.retry() })
+            .navigationTitle("RD 控制端")
+            .toolbar {
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button("刷新") {
+                        Task { await model.refreshHosts() }
+                    }
+                    .disabled(model.credentials == nil || model.busy)
+                }
             }
         }
         .preferredColorScheme(.dark)
+        .fullScreenCover(isPresented: $model.showSession) {
+            SessionView(model: model)
+        }
+    }
+
+    private var relaySection: some View {
+        Section {
+            TextField("https://relay.example.com", text: $model.relayURLText)
+                .textInputAutocapitalization(.never)
+                .autocorrectionDisabled()
+                .keyboardType(.URL)
+                .textContentType(.URL)
+        } header: {
+            Text("中继地址")
+        } footer: {
+            Text("Release 构建只接受 https://；Debug 构建可填局域网 http:// 地址。")
+        }
+    }
+
+    private var pairSection: some View {
+        Section {
+            TextField("6 位数字配对码", text: $model.pairCode)
+                .keyboardType(.numberPad)
+                .textContentType(.oneTimeCode)
+            TextField("控制器名称", text: $model.controllerName)
+                .textInputAutocapitalization(.never)
+                .autocorrectionDisabled()
+            Button {
+                model.pair()
+            } label: {
+                HStack(spacing: 8) {
+                    if model.busy { ProgressView() }
+                    Text(model.busy ? "配对中…" : "配对")
+                }
+            }
+            .disabled(model.busy || model.pairCode.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+        } header: {
+            Text("配对")
+        } footer: {
+            Text("在被控端（电脑 / Android 手机 / Android TV）生成 6 位配对码，再在这里输入完成配对。")
+        }
+    }
+
+    private var hostsSection: some View {
+        Section {
+            if model.hosts.isEmpty {
+                Text("暂无已配对主机")
+                    .foregroundStyle(.secondary)
+            } else {
+                ForEach(model.hosts) { host in
+                    hostRow(host)
+                        .swipeActions(edge: .trailing, allowsFullSwipe: false) {
+                            Button("解除", role: .destructive) {
+                                model.unpair(host)
+                            }
+                        }
+                }
+            }
+            Button {
+                Task { await model.refreshHosts() }
+            } label: {
+                HStack(spacing: 8) {
+                    if model.busy { ProgressView() }
+                    Text("刷新主机列表")
+                }
+            }
+            .disabled(model.busy)
+        } header: {
+            Text("已配对主机")
+        }
+    }
+
+    private func hostRow(_ host: HostInfo) -> some View {
+        HStack(spacing: 12) {
+            VStack(alignment: .leading, spacing: 2) {
+                Text(host.name.isEmpty ? host.deviceId : host.name)
+                    .font(.body.weight(.medium))
+                Text("\(Self.platformLabel(host.platform)) · \(host.online ? "在线" : "离线")")
+                    .font(.caption)
+                    .foregroundStyle(host.online ? Color.green : Color.secondary)
+            }
+            Spacer()
+            Button("连接") {
+                model.connect(host)
+            }
+            .buttonStyle(.borderedProminent)
+            .disabled(!host.online || model.busy)
+        }
+    }
+
+    private var statusSection: some View {
+        Section {
+            Text(model.statusText)
+                .font(.footnote)
+                .foregroundStyle(.secondary)
+            if let err = model.errorText {
+                Text(err)
+                    .font(.footnote)
+                    .foregroundStyle(.red)
+            }
+        } header: {
+            Text("状态")
+        }
+    }
+
+    static func platformLabel(_ value: String) -> String {
+        switch value {
+        case "windows": return "Windows"
+        case "android_phone": return "Android 手机"
+        case "android_tv": return "Android TV"
+        case "ios": return "iOS"
+        case "android": return "Android"
+        default: return value
+        }
     }
 }
 
-/// 离线覆盖层：「无法连接中继 · 重试」。重试调用 `ShellModel.retry()` → `webView.load`。
-private struct OfflineOverlay: View {
-    let message: String
-    let retry: () -> Void
-
-    var body: some View {
-        ZStack {
-            Color(red: 0x0b / 255.0, green: 0x12 / 255.0, blue: 0x20 / 255.0).ignoresSafeArea()
-            VStack(spacing: 16) {
-                Image(systemName: "wifi.exclamationmark")
-                    .font(.system(size: 40, weight: .medium))
-                    .foregroundStyle(.white.opacity(0.85))
-                Text("无法连接中继")
-                    .font(.title3.weight(.semibold))
-                    .foregroundStyle(.white)
-                Text(message)
-                    .font(.footnote)
-                    .foregroundStyle(.white.opacity(0.65))
-                    .multilineTextAlignment(.center)
-                    .lineLimit(4)
-                    .padding(.horizontal, 28)
-                Button(action: retry) {
-                    Text("重试")
-                        .font(.body.weight(.semibold))
-                        .foregroundStyle(.white)
-                        .frame(minWidth: 140, minHeight: 44)
-                        .background(Color(red: 0x2f / 255.0, green: 0x6b / 255.0, blue: 0xff / 255.0), in: Capsule())
-                }
-                .buttonStyle(.plain)
-                .accessibilityLabel("重试连接中继")
-            }
-            .padding(24)
-        }
-    }
+#Preview {
+    RootView()
 }

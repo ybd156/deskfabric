@@ -1,9 +1,9 @@
 import SwiftUI
 
-/// RD 控制端 iOS 壳（t7）。
+/// RD 控制端 iOS 原生客户端（仅控制端）。
 ///
-/// 壳只做三件事：承载 `clients/web` 的 PWA、执行导航/ATS 策略、暴露最小原生桥
-/// （屏幕常亮 / 触觉 / Keychain token / 设备信息）。所有协议、输入与渲染逻辑都在 PWA 内。
+/// 结构：SwiftUI 配对/主机列表（RootView）+ 原生会话界面（SessionView）；
+/// 协议与输入全部由 Swift 实现（ControllerClient / ControllerRestClient / Wire / InputAction / FrameCodec）。
 @main
 struct RDControllerApp: App {
     var body: some Scene {

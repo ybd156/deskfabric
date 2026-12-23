@@ -1,8 +1,8 @@
 #!/usr/bin/env node
-// Static (NOT compile) checks for the iOS shell. Runs on Windows/Linux without Xcode.
+// Static (NOT compile) checks for the native iOS controller. Runs on Windows/Linux without Xcode.
 // Verifies: plist/JSON well-formedness, ATS policy, URL config, asset catalog, project.yml file
-// references, Swift source inventory, and that every `postNative({op})` in the PWA is handled by
-// ShellBridge. Compilation and runtime behaviour stay unverified until a macOS/Xcode build.
+// references, Swift source inventory, no leftover WKWebView shell, and test inventory.
+// Compilation and runtime behaviour are verified by GitHub Actions native-build.yml (macOS/xcodebuild).
 //
 // Usage: node clients/ios/scripts/check-static.mjs
 
@@ -13,9 +13,8 @@ import assert from 'node:assert/strict';
 
 const here = dirname(fileURLToPath(import.meta.url));
 const iosDir = resolve(here, '..');
-const repoRoot = resolve(iosDir, '..', '..');
 const appDir = join(iosDir, 'RDController');
-const webDir = join(repoRoot, 'clients', 'web');
+const testsDir = join(iosDir, 'RDControllerTests');
 
 let passed = 0;
 const failures = [];
@@ -63,9 +62,10 @@ const debugPlist = readFileSync(debugPlistPath, 'utf8');
 const stripComments = (s) => s.replace(/<!--[\s\S]*?-->/g, '');
 const releasePlistKeys = stripComments(releasePlist);
 const debugPlistKeys = stripComments(debugPlist);
-const appJs = readFileSync(join(webDir, 'app.js'), 'utf8');
-const bridgeSwift = readFileSync(join(appDir, 'ShellBridge.swift'), 'utf8');
 const projectYml = readFileSync(join(iosDir, 'project.yml'), 'utf8');
+const swiftFiles = readdirSync(appDir).filter((f) => f.endsWith('.swift')).sort();
+const swiftSource = (f) => readFileSync(join(appDir, f), 'utf8');
+const allSwift = swiftFiles.map((f) => swiftSource(f)).join('\n');
 
 check('Info.plist is well-formed XML', () => {
   const p = xmlProblem(releasePlist);
@@ -131,88 +131,82 @@ check('AppIcon icon-1024.png is a 1024x1024 PNG', () => {
   return `${w}x${h}, ${buf.length} bytes`;
 });
 
-check('project.yml references existing Info plists / asset catalog and lists every Swift file', () => {
+check('project.yml references existing Info plists / asset catalog', () => {
   assert.ok(/INFOPLIST_FILE:\s*RDController\/Info\.plist/.test(projectYml), 'base INFOPLIST_FILE');
   assert.ok(/INFOPLIST_FILE:\s*RDController\/Info-Debug\.plist/.test(projectYml), 'Debug INFOPLIST_FILE');
   assert.ok(/excludes:\s*[\s\S]*?Info\.plist[\s\S]*?Info-Debug\.plist/.test(projectYml), 'plists excluded from Copy Bundle Resources');
-  const swiftFiles = readdirSync(appDir).filter((f) => f.endsWith('.swift')).sort();
   for (const f of swiftFiles) assert.ok(existsSync(join(appDir, f)), `${f} missing`);
   return `project.yml + ${swiftFiles.length} Swift sources`;
 });
 
-check('Swift source inventory: App, RootView, WebShellView, ShellConfig, URLPolicy, ShellBridge, KeychainStore', () => {
+check('Swift source inventory: native controller (App, RootView, SessionView, ControllerAppModel, ControllerClient, Wire, InputAction, FrameCodec, RestClient, KeychainStore)', () => {
   const expectations = [
     ['RDControllerApp.swift', /@main\s+struct RDControllerApp\s*:\s*App/],
     ['RootView.swift', /struct RootView\s*:\s*View/],
-    ['WebShellView.swift', /struct WebShellView\s*:\s*UIViewRepresentable/],
-    ['WebShellView.swift', /WKNavigationDelegate/],
-    ['WebShellView.swift', /SFSafariViewController/],
-    ['ShellConfig.swift', /RelayPublicURL/],
-    ['ShellConfig.swift', /RelayDebugURL/],
-    ['URLPolicy.swift', /enum URLPolicy/],
-    ['ShellBridge.swift', /WKScriptMessageHandler/],
-    ['ShellBridge.swift', /messageHandlers?|handlerName\s*=\s*"rd"/],
+    ['SessionView.swift', /struct SessionView\s*:\s*View/],
+    ['SessionView.swift', /DragGesture/],
+    ['ControllerAppModel.swift', /final class ControllerAppModel\s*:\s*ObservableObject/],
+    ['ControllerAppModel.swift', /KeychainControllerCredentialStore/],
+    ['ControllerClient.swift', /final class ControllerClient/],
+    ['ControllerClient.swift', /URLSessionWebSocketDelegate/],
+    ['ControllerRestClient.swift', /enum RelayEndpoint/],
+    ['ControllerRestClient.swift', /func claim\(/],
+    ['Wire.swift', /enum MessageType/],
+    ['Wire.swift', /struct Envelope/],
+    ['InputAction.swift', /enum ControllerInput/],
+    ['InputAction.swift', /final class ControllerInputLimiter/],
+    ['FrameCodec.swift', /enum FrameCodec/],
+    ['FrameCodec.swift', /goldenFrameHex/],
     ['KeychainStore.swift', /SecItemCopyMatching/],
     ['KeychainStore.swift', /SecItemAdd/],
+    ['URLPolicy.swift', /enum URLPolicy/],
   ];
   for (const [file, re] of expectations) {
-    const src = readFileSync(join(appDir, file), 'utf8');
+    const src = swiftSource(file);
     assert.ok(re.test(src), `${file} should match ${re}`);
   }
   // balanced braces (rough syntax smoke; not a compiler)
-  for (const file of readdirSync(appDir).filter((f) => f.endsWith('.swift'))) {
-    const src = readFileSync(join(appDir, file), 'utf8');
+  for (const file of swiftFiles) {
+    const src = swiftSource(file);
     const open = (src.match(/\{/g) || []).length;
     const close = (src.match(/\}/g) || []).length;
     assert.equal(open, close, `${file}: braces ${open} vs ${close}`);
   }
-  return '12 expectations + brace balance';
+  return `${expectations.length} expectations + brace balance`;
 });
 
-check('URLPolicyTests.swift exists and covers the same-origin / cleartext / external-scheme cases', () => {
-  const src = readFileSync(join(iosDir, 'RDControllerTests', 'URLPolicyTests.swift'), 'utf8');
-  for (const needle of ['testSameOriginHTTPSStaysInWebView', 'testOtherHTTPSHostOpensExternally', 'testCleartextHTTPOnlyForSameRelayHostWhenLocalAllowed', 'testForbiddenAndExternalSchemes', 'testResponsePolicyRejectsNonHTTPS', 'testPrivateHostClassification', 'testDebugBuildAllowsLocalHTTPOnly']) {
-    assert.ok(src.includes(needle), `missing ${needle}`);
+check('WKWebView shell is fully removed (no WebKit / WKScriptMessageHandler references)', () => {
+  for (const file of swiftFiles) {
+    const src = swiftSource(file)
+      .replace(/\/\*[\s\S]*?\*\//g, '')
+      .replace(/\/\/[^\n]*/g, '');
+    assert.ok(!/import\s+WebKit/.test(src), `${file} still imports WebKit`);
+    assert.ok(!/WKWebView|WKScriptMessageHandler|SFSafariViewController/.test(src), `${file} still references WKWebView/SFSafariViewController`);
   }
-  return '7 test methods';
+  for (const legacy of ['WebShellView.swift', 'ShellBridge.swift']) {
+    assert.ok(!existsSync(join(appDir, legacy)), `${legacy} should be deleted`);
+  }
+  return `${swiftFiles.length} files clean`;
 });
 
-check('bridge ops in app.js postNative → handled in ShellBridge.swift', () => {
-  const ops = new Set();
-  const re = /postNative\(\s*\{\s*op:\s*'([a-z.]+)'/g;
-  let m;
-  while ((m = re.exec(appJs))) ops.add(m[1]);
-  assert.ok(ops.size >= 3, `expected >=3 postNative ops, got ${[...ops].join(',')}`);
-  const cases = new Set();
-  const cre = /case\s+"([a-z.]+)":/g;
-  while ((m = cre.exec(bridgeSwift))) cases.add(m[1]);
-  for (const op of ops) assert.ok(cases.has(op), `app.js posts op '${op}' but ShellBridge has no case for it`);
-  return `app.js ops {${[...ops].join(', ')}} ⊆ bridge cases {${[...cases].join(', ')}}`;
+check('unit tests: URLPolicyTests.swift and ControllerLogicTests.swift cover protocol + input logic', () => {
+  const policy = readFileSync(join(testsDir, 'URLPolicyTests.swift'), 'utf8');
+  for (const needle of ['testSameOriginHTTPSStaysInWebView', 'testOtherHTTPSHostOpensExternally', 'testCleartextHTTPOnlyForSameRelayHostWhenLocalAllowed', 'testForbiddenAndExternalSchemes', 'testResponsePolicyRejectsNonHTTPS', 'testPrivateHostClassification', 'testDebugBuildAllowsLocalHTTPOnly']) {
+    assert.ok(policy.includes(needle), `URLPolicyTests missing ${needle}`);
+  }
+  const logic = readFileSync(join(testsDir, 'ControllerLogicTests.swift'), 'utf8');
+  for (const needle of ['testGoldenFrameDecodeAndReencode', 'testFrameCodecRejectsMalformedFrames', 'testStreamSpecApplyConfigure', 'testEnvelopeParseAndRoundTrip', 'testControllerMessages', 'testCredentialsValidation', 'testInputActionBuilders', 'testInputLimiter', 'testRelayEndpointNormalize', 'testRelayEndpointWSURL']) {
+    assert.ok(logic.includes(needle), `ControllerLogicTests missing ${needle}`);
+  }
+  return '7 URLPolicy + 10 ControllerLogic test methods';
 });
 
-check('wake/token messages use the documented field names (value, not on)', () => {
-  assert.ok(/op:\s*'wake',\s*value:/.test(appJs), "app.js wake should send {op:'wake', value}");
-  assert.ok(!/op:\s*'wake',\s*on:/.test(appJs), "app.js wake must not send {op:'wake', on}");
-  assert.ok(/op:\s*'token\.set',\s*value:/.test(appJs), 'app.js should mirror token to Keychain via token.set');
-  assert.ok(/body\["value"\] as\? Bool/.test(bridgeSwift), 'ShellBridge reads body["value"] for wake');
-  return 'ok';
-});
-
-check('bootstrap script marks __rdShell and seeds rd.controller.token from Keychain', () => {
-  assert.ok(/window\.__rdShell = 'ios'/.test(bridgeSwift));
-  assert.ok(/localStorage\.getItem\('rd\.controller\.token'\)/.test(bridgeSwift));
-  assert.ok(/localStorage\.setItem\('rd\.controller\.token', t\)/.test(bridgeSwift));
-  assert.ok(/window\.__rdShellReply/.test(bridgeSwift));
-  return 'ok';
-});
-
-check('README.md documents the unverified status and build steps', () => {
+check('README.md documents the native controller, build steps and limits', () => {
   const readme = readFileSync(join(iosDir, 'README.md'), 'utf8');
-  for (const needle of ['未验证', 'xcodegen', 'RelayPublicURL', 'NSAllowsLocalNetworking', 'Keychain', 'SFSafariViewController']) {
+  for (const needle of ['xcodegen', 'RelayPublicURL', 'NSAllowsLocalNetworking', 'Keychain', 'ControllerClient', 'SessionView']) {
     assert.ok(readme.includes(needle), `README missing "${needle}"`);
   }
-  // every file the README's directory tree claims exists
-  for (const rel of ['project.yml', 'RDController/RDControllerApp.swift', 'RDController/RootView.swift', 'RDController/WebShellView.swift', 'RDController/ShellConfig.swift', 'RDController/URLPolicy.swift', 'RDController/ShellBridge.swift', 'RDController/KeychainStore.swift', 'RDController/Info.plist', 'RDController/Info-Debug.plist', 'RDControllerTests/URLPolicyTests.swift']) {
+  for (const rel of ['project.yml', 'RDController/RDControllerApp.swift', 'RDController/RootView.swift', 'RDController/SessionView.swift', 'RDController/ControllerAppModel.swift', 'RDController/ControllerClient.swift', 'RDController/ControllerRestClient.swift', 'RDController/Wire.swift', 'RDController/InputAction.swift', 'RDController/FrameCodec.swift', 'RDController/ShellConfig.swift', 'RDController/URLPolicy.swift', 'RDController/KeychainStore.swift', 'RDController/Info.plist', 'RDController/Info-Debug.plist', 'RDControllerTests/URLPolicyTests.swift', 'RDControllerTests/ControllerLogicTests.swift']) {
     assert.ok(statSync(join(iosDir, rel)).isFile(), `${rel} missing`);
   }
   return 'ok';
