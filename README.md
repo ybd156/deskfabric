@@ -1,7 +1,7 @@
 # 远程桌面 MVP（Remote Desktop MVP）
 
 跨平台远程桌面 MVP：**iOS 作为控制端**，远程观看并控制 **Android 手机、Android TV / Google TV 与 Windows PC**；
-PC 与 Android 手机互控；PC / Android 手机可控制 TV。Android 手机与 Android TV 支持 **root / 非 root 双后端**并可切换（`auto` / `root` / `nonroot`，失败自动回退）。所有连接经 **中继（relay，默认端口 27183）** 转发，协议 v1 已冻结；公网/跨网通过 **Cloudflare Tunnel**（`cloudflared` 反向隧道，免公网 IP/端口映射，非 P2P）暴露 relay，见 [docs/DEPLOY.md](docs/DEPLOY.md) 与 [ADR-002](docs/ADR-002-public-access-cloudflare-tunnel.md)。
+PC 与 Android 手机互控；PC / Android 手机可控制 TV。Android 手机与 Android TV 支持 **root / 非 root 双后端**并可切换（`auto` / `root` / `nonroot`，失败自动回退）。所有连接经 **中继（relay，默认端口 27183）** 转发，协议 v1 已冻结；**四端客户端默认内置公网中继 `https://relay.683868.xyz`（装机即用，无需填写地址，自建可在 App「高级设置」里改）**；也可用 **Cloudflare Tunnel**（`cloudflared` 反向隧道，免公网 IP/端口映射，非 P2P）或自托管反代暴露自己的 relay，见 [docs/DEPLOY.md](docs/DEPLOY.md) 与 [ADR-002](docs/ADR-002-public-access-cloudflare-tunnel.md)。
 
 **四端原生客户端（2026-12-23 晚）**：除 PWA 外，iOS、Android 手机、Android TV、Windows PC 均提供原生控制端——iOS SwiftUI、Android Kotlin（core/phone/tv）、Windows Rust + egui（`rd-pc-client`，同时可作本机被控端）。设计见 [ADR-003](docs/ADR-003-native-clients.md)。
 
@@ -112,20 +112,21 @@ pwsh -NoProfile -File scripts/start-relay.ps1 -Stop            # 停止
 
 常用参数：`-Port 27183`、`-Bind 127.0.0.1`、`-PublicUrl https://relay.example.com`、`-EnvFile relay\.env`、`-DebugBuild`、`-NoBuild`。环境变量优先级：进程 env > `relay/.env`（其次 `deploy/cloudflared/.env`）> 脚本默认值；全部变量见 [docs/DEPLOY.md §4](docs/DEPLOY.md)。
 
-**Windows PC host**：
+**Windows PC host**（默认中继已是 `https://relay.683868.xyz`，可省略 `--relay`；本地开发再显式指定）：
 
 ```powershell
 cargo build --release --manifest-path agents/pc/Cargo.toml
-agents\pc\target\release\rd-pc-agent.exe run --relay http://127.0.0.1:27183 --name "My PC"
+agents\pc\target\release\rd-pc-agent.exe run --name "My PC"
+agents\pc\target\release\rd-pc-agent.exe run --relay http://127.0.0.1:27183 --name "My PC"   # 本地开发
 agents\pc\target\release\rd-pc-agent.exe pair code      # 打印 6 位配对码
 agents\pc\target\release\rd-pc-agent.exe pairings       # 已配对控制端；unpair <ctl_id> 撤销
 ```
 
-**Android 手机 host**：构建 `agents/android/phone` → `adb install -r phone-debug.apk` → 打开 App，填 relay URL（`http://<PC-IP>:27183` 或 `https://<tunnel-host>`）→ 注册 → 授予 MediaProjection / 无障碍 / 通知权限 → 「配对新设备」显示 6 位码或二维码。详见 [agents/android/phone/README.md](agents/android/phone/README.md)（需 JDK 17 + Android SDK；中文路径下 Gradle 需 ASCII junction 或 `-Dfile.encoding=GBK`）。
+**Android 手机 host**：构建 `agents/android/phone` → `adb install -r phone-debug.apk` → 打开 App（中继地址已预填 `https://relay.683868.xyz`，无需修改）→ 注册 → 授予 MediaProjection / 无障碍 / 通知权限 → 「配对新设备」显示 6 位码或二维码。详见 [agents/android/phone/README.md](agents/android/phone/README.md)（需 JDK 17 + Android SDK；中文路径下 Gradle 需 ASCII junction 或 `-Dfile.encoding=GBK`）。
 
 **Android TV host**：同构建 `agents/android/tv`（Leanback）→ `adb install` → 遥控器/DPAD 完成配对与权限。详见 [agents/android/tv/README.md](agents/android/tv/README.md)。
 
-**控制端（iOS / PC / Android 浏览器）**：打开 `http://127.0.0.1:27183`（或 `http://<PC-IP>:27183`，受信局域网；公网为 `https://<tunnel-host>`）。iOS 真机用 WKWebView 壳（[clients/ios/README.md](clients/ios/README.md)）打开 `https://<tunnel-host>`（ATS 要求 TLS）。
+**控制端（iOS / PC / Android / 浏览器）**：原生客户端装好即用，默认连 `https://relay.683868.xyz`，输入 host 屏幕上显示的 6 位配对码即可；浏览器打开 `https://relay.683868.xyz` 即 PWA。本地开发才需要 `http://127.0.0.1:27183`。iOS 见 [clients/ios/README.md](clients/ios/README.md)。
 
 ### 5.4 配对与会话（所有 host 通用）
 
@@ -167,6 +168,22 @@ pwsh -NoProfile -File scripts/verify.ps1          # 可加 -SkipE2E / -SkipPc / 
 ```
 
 依次运行：`rd-protocol` 测试 → `relay` 测试 → PC Agent 单测（Windows）→ web 单测 → iOS 静态检查 → Android 静态检查 → relay debug 构建 → E2E（真实 relay + Node 控制端/host 模拟）。CI（[.github/workflows/ci.yml](.github/workflows/ci.yml)）按同一矩阵分 4 个 job 运行。验收结果见 [docs/TEST_REPORT.md](docs/TEST_REPORT.md)。
+
+### 5.8 默认公网中继 relay.683868.xyz（装机即用，推荐）
+
+不想自己部署：**只装 App，其它都在 App 里完成**——不装 Tailscale/cloudflared，不用填地址。
+
+| 端 | 安装 | 默认中继 |
+|---|---|---|
+| Android 手机 host（被控 + 控制） | `phone-debug.apk`（CI 产物） | `https://relay.683868.xyz`（`BuildConfig.RD_RELAY_URL`） |
+| Android TV host（被控） | `tv-debug.apk`（CI 产物） | `https://relay.683868.xyz` |
+| Windows PC（被控 + 控制） | `rd-pc-client.exe` + `rd-pc-agent.exe` | `https://relay.683868.xyz`（`RDPC_RELAY_URL` 可覆盖） |
+| iOS 控制端 | 自行编译 `clients/ios`（Xcode，免费账号 7 天签名） | `https://relay.683868.xyz`（`Info.plist` `RelayPublicURL`） |
+| 浏览器 PWA | 直接打开 `https://relay.683868.xyz` | 同源 |
+
+步骤：host 装好 App → 点「注册」→ 授予录屏/无障碍权限 → 点「配对新设备」得到 6 位码（或二维码）→ 控制端 App 输入这 6 位码 → 选中主机 → 连接。
+自建/局域网调试：在 App 的「高级设置（自建中继）」里改地址即可（iOS/PC 高级区、Android 的 relay 输入框）。
+中继部署与运维（systemd + OpenResty 反代、证书、升级）见 [docs/DEPLOY.md §11](docs/DEPLOY.md)。
 
 ## 6. 安全要点（完整见 docs/SECURITY.md）
 

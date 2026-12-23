@@ -342,3 +342,90 @@ pwsh -File scripts/verify.ps1        # 参数：-SkipE2E -SkipPc -SkipCargo
 依次执行：rd-protocol 单测 → relay 单测 → PC Agent 单测（Windows）→ PWA 单测 → iOS 静态检查 → Android 静态检查 → relay debug 构建 → `tests/e2e`。2026-12-23 本机结果：**全过**（13 / 29 / 48 / web / 15/15 / 15/15 / build / 21 PASS·0 FAIL·1 SKIP），日志 `data/verify-run.log`。
 
 CI 见 `.github/workflows/ci.yml`（4 个 job：`rust`、`node`、`pc-agent`、`docker`），与本地命令的对应关系与 Secrets 规则见 `docs/GITHUB.md`。
+
+## 11. 生产默认中继 relay.683868.xyz（自托管，2026-12-24 上线）
+
+四端客户端已内置 `https://relay.683868.xyz` 为默认中继（装机即用）。本节记录这台中继的部署形态，便于复现与升级。
+
+| 项 | 值 |
+|---|---|
+| 服务器 | `192.168.150.100`（内网），公网 IP `203.88.113.214`；Debian 12，2C / 2G + 5G swap |
+| 域名 | `relay.683868.xyz` → A 记录指向 `203.88.113.214`（建议 Cloudflare **DNS only / 灰云**；走代理也可，但长连接与真实 IP 不如直连） |
+| 进程 | systemd `deskfabric-relay.service`，`/opt/deskfabric-relay/relay`，只监听 `127.0.0.1:27183` |
+| 反代 | 1Panel OpenResty 容器（host 网络）：`/opt/1panel/www/conf.d/relay.683868.xyz.conf` + `/opt/1panel/www/sites/relay.683868.xyz/proxy/root.conf` |
+| 证书 | `/opt/1panel/www/sites/relay.683868.xyz/ssl/{fullchain.pem,privkey.pem}`（DNS 生效前为自签占位，之后换 ACME） |
+| 静态 PWA | `/opt/deskfabric-relay/web`（CI 产物 `relay-linux.tar.gz` 自带 `web/`） |
+| 数据库 | `/opt/deskfabric-relay/relay.db`（SQLite） |
+
+systemd 环境变量：
+
+```ini
+Environment=RELAY_BIND=127.0.0.1
+Environment=RELAY_PORT=27183
+Environment=RELAY_DB_PATH=/opt/deskfabric-relay/relay.db
+Environment=RELAY_PUBLIC_URL=https://relay.683868.xyz
+Environment=RELAY_TRUST_PROXY=1
+Environment=RELAY_STATIC_DIR=/opt/deskfabric-relay/web
+Environment=RELAY_LOG_LEVEL=info
+```
+
+OpenResty 反代（`proxy/root.conf`，必须保留 Upgrade/Connection 与长超时，`proxy_buffering off` 保证帧实时）：
+
+```nginx
+location ^~ / {
+    proxy_pass http://127.0.0.1:27183;
+    proxy_set_header Host $host;
+    proxy_set_header X-Real-IP $remote_addr;
+    proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+    proxy_set_header Upgrade $http_upgrade;
+    proxy_set_header Connection $http_connection;
+    proxy_set_header X-Forwarded-Proto $scheme;
+    proxy_http_version 1.1;
+    proxy_read_timeout 3600s;
+    proxy_send_timeout 3600s;
+    proxy_buffering off;
+    client_max_body_size 8m;
+}
+```
+
+一键部署脚本见 `deploy/relay-server/setup-relay-server.sh`（上传 `relay-linux.tar.gz` 后 `ssh root@<host> 'bash -s' < deploy/relay-server/setup-relay-server.sh`）。
+
+### 11.1 升级 relay
+
+```powershell
+gh run download <run-id> -n relay-linux -D artifacts\relay-linux
+scp artifacts\relay-linux\relay-linux.tar.gz root@192.168.150.100:/opt/deskfabric-relay/
+ssh root@192.168.150.100 'cd /opt/deskfabric-relay && tar -xzf relay-linux.tar.gz && systemctl restart deskfabric-relay && sleep 1 && systemctl is-active deskfabric-relay && curl -s http://127.0.0.1:27183/healthz'
+```
+
+CI（`.github/workflows/native-build.yml` 的 `relay-linux` job）每次推送都会产出 `relay-linux.tar.gz`（`relay` + `clients/web`）。
+
+### 11.2 签发正式证书（DNS 生效后）
+
+```bash
+# 服务器上：HTTP-01 webroot 与 vhost 中 /.well-known/acme-challenge 一致
+/root/.acme.sh/acme.sh --issue -d relay.683868.xyz -w /opt/1panel/apps/openresty/openresty/root --keylength ec-256
+/root/.acme.sh/acme.sh --install-cert -d relay.683868.xyz --ecc \
+  --fullchain-file /opt/1panel/www/sites/relay.683868.xyz/ssl/fullchain.pem \
+  --key-file /opt/1panel/www/sites/relay.683868.xyz/ssl/privkey.pem \
+  --reloadcmd "docker exec 1Panel-openresty-vb9a nginx -s reload"
+```
+
+（若 Cloudflare 走代理，HTTP-01 会打到 Cloudflare 边缘；此时用 DNS-01：`acme.sh --issue --dns dns_cf -d relay.683868.xyz`，需有效 `CF_Token`。）
+
+### 11.3 验证
+
+```powershell
+curl.exe https://relay.683868.xyz/healthz                 # → {"devices_online":0,"proto":1,"status":"ok",...}
+# 本机自测（DNS 未生效时）：curl -sk --resolve relay.683868.xyz:443:127.0.0.1 https://relay.683868.xyz/healthz
+# WebSocket 升级（HTTP/1.1）：101 Switching Protocols
+curl.exe -i --http1.1 -H "Connection: Upgrade" -H "Upgrade: websocket" -H "Sec-WebSocket-Version: 13" -H "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==" https://relay.683868.xyz/ws
+```
+
+2026-12-24 实测（服务器本机 `--resolve`）：`/healthz` 200、`/ws` 101、80→443 301、relay `active`；**公网解析待加 DNS A 记录**。
+
+### 11.4 安全说明
+
+- relay 在 TLS 终止处之后看到明文帧（见 SECURITY §11，MVP 不做端到端加密）；请勿在共享主机上部署。
+- `RELAY_ENROLL_SECRET` 当前未设置 = 新设备注册开放（仍需 6 位配对码才能建立配对）；如需收紧，在 systemd 里加 `Environment=RELAY_ENROLL_SECRET=<随机串>` 并让 host 端在「enroll secret」填同一个值。
+- 限流默认：register 5/min、claim 10/min（`RELAY_REGISTER_PER_MIN` / `RELAY_CLAIM_PER_MIN` 可调）。
