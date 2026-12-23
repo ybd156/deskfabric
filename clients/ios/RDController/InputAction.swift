@@ -2,7 +2,7 @@ import Foundation
 
 /// Wire input actions (PROTOCOL §5.6) and pure controller-side validation/gating.
 /// Coordinates are normalized to [0,1]; the host maps them to its own pixel grid.
-struct InputAction: Equatable {
+struct InputAction {
     let kind: String
     let fields: JSONDict
 
@@ -303,5 +303,13 @@ final class ControllerInputLimiter {
     func reset() {
         tokens = Double(burst)
         lastNs = nanoClock()
+    }
+}
+
+extension InputAction: Equatable {
+    /// `fields` is `[String: Any]` (not synthesized-Equatable), so compare via NSDictionary.
+    static func == (lhs: InputAction, rhs: InputAction) -> Bool {
+        guard lhs.kind == rhs.kind else { return false }
+        return NSDictionary(dictionary: lhs.fields).isEqual(to: rhs.fields)
     }
 }
