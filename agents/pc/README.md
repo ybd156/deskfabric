@@ -98,6 +98,12 @@ capture: 960x600  capture avg 65.01 ms  pipeline avg 82.83 ms  ~15.38 fps  jpeg 
 encode: quality=65 best 17.46 ms  66222 bytes
 ```
 
+`--invasive` 追加项（先把光标移到任务栏空白处再运行，结束后恢复原光标位置）：
+
+```
+[PASS] sendinput_invasive       left click=None wheel(+1,-1)=None text("rd")=None
+```
+
 ## 5. 模块结构
 
 | 文件 | 职责 |
