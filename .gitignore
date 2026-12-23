@@ -1,0 +1,56 @@
+# AgentTeams 本地协作状态（不提交）
+.agent-teams/
+
+# 密钥与本地配置
+.env
+.env.*
+!.env.example
+secrets/
+*.pem
+*.key
+*.p12
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+.pytest_cache/
+.mypy_cache/
+
+# Rust
+target/
+**/target/
+
+# Node / Web
+node_modules/
+npm-debug.log*
+*.tsbuildinfo
+
+# 构建产物
+build/
+dist/
+out/
+.gradle/
+local.properties
+*.apk
+*.aab
+*.keystore
+*.jks
+
+# IDE / 系统
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+DerivedData/
+xcuserdata/
+*.xcuserstate
+
+# 运行时数据与日志
+runtime/
+data/
+logs/
+*.db
+*.db-wal
+*.db-shm
