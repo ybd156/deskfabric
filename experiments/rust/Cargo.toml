@@ -1,0 +1,14 @@
+[workspace]
+resolver = "2"
+members = ["echo-poc", "winprobe", "mobile-probe", "relay-poc"]
+default-members = ["echo-poc"]
+
+# Keep build artifacts out of the repo even if CARGO_TARGET_DIR is not set.
+[profile.dev]
+debug = 1
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = true

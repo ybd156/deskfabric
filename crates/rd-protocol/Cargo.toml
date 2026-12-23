@@ -1,0 +1,11 @@
+[package]
+name = "rd-protocol"
+version = "0.1.0"
+edition = "2021"
+publish = false
+description = "Shared wire protocol for the remote-desktop MVP (PROTOCOL.md v1.1): frame header codec, error codes, input-action whitelist, stream presets. No async / no platform dependencies."
+license = "UNLICENSED"
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"

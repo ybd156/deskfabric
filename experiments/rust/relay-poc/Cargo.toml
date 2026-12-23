@@ -1,0 +1,21 @@
+[package]
+name = "relay-poc"
+version = "0.1.0"
+edition = "2021"
+publish = false
+description = "t14 Rust PoC: relay core (REST + WS hello/session/input + binary frame routing) on axum/tokio + rd-protocol"
+
+[dependencies]
+rd-protocol = { path = "../../../crates/rd-protocol" }
+axum = { version = "0.8", features = ["ws"] }
+futures-util = "0.3"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "signal", "sync", "time"] }
+getrandom = "0.2"
+sha2 = "0.10"
+rusqlite = { version = "0.32", features = ["bundled"] }
+
+[dev-dependencies]
+tokio-tungstenite = "0.30"
+

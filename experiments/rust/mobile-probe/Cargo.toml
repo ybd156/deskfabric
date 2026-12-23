@@ -1,0 +1,12 @@
+[package]
+name = "mobile-probe"
+version = "0.1.0"
+edition = "2021"
+publish = false
+description = "t14 probe: JNI export compile check for Android reuse of Rust core"
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+jni = "0.22"
