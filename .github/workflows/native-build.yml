@@ -96,9 +96,14 @@ jobs:
       - name: Unit tests on simulator
         working-directory: clients/ios
         run: |
+          # Runner 镜像的 iPhone 型号会随 Xcode 升级变化（当前已无 "iPhone 16"）；
+          # 从可用设备中动态取第一台 iPhone，避免硬编码机型名。
+          SIM_UDID="$(xcrun simctl list devices available | grep -m1 'iPhone' | sed -E 's/.*\(([0-9A-F-]{36})\).*/\1/')"
+          echo "simulator=$SIM_UDID"
+          test -n "$SIM_UDID"
           xcodebuild -project RDController.xcodeproj -scheme RDController \
             -configuration Debug -sdk iphonesimulator \
-            -destination 'platform=iOS Simulator,name=iPhone 16,OS=latest' \
+            -destination "platform=iOS Simulator,id=$SIM_UDID" \
             -derivedDataPath build CODE_SIGNING_ALLOWED=NO test
       - name: Build unsigned device app
         working-directory: clients/ios

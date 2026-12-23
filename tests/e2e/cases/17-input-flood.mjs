@@ -22,6 +22,7 @@ export default [
       const { session_id } = await openSession({ controllerWs: ctlWs, hostWs, hostDeviceId: host.device_id });
 
       let rateLimited = 0;
+      let hostClosed = null;
       const action = { kind: 'pointer.click', x: 0.5, y: 0.5 };
       const started = Date.now();
       let n = 0;
@@ -40,7 +41,13 @@ export default [
         for (const m of ctlWs.drain()) {
           if (m.kind === 'text' && m.data.includes('RATE_LIMITED')) rateLimited += 1;
         }
-        hostWs.drain();
+        // 洪水期间 relay 可能在循环尚未结束时就把 controller 踢掉并给 host 发
+        // session.closed；必须保留它，不能在排空输入转发消息时一起丢掉。
+        for (const m of hostWs.drain()) {
+          if (m.kind === 'text' && m.data.includes('"session.closed"')) {
+            hostClosed = JSON.parse(m.data);
+          }
+        }
         await sleep(2);
       }
       // collect whatever errors arrive after the loop
@@ -51,8 +58,10 @@ export default [
       assert.ok(rateLimited > 0, `expected RATE_LIMITED errors while flooding, got ${rateLimited} (sent ${n})`);
       const closed = await ctlWs.waitClose(4000);
       assert.equal(closed.code, 4004, `expected close 4004 after sustained flood, got ${closed.code}`);
-      // host saw the session end
-      const hc = await hostWs.waitJson('session.closed', { timeoutMs: 3000 });
+      // host saw the session end（可能已在洪水循环内收到，waitJson 只等未读消息）
+      const hc = hostClosed
+        ? { json: hostClosed }
+        : await hostWs.waitJson('session.closed', { timeoutMs: 3000 });
       assert.equal(hc.json.session_id, session_id);
     },
     timeoutMs: 30000,
