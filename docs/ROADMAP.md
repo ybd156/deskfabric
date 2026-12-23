@@ -1,16 +1,16 @@
 # 路线图（ROADMAP）
 
-> 状态：v1（t15，2026-12-23）。MVP 的里程碑状态见 [README.md](../README.md) §8；本文件记录 **post-MVP** 的方向与准入条件。整合任务 t13 可在此追加里程碑勾选。
+> 状态：v2（t13 整合，2026-12-23）。MVP 的里程碑状态见 [README.md](../README.md) §8；本文件记录 **post-MVP** 的方向与准入条件。
 
 ## MVP（M0–M4）
 
-| 里程碑 | 内容 | 关键约束 |
-|---|---|---|
-| M0 架构与协议冻结 | ARCHITECTURE / PROTOCOL / SECURITY / ADR-001 / ADR-002 | 协议 v1 冻结（含 v1.1 勘误） |
-| M1 Spikes | iOS PWA、Android、TV、PC、Rust | 见 `docs/spikes/*.md` |
-| M2 实现 | relay、PWA+iOS 壳、PC Agent、Android core/phone/TV | 仅经 relay；iOS 只做控制端 |
-| M3 验收 | E2E + 安全验收（TEST_REPORT） | 不可验证项单列 |
-| M4 整合交付 | README / DEPLOY / CI / GITHUB / 清理 | 不提交密钥与产物 |
+| 里程碑 | 内容 | 关键约束 | 状态 |
+|---|---|---|---|
+| M0 架构与协议冻结 | ARCHITECTURE / PROTOCOL / SECURITY / ADR-001 / ADR-002 | 协议 v1 冻结（含 v1.1 勘误） | ✅ |
+| M1 Spikes | iOS PWA、Android、TV、PC、Rust | 见 `docs/spikes/*.md` | ✅（未验证项见 TEST_REPORT §6） |
+| M2 实现 | relay、PWA+iOS 壳、PC Agent、Android core/phone/TV | 仅经 relay；iOS 只做控制端 | ✅（iOS 壳未编译、Android 未真机） |
+| M3 验收 | E2E + 安全验收（TEST_REPORT） | 不可验证项单列 | ✅ 22 用例：21 PASS / 0 FAIL / 1 SKIP |
+| M4 整合交付 | README / DEPLOY / CI / GITHUB / 清理 | 不提交密钥与产物 | ✅（t13：脚本、compose、CI、GITHUB、§10） |
 
 **MVP 非目标（不变）**：音频、文件传输、剪贴板、iOS host、**公网 P2P/WebRTC 直连**、多显示器、多 controller 同控、会话恢复、录制回放、账号体系、端到端加密、Tizen/webOS host、TV 作为 controller、macOS/Linux host、游戏手柄。
 

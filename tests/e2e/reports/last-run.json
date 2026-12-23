@@ -1,5 +1,5 @@
 {
-  "generated_at": "2026-12-23T07:45:24.779Z",
+  "generated_at": "2026-12-23T08:30:53.446Z",
   "proto": 1,
   "erratum": "v1.1 (jpeg_bytes u32 BE at 20..23)",
   "relay_cmd": "(auto-resolved from relay/)",
@@ -13,21 +13,21 @@
       "name": "pairing-happy-path",
       "title": "注册 → 配对码 → claim → 配对列表 online 状态",
       "status": "passed",
-      "ms": 497
+      "ms": 512
     },
     {
       "id": "E2E-01b",
       "name": "pairing-code-lifecycle",
       "title": "配对码：创建限速 1/5s、新码作废旧码、旧码 claim 失败",
       "status": "passed",
-      "ms": 5350
+      "ms": 5334
     },
     {
       "id": "E2E-02",
       "name": "session-frames",
       "title": "会话建立 + 6 帧转发（含 512KiB 边界）+ 帧头字段正确 + 关闭",
       "status": "passed",
-      "ms": 800
+      "ms": 799
     },
     {
       "id": "E2E-03",
@@ -41,28 +41,28 @@
       "name": "backend-mode-protocol",
       "title": "mode.state 转发 / mode.get / mode.set 应答 / active=none → backend_lost",
       "status": "passed",
-      "ms": 118
+      "ms": 124
     },
     {
       "id": "E2E-05",
       "name": "stream-configure-clamp",
       "title": "stream.configure 合法转发 / 越界 → INVALID_REQUEST（不转发）→ host stream.state 广播；第 6 次/秒 RATE_LIMITED",
       "status": "passed",
-      "ms": 1585
+      "ms": 1588
     },
     {
       "id": "E2E-06",
       "name": "disconnect-cleanup",
       "title": "两端断线分别通知对方 + HOST_OFFLINE + 重连重开会话",
       "status": "passed",
-      "ms": 198
+      "ms": 189
     },
     {
       "id": "E2E-07",
       "name": "pair-code-expired",
       "title": "配对码过期 → 410 PAIR_CODE_EXPIRED（需 relay 支持 RELAY_PAIR_TTL_S 测试覆盖，否则 SKIP）",
       "status": "skipped",
-      "ms": 125,
+      "ms": 123,
       "reason": "relay 固定 TTL 300s（协议常量 300 s），未提供可注入 TTL 的测试开关（尝试 RELAY_PAIR_TTL_S=1 无效），无法在合理时间内实测过期；逻辑由 relay 单测覆盖，E2E 未验证"
     },
     {
@@ -70,94 +70,101 @@
       "name": "unpaired-forbidden",
       "title": "未配对 session.request → FORBIDDEN 且 host 无 invite；不存在的 host_device_id 同样 FORBIDDEN",
       "status": "passed",
-      "ms": 592
+      "ms": 579
     },
     {
       "id": "E2E-11",
       "name": "session-isolation",
       "title": "两会话并行隔离：帧/输入/关闭均不可跨会话；非成员引用 session_id → FORBIDDEN/close 4006",
       "status": "passed",
-      "ms": 1911
+      "ms": 1919
     },
     {
       "id": "E2E-12",
       "name": "auth-handshake",
       "title": "REST/WS 鉴权失败路径 + 角色/身份/platform/proto 校验 + token 轮换失效（close 4002/4001/4005/4003）",
       "status": "passed",
-      "ms": 5196
+      "ms": 5183
     },
     {
       "id": "E2E-13",
       "name": "claim-attempts-limit",
       "title": "5 次错误尝试后正确码也 429 PAIR_ATTEMPTS_EXCEEDED；新码冷却后可用",
       "status": "passed",
-      "ms": 5340
+      "ms": 5326
     },
     {
       "id": "E2E-14",
       "name": "controller-binary-forbidden",
       "title": "controller 发二进制帧 → error FORBIDDEN + close 4006（会话外/会话内）",
       "status": "passed",
-      "ms": 281
+      "ms": 280
     },
     {
       "id": "E2E-15",
       "name": "invalid-frames",
       "title": "非法帧向量逐个 → INVALID_FRAME（不转发）；累计 10 个/10s → close 4003；>512KiB → FRAME_TOO_LARGE + close 4009",
       "status": "passed",
-      "ms": 12815
+      "ms": 12792
     },
     {
       "id": "E2E-16",
       "name": "control-size-limits",
       "title": "文本控制消息 65536B 合法 / 65537B → PAYLOAD_TOO_LARGE；二进制 1MiB+1 → 连接关闭(1009/1006)不转发；600000B 与恰好 1048576B → FRAME_TOO_LARGE + 4009",
       "status": "passed",
-      "ms": 1142
+      "ms": 1103
     },
     {
       "id": "E2E-17",
       "name": "input-flood-ratelimit",
       "title": "持续超速输入（~140/s 共 8s）→ RATE_LIMITED 错误 + close 4004",
       "status": "passed",
-      "ms": 6856
+      "ms": 6841
     },
     {
       "id": "E2E-18",
       "name": "device-replaced",
       "title": "同身份新连接顶替旧连接 → 旧 close 4011；新连接可开会话",
       "status": "passed",
-      "ms": 151
+      "ms": 142
     },
     {
       "id": "E2E-19",
       "name": "revoke-pairing",
       "title": "host/controller 双向撤销配对：活跃会话关闭 rejected/unpaired + 后续 FORBIDDEN + 列表清空 + 404",
       "status": "passed",
-      "ms": 5639
+      "ms": 5641
     },
     {
       "id": "E2E-20",
       "name": "secret-redaction",
       "title": "日志/响应/DB(除设计内的 pair_codes 明文码) 不含完整 token、配对码明文、输入文本明文",
       "status": "passed",
-      "ms": 241
+      "ms": 237
     },
     {
       "id": "E2E-21",
       "name": "invalid-actions-and-remote-switch-disabled",
       "title": "remote_switch_allowed=false → mode.set FORBIDDEN；21 个非法动作 → INVALID_ACTION 不转发；合法 input 仍转发",
       "status": "passed",
-      "ms": 2081
+      "ms": 2287
     },
     {
       "id": "E2E-22",
       "name": "web-pwa-hosting",
       "title": "relay 托管的 PWA 静态壳可加载 + 安全响应头（CSP/nosniff/X-Frame-Options 等）+ 路径穿越防护 + 未鉴权 401",
       "status": "passed",
-      "ms": 144
+      "ms": 133
+    },
+    {
+      "id": "E2E-23",
+      "name": "android-phone-tv-modes",
+      "title": "假 Android 手机 / TV：平台注册、跨平台越权拒绝、root/nonroot 状态机、仅观看能力、remote_switch 拒绝、backend_lost",
+      "status": "passed",
+      "ms": 3124
     }
   ],
-  "passed": 20,
+  "passed": 21,
   "failed": 0,
   "skipped": 1
 }

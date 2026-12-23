@@ -3,7 +3,7 @@
 跨平台远程桌面 MVP：**iOS 作为控制端**，远程观看并控制 **Android 手机、Android TV / Google TV 与 Windows PC**；
 PC 与 Android 手机互控；PC / Android 手机可控制 TV。Android 手机与 Android TV 支持 **root / 非 root 双后端**并可切换（`auto` / `root` / `nonroot`，失败自动回退）。所有连接经 **中继（relay，默认端口 27183）** 转发，协议 v1 已冻结；公网/跨网通过 **Cloudflare Tunnel**（`cloudflared` 反向隧道，免公网 IP/端口映射，非 P2P）暴露 relay，见 [docs/DEPLOY.md](docs/DEPLOY.md) 与 [ADR-002](docs/ADR-002-public-access-cloudflare-tunnel.md)。
 
-> 文档状态：**基线冻结 v1（2026-12-23）**。本 README 为骨架，一键启动命令、部署与演示步骤由整合里程碑（t13）补全。
+> 文档状态：**基线冻结 v1 + 整合交付（2026-12-23）**。本 README 的命令均已在本机实测（Windows 10/11 + Node 24 + Rust 1.100）；未在本机实测的项（Android 真机、iOS 编译、Docker 镜像构建、Cloudflare named tunnel）在对应位置明确标注。
 
 ---
 
@@ -64,31 +64,105 @@ agents/android/phone/   Android 手机 Agent App
 agents/android/tv/      Android TV Agent App（Leanback）
 tests/e2e/              回环端到端与安全验收测试
 experiments/            spike 最小实验（不进入发布构建）
+scripts/                一键启动与验证：start-relay.ps1|sh · demo.ps1 · verify.ps1|sh
 deploy/cloudflared/     公网接入：config.yml（named ingress，占位符）· relay.env.example · start/stop-tunnel.ps1|sh · smoke/（stub + WS echo + smoke.ps1）
+deploy/docker/          relay 容器镜像 Dockerfile（docker-compose.yml 在仓库根）
+.github/workflows/      CI：ci.yml（rust / node+e2e / windows pc agent / docker）
 docs/                   架构 / 协议 / 安全 / ADR / spikes / 测试报告 / 部署
 docs/spikes/            ios.md · android.md · pc.md · tv.md · rust.md
 ```
 
-## 5. 快速开始（t13 完善）
+## 5. 快速开始
 
-> 以下为占位骨架；整合阶段（t13）填入经实测的一键命令、环境变量与 Docker 步骤。
+### 5.1 环境要求
 
-- 启动 relay：`cargo run --manifest-path relay/Cargo.toml`（默认 `127.0.0.1:27183`）
-- 打开控制端：浏览器访问 `# TODO(t13): RELAY_PUBLIC_URL`
-- 配对：host 启动 → 屏幕显示 6 位配对码 → controller 输入 → 会话列表点击连接
-- 模式切换：controller 内选择 `auto / root / nonroot` → host 切换并回报 `mode.state`（失败回退非 root）
-- 部署与公网接入：`docs/DEPLOY.md`（§2–§7 Cloudflare Tunnel：quick 演示 / named 稳定；§10 为 t13 待补）与 `docs/ADR-002-public-access-cloudflare-tunnel.md`
-- 公网接入最小步骤：`deploy\cloudflared\start-tunnel.ps1 -Mode quick`（或 named）→ 设 `RELAY_PUBLIC_URL=https://<tunnel-host>`、`RELAY_BIND=127.0.0.1`、`RELAY_PORT=27183`、`RELAY_TRUST_PROXY=1` 启动 relay → 浏览器打开 `https://<tunnel-host>`；冒烟 `deploy\cloudflared\smoke\smoke.ps1 -Port 27183`（见 DEPLOY §7）
-- 验证报告：`docs/TEST_REPORT.md`（t12）
+| 组件 | 需要 | 说明 |
+|---|---|---|
+| OS | Windows 10 / 11 | PC host 与 `scripts/*.ps1` 在 Windows 上实测；relay 为跨平台 Rust，可在 Linux/macOS 构建运行（`scripts/start-relay.sh`、`scripts/verify.sh` 已提供，未在本机实测） |
+| Node.js | ≥ 22 | web 单测与 E2E 使用内置 `WebSocket` / `node --test`（本机 v24.21.0）；零 npm 依赖，无需 `npm install` |
+| Rust | stable | 本机 rustc/cargo 1.100.1；cargo 不在 PATH 时脚本会自动查找 `%USERPROFILE%\.cargo\bin\cargo.exe` |
+| PowerShell | 7+ | `scripts/*.ps1` 需 `#requires -Version 7.0` |
+| 可选 | Docker（compose v2）、cloudflared、JDK 17 + Android SDK、macOS + Xcode | 分别用于容器、公网隧道、Android 构建、iOS 壳编译（见对应 README） |
 
-### 最小使用流程（协议已冻结，t13 用真实命令替换）
+### 5.2 一键本机演示（Windows，实测）
 
-1. PC / Android 手机 / Android TV 启动 host Agent → 自动 `POST /api/v1/devices/register` 获取 `device_id` + `device_token`，连接 `wss://<relay>/ws`。
-2. host 点「配对新设备」→ 调 `POST /api/v1/pairing/codes` 得 6 位码（300 秒有效）→ 显示在大屏/窗口。
-3. 控制端（iOS Safari/WKWebView、PC 或手机浏览器）打开 relay 首页 → 输入 6 位码 → `POST /api/v1/pairing/claim` 得 `controller_token` → 设备列表出现该 host。
-4. 点击 host 连接 → `session.request` → host 接受 → 屏幕画面以 JPEG 帧推送（默认 12 fps / 长边 960）→ 触摸/鼠标/键盘/D-pad 映射为白名单输入动作。
-5. TV D-pad：非 root 走 `AccessibilityService` 节点导航（可选网络 ADB 增强）；root 走 `su + input keyevent`；能力与边界见 ARCHITECTURE §5.4。
-6. 控制端可发 `mode.set` 切换后端（受 host 的 `remote_switch_allowed` 约束），host 以 `mode.state` 回报生效后端与回退原因。
+```powershell
+pwsh -NoProfile -File scripts/demo.ps1 -WithPcAgent
+```
+
+依次完成：后台启动 relay（`http://127.0.0.1:27183`，托管 PWA + `/api/v1` + `/ws`）→ 启动 Windows PC Agent 并打印 6 位配对码（300 秒有效）→ 打开浏览器 PWA。`-NoBrowser` 不弹浏览器，`-DebugBuild` 用 debug 版 relay，`-Stop` 停止 relay 与 PC Agent。
+
+实测输出（本机，2026-12-23）：relay `started pid=... (health http://127.0.0.1:27183/healthz OK)`；PC Agent `pid=...`；`配对码: 618931`；relay 审计日志出现 `register` / `ws_auth_ok` / `pair_code_create`（`data/relay.log`）。
+
+### 5.3 分步启动（每步可独立运行）
+
+**relay**（默认 `127.0.0.1:27183`；首次启动会 `cargo build --release`，约 1–2 分钟）：
+
+```powershell
+pwsh -NoProfile -File scripts/start-relay.ps1 -Background      # 后台；前台去掉 -Background
+Invoke-WebRequest http://127.0.0.1:27183/healthz -UseBasicParsing   # → {"status":"ok","proto":1,...}
+pwsh -NoProfile -File scripts/start-relay.ps1 -Stop            # 停止
+# 等价手工命令：cargo run --manifest-path relay/Cargo.toml --release
+# Linux/macOS：scripts/start-relay.sh --background / --stop
+```
+
+常用参数：`-Port 27183`、`-Bind 127.0.0.1`、`-PublicUrl https://relay.example.com`、`-EnvFile relay\.env`、`-DebugBuild`、`-NoBuild`。环境变量优先级：进程 env > `relay/.env`（其次 `deploy/cloudflared/.env`）> 脚本默认值；全部变量见 [docs/DEPLOY.md §4](docs/DEPLOY.md)。
+
+**Windows PC host**：
+
+```powershell
+cargo build --release --manifest-path agents/pc/Cargo.toml
+agents\pc\target\release\rd-pc-agent.exe run --relay http://127.0.0.1:27183 --name "My PC"
+agents\pc\target\release\rd-pc-agent.exe pair code      # 打印 6 位配对码
+agents\pc\target\release\rd-pc-agent.exe pairings       # 已配对控制端；unpair <ctl_id> 撤销
+```
+
+**Android 手机 host**：构建 `agents/android/phone` → `adb install -r phone-debug.apk` → 打开 App，填 relay URL（`http://<PC-IP>:27183` 或 `https://<tunnel-host>`）→ 注册 → 授予 MediaProjection / 无障碍 / 通知权限 → 「配对新设备」显示 6 位码或二维码。详见 [agents/android/phone/README.md](agents/android/phone/README.md)（需 JDK 17 + Android SDK；中文路径下 Gradle 需 ASCII junction 或 `-Dfile.encoding=GBK`）。
+
+**Android TV host**：同构建 `agents/android/tv`（Leanback）→ `adb install` → 遥控器/DPAD 完成配对与权限。详见 [agents/android/tv/README.md](agents/android/tv/README.md)。
+
+**控制端（iOS / PC / Android 浏览器）**：打开 `http://127.0.0.1:27183`（或 `http://<PC-IP>:27183`，受信局域网；公网为 `https://<tunnel-host>`）。iOS 真机用 WKWebView 壳（[clients/ios/README.md](clients/ios/README.md)）打开 `https://<tunnel-host>`（ATS 要求 TLS）。
+
+### 5.4 配对与会话（所有 host 通用）
+
+1. host 生成 6 位配对码（`POST /api/v1/pairing/codes`，TTL 300 s，一次性）并显示在窗口/屏幕。
+2. 控制端在 PWA 输入配对码（`POST /api/v1/pairing/claim`）→ 设备列表出现该 host；配对关系持久化，可在两端撤销。
+3. 点击 host 连接 → `session.request` → host 接受 → JPEG 帧推送（默认 12 fps / 长边 960；可选 low / balanced / high）。
+4. 输入：触摸/鼠标/滚轮/软键盘/修饰键/方向键 → 白名单 `input` 动作；只观看会话由 host 能力决定。
+5. 模式切换：控制端选 `auto / root / nonroot` → host 以 `mode.state` 回报生效后端与回退原因（非 root 为 MediaProjection + AccessibilityService；root 仅白名单命令；失败自动回退非 root）。TV D-pad：非 root 在 API 31+ 走 `AccessibilityService.performGlobalAction`，API 28–30 仅焦点节点点击回退，root 走 `su + input keyevent`（见 ARCHITECTURE §5.4）。
+
+### 5.5 公网接入（Cloudflare Tunnel，非 P2P）
+
+```powershell
+# 1) 起 quick tunnel（免账号；记下输出的 PUBLIC_URL；本网络可能 429，见 DEPLOY §9）
+deploy\cloudflared\start-tunnel.ps1 -Mode quick -RelayPort 27183
+# 2) 以该 URL 启动 relay（RELAY_TRUST_PROXY=1 只在绑定 127.0.0.1 时使用）
+$env:RELAY_TRUST_PROXY = '1'
+pwsh -NoProfile -File scripts/start-relay.ps1 -Background -PublicUrl https://<随机>.trycloudflare.com
+# 3) 验证：GET https://<tunnel-host>/healthz → 200；浏览器打开该 URL
+# 4) 停止：pwsh -File scripts/start-relay.ps1 -Stop ; deploy\cloudflared\stop-tunnel.ps1
+```
+
+稳定演示用 named tunnel（需 Cloudflare 账号 + 域名，见 [docs/DEPLOY.md §5.2](docs/DEPLOY.md)）；自托管 Caddy/Nginx 反代示例见 [docs/DEPLOY.md §10.2](docs/DEPLOY.md)。
+
+### 5.6 Docker（relay 容器）
+
+```bash
+docker compose up -d --build      # 构建 deploy/docker/relay.Dockerfile 并启动；宿主端口仅 127.0.0.1:27183
+docker compose ps                 # healthy = /healthz 200
+docker compose logs -f relay
+docker compose down               # 数据保留在命名卷 rd-relay-data
+```
+
+根目录 `.env`（可选，compose 自动读取）覆盖 `RELAY_PUBLIC_URL` / `RELAY_TRUST_PROXY` / `RELAY_ENROLL_SECRET` 等；compose 文件已通过 `docker compose config -q` 校验（`name: remote-desktop` 显式指定，避免中文目录名导致项目名为空）。**本机 Docker daemon 未运行，镜像构建未实测**；CI 的 `docker` job 会构建镜像并做 `/healthz` + 首页冒烟。
+
+### 5.7 一键验证（与 CI 对齐）
+
+```powershell
+pwsh -NoProfile -File scripts/verify.ps1          # 可加 -SkipE2E / -SkipPc / -SkipCargo
+```
+
+依次运行：`rd-protocol` 测试 → `relay` 测试 → PC Agent 单测（Windows）→ web 单测 → iOS 静态检查 → Android 静态检查 → relay debug 构建 → E2E（真实 relay + Node 控制端/host 模拟）。CI（[.github/workflows/ci.yml](.github/workflows/ci.yml)）按同一矩阵分 4 个 job 运行。验收结果见 [docs/TEST_REPORT.md](docs/TEST_REPORT.md)。
 
 ## 6. 安全要点（完整见 docs/SECURITY.md）
 
@@ -110,9 +184,9 @@ docs/spikes/            ios.md · android.md · pc.md · tv.md · rust.md
 | [docs/ADR-002-public-access-cloudflare-tunnel.md](docs/ADR-002-public-access-cloudflare-tunnel.md) | 公网接入：Cloudflare Tunnel（quick/named）为 MVP 默认；relay 绑 127.0.0.1:27183；P2P 边界与 post-MVP；备选/回退 |
 | `docs/spikes/*.md` | iOS / Android / PC / TV / Rust spike 结论（由各 spike 任务产出） |
 | `docs/TEST_REPORT.md` | 端到端与安全验收报告（QA，t12） |
-| [docs/DEPLOY.md](docs/DEPLOY.md) | 部署与公网接入手册（§1–§9：形态/cloudflared 安装/relay 环境变量/quick 与 named 启动/安全运维/验证/排障/本机验证记录；§10 由 t13 补一键命令与容器） |
+| [docs/DEPLOY.md](docs/DEPLOY.md) | 部署与公网接入手册（§1–§9：形态/cloudflared 安装/relay 环境变量/quick 与 named 启动/安全运维/验证/排障/本机验证记录；§10 一键启动脚本、Docker、Caddy/Nginx 反代、端口与防火墙） |
 | [docs/ROADMAP.md](docs/ROADMAP.md) | MVP 里程碑与 post-MVP 候选（P1 WebRTC P2P/ADR-003、P2 E2E/ADR-004 等） |
-| `docs/GITHUB.md` | GitHub 推送与凭据规则（t13） |
+| [docs/GITHUB.md](docs/GITHUB.md) | 仓库 URL、创建/关联/推送步骤、凭据与 Secrets 规则、禁止提交项、CI 对应关系 |
 
 ## 8. 状态与里程碑
 
@@ -120,14 +194,14 @@ docs/spikes/            ios.md · android.md · pc.md · tv.md · rust.md
 |---|---|---|
 | M0 架构与协议冻结 | 本基线 4 篇文档 + README | ✅ 冻结 v1（t1） |
 | M0+ 集成文档 | ADR-002 公网接入、DEPLOY v1、ROADMAP v1、安全 §4.5/S-21 | ✅ v1（t15，2026-12-23）；默认端口统一 27183 |
-| M1 Spikes | iOS / Android / PC / TV / Rust 验证报告与实验 | ⏳ t2–t5, t14 |
-| M2 实现 | relay、PWA+iOS 壳、PC Agent、Android core/phone/tv | ⏳ t6–t11 |
-| M3 验收 | E2E + 安全验收 + `docs/TEST_REPORT.md` | ⏳ t12 |
-| M4 整合交付 | README 完善、DEPLOY/ROADMAP/GITHUB、CI、docker-compose、清理 | ⏳ t13 |
+| M1 Spikes | iOS / Android / PC / TV / Rust 验证报告与实验 | ✅ 完成（t2–t5, t14）；未验证项见 `docs/spikes/*.md` 与 TEST_REPORT §6 |
+| M2 实现 | relay、PWA+iOS 壳、PC Agent、Android core/phone/tv | ✅ 完成（t6–t11）；iOS 壳未编译（无 macOS）、Android 未真机验证 |
+| M3 验收 | E2E + 安全验收 + `docs/TEST_REPORT.md` | ✅ 完成（t12）：22 用例 21 PASS / 0 FAIL / 1 SKIP（E2E-07 配对码过期） |
+| M4 整合交付 | README、DEPLOY/ROADMAP/GITHUB、CI、docker-compose、脚本、清理 | ✅ 完成（t13）；Docker 镜像构建、named tunnel、真机/编译项未在本机实测（见 §5、TEST_REPORT §6） |
 
 ## 9. Git 约定
 
 - 主分支 `main`；每个里程碑形成清晰 commit。
 - **禁止提交**：`.agent-teams/`、密钥与本地配置（`.env`、`*.pem`、`*.key`、`*.p12`、`*.keystore`、`*.jks`）、`target/`、构建产物（`build/`、`dist/`、`out/`、`*.apk`、`*.aab`、`DerivedData/`）、运行时数据（`data/`、`runtime/`、`logs/`、`*.db*`）、`node_modules/`、`.gradle/`、`local.properties`。
 - `.env.example` 只放占位值；提交前 `git status --short` 自查。
-- 远端仓库 URL 与推送凭据由用户后续提供，**不得写入仓库或脚本**；步骤与 Secrets 规则见 `docs/GITHUB.md`（t13）。
+- 当前 `origin` = `https://github.com/ybd156/deskfabric.git`（主分支 `main`）；推送凭据只在本地，**不得写入仓库或脚本**。推送步骤、Secrets 规则、禁止提交项与 CI 对应关系见 [docs/GITHUB.md](docs/GITHUB.md)。

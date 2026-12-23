@@ -1,17 +1,17 @@
 # 部署与公网接入（DEPLOY）
 
-> 状态：**v1（t15，2026-12-23）**——公网接入（Cloudflare Tunnel）已冻结；relay 的一键启动、Docker 与 CI 步骤由整合任务 t13 在本文件后续小节补全（见 §10）。
+> 状态：**v2（t13 整合，2026-12-23）**——公网接入（Cloudflare Tunnel）v1 已冻结；§10 补全一键启动脚本、Docker/compose、自托管反代示例与端口/防火墙约定；§7.3/§9 记录真隧道冒烟结果。
 > 配套配置与脚本：`deploy/cloudflared/`。决策记录：[ADR-002](ADR-002-public-access-cloudflare-tunnel.md)。
 
 ## 1. 部署形态总览
 
 | 形态 | 谁在用 | relay 监听 | 入口 | 状态 |
 |---|---|---|---|---|
-| 本机开发 | 开发/测试 | `127.0.0.1:27183` | `http://127.0.0.1:27183`（浏览器）/ `ws://127.0.0.1:27183/ws` | ✅ 允许（仅 loopback） |
+| 本机开发 | 开发/测试 | `127.0.0.1:27183` | `http://127.0.0.1:27183`（浏览器）/ `ws://127.0.0.1:27183/ws`；一键 `scripts/start-relay.ps1` / `scripts/demo.ps1` | ✅ 允许（仅 loopback） |
 | 受信局域网演示 | PC/Android 浏览器 | `0.0.0.0:27183` | `http://<LAN-IP>:27183`（明文，`ws://`） | ⚠️ 仅受信实验网；iOS 不可用（ATS） |
 | **公网（MVP 默认）** | iOS 真机、跨网络 | **`127.0.0.1:27183`**（`RELAY_BIND=127.0.0.1`） | **Cloudflare Tunnel** → `https://<tunnel-host>`（PWA + `/api/v1` + `/ws` 同源） | ✅ 本文件 §2–§7 |
 | 公网（自托管备选） | 有公网 IP 的服务器 | `127.0.0.1:27183` | Caddy/Nginx 终止 TLS → `https://<your-domain>` | ✅ 同级备选（SECURITY §4.2） |
-| Docker | t13 | 容器内 `127.0.0.1` → 映射 | 同上任一入口 | ⏳ t13 |
+| Docker（`docker-compose.yml`） | 部署/演示 | 容器内 `0.0.0.0:27183`，宿主发布 `127.0.0.1:27183` | 同上任一入口（cloudflared 在宿主或旁路） | ✅ compose 已校验（§10.3）；镜像构建由 CI `docker` job 覆盖，本机 daemon 未运行未实测 |
 
 **端口约定（用户新规，2026-12-23）**：全仓默认端口 **27183**（原 8787）。`RELAY_PORT` 可覆盖；改端口时同步：relay 的 `RELAY_PORT`、`RELAY_PUBLIC_URL`（含端口）、`deploy/cloudflared/config.yml` 的 `service`（或脚本 `-RelayPort` / `RELAY_PORT`）。
 > 本机实测：`127.0.0.1:8787` 曾被无关本地服务占用 —— 换了默认端口后仍需确认 `27183` 空闲：`Get-NetTCPConnection -LocalPort 27183 -State Listen`（Windows）/ `ss -ltnp | grep 27183`（Linux）。
@@ -39,7 +39,7 @@
 ## 4. 启动 relay（回环 + 公网 URL）
 
 ```powershell
-# Windows / PowerShell（relay 二进制或 cargo run 均在 relay/ 目录产物；t13 补一键命令）
+# Windows / PowerShell（手工设置；更简单的方式：pwsh -File scripts/start-relay.ps1 -Background -PublicUrl https://relay.example.com）
 $env:RELAY_BIND        = '127.0.0.1'                       # 只监听回环
 $env:RELAY_PORT        = '27183'                           # 默认即 27183
 $env:RELAY_PUBLIC_URL  = 'https://relay.example.com'       # = 浏览器/客户端看到的公网 URL（无尾斜杠）
@@ -192,13 +192,15 @@ pwsh -NoProfile -File deploy/cloudflared/smoke/smoke.ps1 -Port 27183
 - exit 3 = 回环基线通过、`TUNNEL_UNAVAILABLE`（未装 cloudflared、或 trycloudflare 429/被拦）；
 - exit 1 = 真的失败。
 
-### 7.3 t6 relay 完成后的本机隧道冒烟（t13 执行并记入 TEST_REPORT）
+### 7.3 真 relay 经隧道的冒烟步骤（t13 已执行 quick 模式，结果见文末）
 1. 启动 relay：`RELAY_BIND=127.0.0.1 RELAY_PORT=27183 RELAY_TRUST_PROXY=1 RELAY_PUBLIC_URL=<tunnel-url>`。
 2. `deploy\cloudflared\start-tunnel.ps1 -Mode quick`（或 named）→ 拿 `PUBLIC_URL`。
 3. `GET https://<tunnel-url>/healthz` → 200 `{"status":"ok",...}`；`GET https://<tunnel-url>/` 返回 PWA `index.html`。
 4. 用 `deploy/cloudflared/smoke/ws_echo_client.mjs` 的同类脚本或 QA 的 WS 客户端连 `wss://<tunnel-url>/ws`：hello → 配对 → 会话 → 双向帧（512 KiB 边界、64 KiB 控制消息、输入）。
 5. 负向：带不在白名单的 `Origin` 头做 WS 升级 → 403；`pairing/claim` 超频 → 429（验证 XFF 取到真实 IP，而非 127.0.0.1）。
 6. 记录：延迟（{本地直连, 经隧道} 的帧 RTT 中位数）、丢帧、重连次数、WS 空闲断开时间（确认 ≥ 心跳间隔的若干倍）。
+
+**t13 执行结果（2026-12-23 16:26）**：`deploy\cloudflared\start-tunnel.ps1 -Mode quick -RelayPort 27183` 仍返回 `quick tunnel provisioning failed with status 429`（trycloudflare 限流，exit 2，累计第 4 次失败）；named tunnel 需 Cloudflare 账号 + 域名（无凭据，未执行）。因此 §7.3 的 3–6 步**未在隧道上实跑**；等价链路（relay + 节点 WS 客户端）已在 `tests/e2e` 的 22 个用例中覆盖。隧道可用后按上列 1–6 步补跑即可，不需要改任何配置。
 
 ### 7.4 iOS 真机
 - `RELAY_PUBLIC_URL` 用 `https://<tunnel-host>`（ATS 要求）；iOS 壳内 WKWebView 直接打开该 URL；无需自签证书。
@@ -226,12 +228,117 @@ pwsh -NoProfile -File deploy/cloudflared/smoke/smoke.ps1 -Port 27183
 | 回环基线（stub + 512 KiB WS echo） | ✅ | `local_ws_echo PASS`（text RTT 9 ms，512 KiB RTT 55.5 ms） |
 | quick tunnel 实网 | ⚠️ 未打通 | `status 429`（trycloudflare 限流，重试 3 次同结果）→ `SMOKE|tunnel|SKIPPED|TUNNEL_UNAVAILABLE`，exit 3 |
 | named tunnel 实网 | ⚠️ 未执行 | 需 Cloudflare 账号 + 域名（浏览器授权），本环境无凭据 |
-| 真 relay 经隧道 | ⏳ t6 完成后由 t13 执行（§7.3） | 在 TEST_REPORT 单列 |
+| 真 relay 经隧道 | ⚠️ 未执行 | quick tunnel 第 4 次仍 `status 429`；named tunnel 无凭据；步骤见 §7.3，等价链路由 `tests/e2e` 覆盖 |
+| relay 一键启动 / 演示脚本 | ✅ | `scripts/start-relay.ps1 -Background -DebugBuild` → `/healthz` 200；`scripts/demo.ps1 -WithPcAgent -NoBrowser -DebugBuild` → relay + PC Agent + 配对码，`-Stop` 干净退出 |
+| `scripts/verify.ps1` 全量验证 | ✅ | rd-protocol 13、relay 29、pc lib 48、web 单测、iOS static 15/15、Android static 15/15、e2e 21 PASS / 0 FAIL / 1 SKIP（共 22），日志 `data/verify-run.log` |
+| `docker compose config` | ✅ | `docker-compose.yml` 语法与变量展开校验通过；本机 Docker daemon 未运行，镜像构建由 CI `docker` job 覆盖 |
 | 本机 8787 端口 | 被无关服务 `q-dash-server` 占用 | 因此冒烟用 `-Port 8788`；默认已改 27183 |
 
-## 10. 待 t13 补全
+## 10. 一键启动、容器、反代与 CI（t13）
 
-- relay 的真实一键启动命令（Rust 二进制 / `cargo run`）、`docker-compose.yml`。
-- 自托管反代（Caddyfile / Nginx server 块含 WS Upgrade 头）示例。
-- CI（`.github/workflows/ci.yml`）与 `docs/GITHUB.md`、`docs/ROADMAP.md` 的 MVP 里程碑勾选。
-- 本文件 §7.3 的真 relay 隧道冒烟结果。
+### 10.1 本机一键启动
+
+```powershell
+# 前台/后台启动 relay（默认 127.0.0.1:27183，release；-DebugBuild 用 debug 二进制）
+pwsh -File scripts/start-relay.ps1 -Background
+pwsh -File scripts/start-relay.ps1 -Background -DebugBuild -PublicUrl https://relay.example.com
+# 停止（按 data/relay.pid）
+pwsh -File scripts/start-relay.ps1 -Stop
+
+# 一键演示：relay +（可选）PC Agent + 6 位配对码 + 打开 PWA
+pwsh -File scripts/demo.ps1 -WithPcAgent
+pwsh -File scripts/demo.ps1 -Stop
+```
+
+- 脚本参数：`start-relay.ps1 [-Port 27183] [-Bind 127.0.0.1] [-PublicUrl URL] [-EnvFile path] [-DebugBuild] [-NoBuild] [-ForceBuild] [-Background] [-Stop]`；`.env` 查找顺序 `-EnvFile` > `relay/.env` > `deploy/cloudflared/.env`，已存在的进程环境变量优先。
+- 默认值：`RELAY_BIND=127.0.0.1`、`RELAY_PORT=27183`、`RELAY_STATIC_DIR=<repo>\clients\web`、`RELAY_DB_PATH=<repo>\data\relay.db`、`RELAY_PUBLIC_URL=http://<bind>:<port>`。
+- 后台运行写 `data/relay.pid`、`data/relay.log`、`data/relay.err.log`；`demo.ps1` 额外写 `data/pc-agent.pid`。这些文件与 `data/` 均不入库。
+- bash 版本：`scripts/start-relay.sh`、`scripts/verify.sh`（同参数；`sh -n` 通过，本机无 bash 未实跑）。
+
+### 10.2 自托管反代（TLS 终止，WebSocket 升级）
+
+relay 监听 `127.0.0.1:27183`，由反代对外提供 HTTPS/WSS：
+
+```env
+RELAY_BIND=127.0.0.1
+RELAY_PORT=27183
+RELAY_TRUST_PROXY=1
+RELAY_PUBLIC_URL=https://relay.example.com
+```
+
+**Caddy**（自动 HTTPS；`flush_interval -1` 关闭响应缓冲，保证帧实时转发）：
+
+```caddyfile
+relay.example.com {
+    encode zstd gzip
+    reverse_proxy 127.0.0.1:27183 {
+        flush_interval -1
+    }
+}
+```
+
+**Nginx**（需显式转发 Upgrade/Connection，关闭 `/ws` 的缓冲与读写超时）：
+
+```nginx
+map $http_upgrade $connection_upgrade { default upgrade; '' close; }
+server {
+    listen 443 ssl http2;
+    server_name relay.example.com;
+    ssl_certificate     /etc/letsencrypt/live/relay.example.com/fullchain.pem;
+    ssl_certificate_key /etc/letsencrypt/live/relay.example.com/privkey.pem;
+
+    location /ws {
+        proxy_pass http://127.0.0.1:27183;
+        proxy_http_version 1.1;
+        proxy_set_header Upgrade $http_upgrade;
+        proxy_set_header Connection $connection_upgrade;
+        proxy_set_header Host $host;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto https;
+        proxy_read_timeout 3600s;
+        proxy_send_timeout 3600s;
+        proxy_buffering off;
+    }
+    location / {
+        proxy_pass http://127.0.0.1:27183;
+        proxy_http_version 1.1;
+        proxy_set_header Host $host;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto https;
+    }
+}
+```
+
+### 10.3 Docker 与 docker-compose
+
+```powershell
+docker compose config -q          # 校验（本机已通过）
+docker compose up --build -d      # 构建并后台启动；镜像基于 deploy/docker/relay.Dockerfile（多阶段：rust:1-bookworm 构建 → debian:bookworm-slim 运行）
+docker compose logs -f relay
+curl.exe http://127.0.0.1:27183/healthz
+docker compose down
+```
+
+- 镜像内：relay 监听 `0.0.0.0:27183`，静态文件在 `/app/web`（即 `clients/web/`），数据卷 `rd-relay-data:/data`，非 root 用户（uid 10001），带 `HEALTHCHECK`。
+- 宿主只发布 `127.0.0.1:27183:27183`；需要公网时由宿主上的 cloudflared（§7）或 §10.2 的反代接入。
+- `RELAY_PUBLIC_URL` 等变量通过环境或根目录 `.env` 传入（`docker compose` 自动读取；`.env` 不入库）。
+- 本机 Docker daemon 未运行，**镜像构建未在本机实测**；CI 的 `docker` job 做 `compose config` + `docker build` + 容器启动健康检查。
+
+### 10.4 端口与防火墙
+
+| 场景 | 入站端口 | 说明 |
+|---|---|---|
+| 本机开发 / 演示 | 无 | 只监听 `127.0.0.1:27183` |
+| 自托管反代（同机） | TCP 443（+80 用于 ACME） | relay 仍只听 loopback；Windows 防火墙仅放行 443 |
+| 局域网直连（无 TLS） | TCP 27183（专用网络） | 仅受信网络使用；`RELAY_BIND=0.0.0.0` 且 `RELAY_PUBLIC_URL=http://<lan-ip>:27183`；不要暴露到公网 |
+| Cloudflare Tunnel | 无 | cloudflared 出站连接，无需开端口 |
+
+### 10.5 一键验证与 CI
+
+```powershell
+pwsh -File scripts/verify.ps1        # 参数：-SkipE2E -SkipPc -SkipCargo
+```
+
+依次执行：rd-protocol 单测 → relay 单测 → PC Agent 单测（Windows）→ PWA 单测 → iOS 静态检查 → Android 静态检查 → relay debug 构建 → `tests/e2e`。2026-12-23 本机结果：**全过**（13 / 29 / 48 / web / 15/15 / 15/15 / build / 21 PASS·0 FAIL·1 SKIP），日志 `data/verify-run.log`。
+
+CI 见 `.github/workflows/ci.yml`（4 个 job：`rust`、`node`、`pc-agent`、`docker`），与本地命令的对应关系与 Secrets 规则见 `docs/GITHUB.md`。
