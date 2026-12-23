@@ -192,3 +192,4 @@
 | 日期 | 版本 | 修订 |
 |---|---|---|
 | 2026-12-23 | 1.0 | 初版冻结：Rust（relay/PC/共享协议）+ Kotlin（Android）+ PWA/WKWebView（iOS 控制端）；门禁 G1–G6 与回退方案 |
+| 2026-12-23 | 1.1 | t15：默认端口 8787→**27183**（用户新规；`RELAY_PORT` 可覆盖）；公网接入决策见 [ADR-002](ADR-002-public-access-cloudflare-tunnel.md)（Cloudflare Tunnel，不改技术栈）；后续 ADR 编号顺延（ADR-003 P2P、ADR-004 E2E、ADR-005 文件/剪贴板/音频、ADR-006 iOS 原生控制器） |

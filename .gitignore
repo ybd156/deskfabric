@@ -58,3 +58,10 @@ logs/
 # Spike 探针输出（本地产物）
 experiments/*/out/
 experiments/android/out/
+
+# Cloudflare Tunnel 运行时（pid/日志/临时 URL，不提交）
+deploy/cloudflared/run/
+
+# 构建临时产物（本地）
+build-tmp/
+build-*.log

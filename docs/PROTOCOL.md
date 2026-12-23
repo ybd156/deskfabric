@@ -31,7 +31,7 @@
 
 | 项 | 值 |
 |---|---|
-| 默认本地地址 | `http://127.0.0.1:8787`（WSS 部署见 SECURITY §4；端口由 `RELAY_PORT` 配置） |
+| 默认本地地址 | `http://127.0.0.1:27183`（WSS 部署见 SECURITY §4；端口由 `RELAY_PORT` 配置） |
 | 静态资源 | `GET /`、`/assets/*` → `clients/web/` 下的 PWA（relay 托管） |
 | 健康检查 | `GET /healthz`（见 §4.1） |
 | REST 前缀 | `/api/v1/`，`Content-Type: application/json`，错误体见 §2.4 |

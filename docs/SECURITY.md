@@ -80,11 +80,11 @@
 | 场景 | 允许 | 说明 |
 |---|---|---|
 | 本机开发/回环 | `http://127.0.0.1` / `ws://127.0.0.1` / `ws://localhost` | 仅限 loopback |
-| 局域网演示（PC/Android 浏览器） | 可暂用 `http://<LAN-IP>:8787` | 明文可见，仅限受信实验网；README/DEPLOY 标注风险 |
-| iOS WKWebView / 公网 / 跨网 | **必须** `https://` + `wss://` | ATS 默认拦截非 localhost 的 `ws://`；生产用 Caddy/Nginx TLS 反代（DEPLOY 提供示例） |
+| 局域网演示（PC/Android 浏览器） | 可暂用 `http://<LAN-IP>:27183` | 明文可见，仅限受信实验网；README/DEPLOY 标注风险 |
+| iOS WKWebView / 公网 / 跨网 | **必须** `https://` + `wss://` | ATS 默认拦截非 localhost 的 `ws://`；MVP 默认用 **Cloudflare Tunnel**（§4.5、ADR-002），备选 Caddy/Nginx TLS 反代（DEPLOY §1/§10） |
 
 ### 4.2 TLS 终止
-- relay 自身不实现证书管理；由反代（Caddy 自动证书 / Nginx certbot）终止 TLS → 反代到 `127.0.0.1:8787`。TLS ≥ 1.2（推荐 1.3）。
+- relay 自身不实现证书管理；由反代（Caddy 自动证书 / Nginx certbot）或 Cloudflare 边缘（§4.5）终止 TLS → 回源/隧道到 `127.0.0.1:27183`。TLS ≥ 1.2（推荐 1.3；Cloudflare 侧 SSL/TLS 模式用 Full (strict)）。
 - 反代需转发 WebSocket Upgrade（`/ws`）与 `X-Forwarded-For`（relay 用于限流/审计时取可信代理头，需配置 `RELAY_TRUST_PROXY=1` 才信任）。
 - 生产安全响应头（由 relay 或反代设置）：`Strict-Transport-Security`、`X-Content-Type-Options: nosniff`、`Referrer-Policy: no-referrer`、`Content-Security-Policy`（§9.3）、`Permissions-Policy`（关闭不需要的能力）。
 
@@ -97,6 +97,17 @@
 - 非浏览器客户端（无 `Origin` 头，如 PC Agent / Android OkHttp）不受 Origin 限制，但必须持有效 token。
 - `POST /pairing/claim` 无鉴权但受 IP 限流 + 配对码尝试限制；响应体不含任何 host token。
 - 不使用 Cookie 鉴权 → 天然免疫 CSRF；CORS：`/api/v1/*` 默认不返回 `Access-Control-Allow-Origin`（PWA 同源访问）。
+
+### 4.5 公网接入：Cloudflare Tunnel（ADR-002）
+
+- **形态**：`cloudflared` 反向隧道（出站 QUIC/UDP 7844，受阻走 HTTP/2 TCP 7844），**不是 P2P**；Cloudflare 边缘把 `https://<tunnel-host>` 的请求（PWA、`/api/v1`、`/healthz`、`/ws`）转到 `http://127.0.0.1:27183`。同一域名同源，Origin 校验/CORS 规则不变。
+- **relay 绑定**：`RELAY_BIND=127.0.0.1`（默认）、`RELAY_PORT=27183`（默认）；入站面只有 cloudflared；无 admin 路由；cloudflared metrics（可选）只绑 `127.0.0.1:20241`。
+- **代理头**：仅当 `RELAY_BIND=127.0.0.1` 且 `RELAY_TRUST_PROXY=1` 时，relay 才把 `X-Forwarded-For` 首跳（Cloudflare 边缘写入的客户端 IP）当作限流/审计 IP；**relay 暴露 `0.0.0.0` 时禁止开启**（可伪造头绕过 IP 限流）。`Origin` 以 `RELAY_PUBLIC_URL`（= `https://<tunnel-host>`）或「Origin 主机 == 请求 Host」为准（防 quick tunnel URL 变化时全断）。
+- **可信边界变化**：TLS 终止在 Cloudflare 边缘；`Cloudflare 边缘 → cloudflared → relay` 为回环明文，relay 仍见明文帧与输入（MVP 无 E2E）。信任链 = 客户端 ↔ Cloudflare 边缘 ↔ 本机 relay；不信任第三方边缘时改用自托管反代或等 ADR-004 E2E。
+- **Cloudflare Access**：默认**不启用**（会拦截只带设备 token 的 `/ws`、`/api/v1`）；若启用须整体保护 hostname 并给 Agent 配 Access service token（当前 Agent 未实现，DEPLOY §6.4）。
+- **会话存活**：Cloudflare 边缘会清理长时间空闲的 WS（公开资料约 100 s，待实测）；协议心跳 15 s / 超时 30 s 必须保持开启。
+- **证书/凭据**：named tunnel 的 `~/.cloudflared/*.json` 与 `cert.pem`、`RELAY_ENROLL_SECRET`、`RELAY_*` 密钥只在本机/部署机，不入库；`deploy/cloudflared/config.yml` 只含占位符；`deploy/cloudflared/run/`（PID/日志/URL）gitignore。
+- **已知边界**：quick tunnel（`trycloudflare.com`）URL 随机、无 SLA、可能被限流 429（本机实测），只用于演示/冒烟；正式演示用 named tunnel。
 
 ---
 
@@ -232,7 +243,8 @@ relay 在每个入站消息上按 `(role, 连接身份, session 表中该 sessio
 | S-17 | 浏览器跨源：非白名单 Origin 的 WS 升级与 claim | 403 拒绝 |
 | S-18 | root 白名单静态审查：无 `sh -c` 拼接、无白名单外命令、参数词法校验、超时、连续失败回退 | 代码审查 PASS |
 | S-19 | PWA CSP 头存在；无 `innerHTML` 外部数据；SW 不缓存 `/api`、`/ws` | 代码审查 + 响应头检查 PASS |
-| S-20 | 仓库卫生：`git status` / 提交树不含 `.agent-teams/`、`.env`、`target/`、`*.apk`、`data/`、`*.db`、token 模式 | PASS |
+| S-20 | 仓库卫生：`git status` / 提交树不含 `.agent-teams/`、`.env`、`target/`、`*.apk`、`data/`、`*.db`、`deploy/cloudflared/run/`、`~/.cloudflared` 凭据、token 模式 | PASS |
+| S-21 | 公网接入（ADR-002）：`RELAY_BIND` 默认 `127.0.0.1`；`RELAY_TRUST_PROXY=1` 只在回环绑定时使用且限流按 XFF 首跳生效；`RELAY_PUBLIC_URL=https://<tunnel-host>` 后 Origin 白名单仍拒非白名单源（403）；`config.yml` 无真实凭据、兜底 404；`run/` 未入库 | 配置/代码审查 + 隧道冒烟（DEPLOY §7.3）PASS；无账号环境记 `TUNNEL_UNAVAILABLE` |
 
 ---
 
@@ -240,8 +252,9 @@ relay 在每个入站消息上按 `(role, 连接身份, session 表中该 sessio
 
 | 限制 | 影响 | 后续 |
 |---|---|---|
-| MVP **无端到端加密**：relay 可见明文帧与输入 | 需信任 relay 运营者；公网部署需自持/可信 relay + TLS | ROADMAP：ADR-003 E2E（噪声协议/X25519 + 帧加密），relay 只做密文路由 |
-| 6 位码 + 300 s TTL 仅适合受信网络 | 公网暴露面需额外接入控制（VPN/反代 IP 白名单） | DEPLOY 建议；后续可加 relay 侧接入码/SSO |
+| MVP **无端到端加密**：relay 可见明文帧与输入；默认公网接入（Cloudflare Tunnel）下 **Cloudflare 边缘也能看到明文**（TLS 在边缘终止） | 需信任 relay 运营者与 Cloudflare 边缘；敏感部署用自托管 TLS 反代 | ROADMAP：ADR-004 E2E（噪声协议/X25519 + 帧加密），relay 只做密文路由；ADR-002 §5 |
+| 6 位码 + 300 s TTL 仅适合受信网络 | 公网暴露面需额外接入控制（VPN/反代 IP 白名单/Cloudflare Access/WAF 限流） | DEPLOY §6；后续可加 relay 侧接入码/SSO |
+| quick tunnel（trycloudflare.com）无 SLA、URL 随机、可能 429 | 只适合演示与冒烟 | 正式演示用 named tunnel（DEPLOY §5.2） |
 | 浏览器 PWA token 在 `localStorage`（XSS 可窃取） | 依赖 CSP + 无第三方脚本 | 后续考虑 WebCrypto 包装/短时 token |
 | 无多租户/角色/配额体系 | 单操作者部署 | post-MVP |
 | root 后端依赖设备已 root 与用户授权 | 安全边界靠白名单 + 用户同意 | 保持最小白名单；审计 |

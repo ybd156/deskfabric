@@ -1,0 +1,237 @@
+# 部署与公网接入（DEPLOY）
+
+> 状态：**v1（t15，2026-12-23）**——公网接入（Cloudflare Tunnel）已冻结；relay 的一键启动、Docker 与 CI 步骤由整合任务 t13 在本文件后续小节补全（见 §10）。
+> 配套配置与脚本：`deploy/cloudflared/`。决策记录：[ADR-002](ADR-002-public-access-cloudflare-tunnel.md)。
+
+## 1. 部署形态总览
+
+| 形态 | 谁在用 | relay 监听 | 入口 | 状态 |
+|---|---|---|---|---|
+| 本机开发 | 开发/测试 | `127.0.0.1:27183` | `http://127.0.0.1:27183`（浏览器）/ `ws://127.0.0.1:27183/ws` | ✅ 允许（仅 loopback） |
+| 受信局域网演示 | PC/Android 浏览器 | `0.0.0.0:27183` | `http://<LAN-IP>:27183`（明文，`ws://`） | ⚠️ 仅受信实验网；iOS 不可用（ATS） |
+| **公网（MVP 默认）** | iOS 真机、跨网络 | **`127.0.0.1:27183`**（`RELAY_BIND=127.0.0.1`） | **Cloudflare Tunnel** → `https://<tunnel-host>`（PWA + `/api/v1` + `/ws` 同源） | ✅ 本文件 §2–§7 |
+| 公网（自托管备选） | 有公网 IP 的服务器 | `127.0.0.1:27183` | Caddy/Nginx 终止 TLS → `https://<your-domain>` | ✅ 同级备选（SECURITY §4.2） |
+| Docker | t13 | 容器内 `127.0.0.1` → 映射 | 同上任一入口 | ⏳ t13 |
+
+**端口约定（用户新规，2026-12-23）**：全仓默认端口 **27183**（原 8787）。`RELAY_PORT` 可覆盖；改端口时同步：relay 的 `RELAY_PORT`、`RELAY_PUBLIC_URL`（含端口）、`deploy/cloudflared/config.yml` 的 `service`（或脚本 `-RelayPort` / `RELAY_PORT`）。
+> 本机实测：`127.0.0.1:8787` 曾被无关本地服务占用 —— 换了默认端口后仍需确认 `27183` 空闲：`Get-NetTCPConnection -LocalPort 27183 -State Listen`（Windows）/ `ss -ltnp | grep 27183`（Linux）。
+
+## 2. Cloudflare Tunnel 一览（边界先读）
+
+- **cloudflared 是反向隧道，不是 P2P**：本机 cloudflared 主动出站连 Cloudflare 边缘（默认 QUIC/UDP 7844；被拦时 `--protocol http2` 走 TCP 7844），边缘把 `https://<hostname>` 的请求经隧道转到 `http://127.0.0.1:27183`。**没有公网 IP、没有端口映射、没有入站端口**。
+- 流量路径：`controller → Cloudflare 边缘 → cloudflared → relay → cloudflared → Cloudflare 边缘 → host`。relay 仍然是唯一的数据面，**TLS 只在 Cloudflare 边缘终止，relay 看到明文 HTTP/WS 与明文帧**（MVP 无端到端加密，见 SECURITY §4.5/§11）。
+- 真正的 P2P（WebRTC ICE/STUN/TURN）不在 MVP（ADR-002 §2、ROADMAP M5）；CGNAT / 对称 NAT 下仍走 relay。
+- 托管内容：PWA 静态（`/`）、REST（`/api/v1/*`）、健康检查（`/healthz`）、WebSocket（`/ws`）—— 全部同源，一域名搞定，无 CORS。
+- **不暴露管理面**：relay 没有 admin 路由；SQLite 在本地 `data/`；cloudflared 的 metrics（可选）只绑 `127.0.0.1:20241`。
+
+## 3. 安装 cloudflared（一次性）
+
+| 平台 | 命令 | 校验 |
+|---|---|---|
+| Windows（本机已验证） | `winget install --id Cloudflare.cloudflared` 或直接下载官方 release：`https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-windows-amd64.exe` 放到 `%LOCALAPPDATA%\cloudflared\cloudflared.exe`（本机实际路径） | `cloudflared --version` → 本机为 `2026.12.2 (built 2026-12-17T05:15 UTC)` |
+| Windows（choco） | `choco install cloudflared` | 同上 |
+| Linux（Debian/Ubuntu） | 按 Cloudflare 官方 apt 仓库（`pkg.cloudflare.com`）安装，或下载 `cloudflared-linux-amd64` 放 `/usr/local/bin/cloudflared` 并 `chmod +x` | `cloudflared --version` |
+| Linux（二进制） | `curl -L -o /usr/local/bin/cloudflared https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64 && chmod +x /usr/local/bin/cloudflared` | 同上 |
+| macOS | `brew install cloudflared` | 同上 |
+
+脚本查找顺序：`CF_CLOUDFLARED` 环境变量 → `PATH` 中的 `cloudflared` → `%LOCALAPPDATA%\cloudflared\cloudflared.exe` / `%ProgramFiles%\cloudflared\cloudflared.exe`（Windows）或 `/usr/local/bin/cloudflared`（Linux/macOS）。
+
+## 4. 启动 relay（回环 + 公网 URL）
+
+```powershell
+# Windows / PowerShell（relay 二进制或 cargo run 均在 relay/ 目录产物；t13 补一键命令）
+$env:RELAY_BIND        = '127.0.0.1'                       # 只监听回环
+$env:RELAY_PORT        = '27183'                           # 默认即 27183
+$env:RELAY_PUBLIC_URL  = 'https://relay.example.com'       # = 浏览器/客户端看到的公网 URL（无尾斜杠）
+$env:RELAY_TRUST_PROXY = '1'                               # 仅因上面绑定回环才可信
+$env:RELAY_STATIC_DIR  = 'clients/web'                     # PWA 托管（默认自动探测 clients/web）
+$env:RELAY_DB_PATH     = './data/relay.db'
+# $env:RELAY_ENROLL_SECRET = '<长随机串>'                    # 可选：register 需带 X-Enroll-Secret
+```
+
+```bash
+# Linux / macOS
+export RELAY_BIND=127.0.0.1 RELAY_PORT=27183 \
+       RELAY_PUBLIC_URL=https://relay.example.com RELAY_TRUST_PROXY=1
+```
+
+| 变量 | 默认（按用户新规） | 说明 |
+|---|---|---|
+| `RELAY_BIND` | `127.0.0.1` | **公网部署必须回环**；`0.0.0.0` 仅受信局域网且必须 `RELAY_TRUST_PROXY=0` |
+| `RELAY_PORT` | `27183` | 端口；改端口同步 PUBLIC_URL 与 tunnel `service` |
+| `RELAY_PUBLIC_URL` | `http://127.0.0.1:27183` | 公网部署填 `https://<tunnel-host>`；Origin 校验真源 |
+| `RELAY_TRUST_PROXY` | `0` | 反代/隧道后设 `1`（读 `X-Forwarded-For` 首跳作为客户端 IP） |
+| `RELAY_ALLOWED_ORIGINS` | 空 | 额外允许的浏览器 Origin（逗号分隔，默认仅 PUBLIC_URL/同 Host） |
+| `RELAY_ENROLL_SECRET` | 空 | 非空时 `POST /api/v1/devices/register` 需 `X-Enroll-Secret` |
+| 其余（尺寸/帧/限流/审计） | 见 ARCHITECTURE §8.2 | 协议常量，不建议改 |
+
+`deploy/cloudflared/relay.env.example` 是可复制的占位版本（不含真实密钥，`.env` 已 gitignore）。
+
+## 5. 启动 tunnel
+
+### 5.1 quick tunnel（免账号，演示 / 冒烟）
+
+```powershell
+# Windows：启动 cloudflared 并等 trycloudflare URL（写入 deploy/cloudflared/run/quick-url.txt）
+deploy\cloudflared\start-tunnel.ps1 -Mode quick -RelayPort 27183
+# 输出形如 PUBLIC_URL=https://<随机>.trycloudflare.com —— 拿它设 RELAY_PUBLIC_URL 后启动 relay
+deploy\cloudflared\stop-tunnel.ps1
+```
+
+```bash
+# Linux / macOS
+deploy/cloudflared/start-tunnel.sh quick 27183 2>/dev/null || true   # 说明见脚本头
+./deploy/cloudflared/stop-tunnel.sh
+```
+
+等价的手工命令：`cloudflared tunnel --url http://127.0.0.1:27183 --no-autoupdate`。
+> quick tunnel 无 SLA、URL 每次变化、共享出口 IP 可能 429（本机实测见 §9）。只用于演示/冒烟；正式演示用 named。
+
+### 5.2 named tunnel（稳定域名，需 Cloudflare 账号 + 域名）
+
+```bash
+# 一次性 setup（凭据只落在 ~/.cloudflared/，不入库）
+cloudflared tunnel login                       # 浏览器授权该域名
+cloudflared tunnel create rd-relay             # 产出 tunnel ID + ~/.cloudflared/<id>.json
+cloudflared tunnel route dns rd-relay relay.example.com
+# 把 tunnel ID 与 credentials-file 写进 deploy/cloudflared/config.yml（占位符 REPLACE_WITH_*）
+cloudflared --config deploy/cloudflared/config.yml tunnel ingress validate   # 期望 OK
+```
+
+```powershell
+deploy\cloudflared\start-tunnel.ps1 -Mode named -TunnelName rd-relay
+deploy\cloudflared\stop-tunnel.ps1
+```
+```bash
+deploy/cloudflared/start-tunnel.sh named rd-relay
+deploy/cloudflared/stop-tunnel.sh
+```
+
+`deploy/cloudflared/config.yml` 要点（已校验，§9）：
+- `ingress[0].hostname = relay.example.com` → `service: http://127.0.0.1:27183`（WebSocket `/ws` 自动按 `http://` 源代理，无需单独规则）；`ingress[-1]` 兜底 `http_status:404`（其它 hostname 在边缘直接拒绝）。
+- `originRequest`: `connectTimeout: 5s`、`noHappyEyeballs: true`、`tcpKeepAlive: 30s`、`keepAliveTimeout: 90s`、`keepAliveConnections: 100`。
+- `protocol: http2`（可选）：出站 UDP 7844 被拦时启用（走 TCP 7844）。
+- `credentials-file` / `tunnel` 用占位符；真实值只在部署机本地文件里。
+- 可选 `metrics: 127.0.0.1:20241`（只绑回环）。
+
+### 5.3 文件清单与运行期产物
+
+| 路径 | 作用 |
+|---|---|
+| `deploy/cloudflared/config.yml` | named tunnel 的 ingress 配置（占位符） |
+| `deploy/cloudflared/relay.env.example` | relay + tunnel 环境变量占位（复制为 `.env` 使用） |
+| `deploy/cloudflared/start-tunnel.ps1` / `stop-tunnel.ps1` | Windows 启停（PID 文件 `run/tunnel.pid`，日志 `run/tunnel*.log`） |
+| `deploy/cloudflared/start-tunnel.sh` / `stop-tunnel.sh` | Linux/macOS 启停（同上） |
+| `deploy/cloudflared/smoke/` | 冒烟：`origin_stub.py`（零依赖 HTTP+WS 回显源站）、`ws_echo_client.mjs`（Node ≥22 内置 WebSocket）、`smoke.ps1` |
+| `deploy/cloudflared/run/` | **运行时产物**：PID、日志、`quick-url.txt`、`smoke-results.txt` —— 已 gitignore，不提交 |
+
+## 6. 安全与运维
+
+### 6.1 信任边界与明文
+- TLS 终止在 **Cloudflare 边缘**；`Cloudflare 边缘 → cloudflared → relay` 为回环上的明文 `http/ws`；relay 仍能看到明文控制消息、输入与 JPEG 帧（MVP 无 E2E）。新增信任方 = Cloudflare 边缘（SECURITY §4.5、§11）。
+- 需要「不信任第三方边缘」时：改用自托管 Caddy/Nginx（§1 备选）或等 ADR-004 E2E。
+- 安全响应头（HSTS/CSP/nosniff 等）由 relay 设置；Cloudflare 的 SSL/TLS 模式应为 **Full (strict)**（或经 tunnel 的默认模式），不要设成 Flexible。
+
+### 6.2 不暴露管理面
+- relay 无 admin 路由；`/healthz` 仅返回 `{status:"ok",...}`；SQLite 在本地；日志不写 token/配对码/输入文本。
+- cloudflared metrics（若启用）只绑 `127.0.0.1:20241`；不要 `--metrics 0.0.0.0:...`。
+- 不要把 `data/`、`.env`、`~/.cloudflared/*.json` 提交或打包进镜像。
+
+### 6.3 代理头与 relay 信任
+| 头 | Cloudflare 是否提供 | relay 用法 |
+|---|---|---|
+| `CF-Connecting-IP` | 是（真实客户端 IP） | 当前不直接读取；保留为后续审计字段 |
+| `X-Forwarded-For` | 是（边缘写入客户端 IP；客户端自带的会被边缘处理） | `RELAY_TRUST_PROXY=1` 时取**首跳**作为限流/审计 IP（`relay/src/http.rs` `resolve_client_ip`） |
+| `X-Forwarded-Proto` | 是（`https`） | 仅作信息；relay 不做基于 scheme 的重定向 |
+| `Host` | 保留为 `relay.example.com` | `origin_allowed` 以 `RELAY_PUBLIC_URL` 或「Origin 主机 == Host」为准 |
+
+> 规则：**`RELAY_TRUST_PROXY=1` 只在 `RELAY_BIND=127.0.0.1` 时使用**；若 relay 直接暴露 `0.0.0.0`，任何客户端都能伪造 `X-Forwarded-For` 绕过 IP 限流。
+
+### 6.4 Cloudflare Access（可选，默认关闭）
+- 默认**不启用**：`/ws` 与 `/api/v1/*` 由 relay 的 token/配对鉴权保护；Access 会拦截没有 Access cookie/JWT 的请求，host/PC/Android Agent 的 WSS/REST 只带设备 token，会被挡。
+- 如要启用：对整个 hostname 加 Access 策略，并给每个 Agent 配 **Access service token**（`CF-Access-Client-Id` / `CF-Access-Client-Secret` 头），PWA 走浏览器登录（cookie）；**注意 M2 阶段 Agent 尚未实现这两个头**，启用前需先实现/确认。
+- 可只在边缘对 `/`（PWA 静态）加 WAF 规则/地区限制，不要只保护 `/ws` 而漏 REST。
+
+### 6.5 Origin / CORS
+- 浏览器 WS 升级与 `POST /api/v1/pairing/claim` 校验 `Origin`：必须等于 `RELAY_PUBLIC_URL` 的源（或 `RELAY_ALLOWED_ORIGINS`），否则 403（relay 已实现，SECURITY §4.4）。`RELAY_PUBLIC_URL` 写错（例如还写着 `http://127.0.0.1:27183`）且 Host 不匹配时，PWA 的 WS 会 403。
+- 同源部署 → `/api/v1/*` 不返回 `Access-Control-Allow-Origin`；不要为了跨域再开 `*`。CORS 预检（OPTIONS）由 relay 的 404/无 CORS 头自然拒绝 cross-origin 调用。
+- Cloudflare 的「Always Use HTTPS」可开；「Automatic HTTPS Rewrites」可开；不要加会改写 `/ws` 响应头的 Transform Rule。
+
+### 6.6 WebSocket：超时、心跳、消息大小
+- 协议心跳：client 每 15 s 发 `ping`，30 s 无入站 → relay close 4012（PROTOCOL §9）。Cloudflare 边缘会清理长时间空闲的 WS 连接（公开资料约 100 s，待实网复测）→ **保持心跳，不要为省流量关闭**；断线由客户端自动重连并在 relay 侧清理会话。
+- 单帧大小：二进制帧 ≤ **512 KiB**（`MAX_FRAME_BYTES`，PROTOCOL §7）；控制消息 ≤ 64 KiB；WS 单消息硬上限 1 MiB（超 → 1009）。这些都在 relay 端校验，tunnel 不改写载荷。
+- `stream.configure` 默认 12 fps / 长边 960（PROTOCOL §8）；公网带宽有限时由控制器降档即可，无需改隧道。
+- cloudflared 的 `keepAliveTimeout: 90s` 只作用于回源的空闲 HTTP 连接，不影响已升级的 WS。
+
+### 6.7 限流
+- relay 侧：注册 5/min、claim 10/min、配对码 5 次错即作废、生成码 5 s 间隔 / 10 次每小时、input 60/s（burst 120）、`stream.configure` 5/s、`mode.set` 2 s 间隔（PROTOCOL §12）。`RELAY_TRUST_PROXY=1` 后按真实客户端 IP（XFF 首跳）计。
+- Cloudflare 侧（可选）：Security → WAF → Rate limiting rules 可对 `/api/v1/pairing/claim` 加一道，但阈值要宽于 relay（例如 30/min），避免与 relay 限流叠加误杀；不要对 `/ws` 做请求数限流（会断长连接）。
+- 大量 429：先看是 relay 还是 trycloudflare 的（`quick tunnel provisioning failed with status 429` 是后者，仅影响建隧道）。
+
+### 6.8 日志与隐私
+- cloudflared 日志只记录请求元数据（URL 路径/状态）；`/ws` 升级后无 URL 参数，token 只在 `hello` 帧内（PROTOCOL §3）→ 不进访问日志。
+- 仍需按 SECURITY §8/§9 抽检日志：无 token、配对码、输入文本明文。
+
+## 7. 验证（可复现步骤）
+
+### 7.1 静态校验（无需账号）
+```powershell
+cloudflared --version
+cloudflared --config deploy/cloudflared/config.yml tunnel ingress validate      # 期望 OK
+cloudflared --config deploy/cloudflared/config.yml tunnel ingress rule https://relay.example.com/ws   # 期望 Matched rule #0 → http://127.0.0.1:27183
+cloudflared --config deploy/cloudflared/config.yml tunnel ingress rule https://other.example.com/      # 期望 http_status:404
+```
+
+### 7.2 冒烟脚本（源站 stub → quick tunnel → HTTPS → WSS）
+```powershell
+pwsh -NoProfile -File deploy/cloudflared/smoke/smoke.ps1 -Port 27183
+# 端口被占时换空闲端口：-Port 27184
+```
+输出 `SMOKE|<项>|PASS|FAIL|SKIPPED|<证据>`；结果同时写 `deploy/cloudflared/run/smoke-results.txt`。
+- exit 0 = 回环基线 + 公网隧道全通过；
+- exit 3 = 回环基线通过、`TUNNEL_UNAVAILABLE`（未装 cloudflared、或 trycloudflare 429/被拦）；
+- exit 1 = 真的失败。
+
+### 7.3 t6 relay 完成后的本机隧道冒烟（t13 执行并记入 TEST_REPORT）
+1. 启动 relay：`RELAY_BIND=127.0.0.1 RELAY_PORT=27183 RELAY_TRUST_PROXY=1 RELAY_PUBLIC_URL=<tunnel-url>`。
+2. `deploy\cloudflared\start-tunnel.ps1 -Mode quick`（或 named）→ 拿 `PUBLIC_URL`。
+3. `GET https://<tunnel-url>/healthz` → 200 `{"status":"ok",...}`；`GET https://<tunnel-url>/` 返回 PWA `index.html`。
+4. 用 `deploy/cloudflared/smoke/ws_echo_client.mjs` 的同类脚本或 QA 的 WS 客户端连 `wss://<tunnel-url>/ws`：hello → 配对 → 会话 → 双向帧（512 KiB 边界、64 KiB 控制消息、输入）。
+5. 负向：带不在白名单的 `Origin` 头做 WS 升级 → 403；`pairing/claim` 超频 → 429（验证 XFF 取到真实 IP，而非 127.0.0.1）。
+6. 记录：延迟（{本地直连, 经隧道} 的帧 RTT 中位数）、丢帧、重连次数、WS 空闲断开时间（确认 ≥ 心跳间隔的若干倍）。
+
+### 7.4 iOS 真机
+- `RELAY_PUBLIC_URL` 用 `https://<tunnel-host>`（ATS 要求）；iOS 壳内 WKWebView 直接打开该 URL；无需自签证书。
+
+## 8. 故障排查
+
+| 现象 | 原因 | 处置 |
+|---|---|---|
+| `quick tunnel provisioning failed with status 429` | trycloudflare 对该出口 IP 限流 | 稍后重试；换网络（手机热点）；或改用 named tunnel |
+| cloudflared 起不来、日志 `failed to dial to edge with quic` | 出站 UDP 7844 被拦 | `--protocol http2`（或 config `protocol: http2`），走 TCP 7844 |
+| 浏览器打开 `https://<host>` 显示 Cloudflare 1033/502 | 隧道不在线，或 relay 未监听 127.0.0.1:27183 | `Get-Process cloudflared`、`run/tunnel*.log`；确认 relay 的 `RELAY_PORT` 与 config `service` 一致 |
+| PWA 的 WS 升级 403 | `RELAY_PUBLIC_URL` 不是 `https://<host>` 且 Origin 主机 ≠ Host | 设 `RELAY_PUBLIC_URL=https://<host>`（named 时固定，别写 `http://127.0.0.1:27183`） |
+| 请求全是 429 且日志里 IP 是 127.0.0.1 | `RELAY_TRUST_PROXY` 未开 | 设 `RELAY_TRUST_PROXY=1`（仅回环绑定时） |
+| `RELAY_PORT` 改了但隧道 502 | config.yml `service` / 脚本 `-RelayPort` 未同步 | 三处一致：relay 的 `RELAY_PORT`、public URL 端口、tunnel 目标 |
+| 端口占用（本机 8787 曾有无关服务） | 默认端口被占 | `RELAY_PORT=27184` + 同步 PUBLIC_URL/隧道目标（见 §1） |
+| 域名访问 404（`http_status:404`） | 访问的 hostname 不在 ingress 规则里 | 用 config.yml 里的 `hostname`，或补规则并重新 `ingress validate` |
+| iOS 打不开（ATS） | 用了 `http://` 或自签 | 必须 `https://` + 公网受信证书（Tunnel 或 Let's Encrypt） |
+
+## 9. 当前环境验证记录（2026-12-23）
+
+| 项 | 结果 | 备注 |
+|---|---|---|
+| cloudflared 安装 | ✅ 2026.12.2 | `%LOCALAPPDATA%\cloudflared\cloudflared.exe` |
+| ingress `validate` / `rule` | ✅ | 见 §7.1 输出 |
+| 回环基线（stub + 512 KiB WS echo） | ✅ | `local_ws_echo PASS`（text RTT 9 ms，512 KiB RTT 55.5 ms） |
+| quick tunnel 实网 | ⚠️ 未打通 | `status 429`（trycloudflare 限流，重试 3 次同结果）→ `SMOKE|tunnel|SKIPPED|TUNNEL_UNAVAILABLE`，exit 3 |
+| named tunnel 实网 | ⚠️ 未执行 | 需 Cloudflare 账号 + 域名（浏览器授权），本环境无凭据 |
+| 真 relay 经隧道 | ⏳ t6 完成后由 t13 执行（§7.3） | 在 TEST_REPORT 单列 |
+| 本机 8787 端口 | 被无关服务 `q-dash-server` 占用 | 因此冒烟用 `-Port 8788`；默认已改 27183 |
+
+## 10. 待 t13 补全
+
+- relay 的真实一键启动命令（Rust 二进制 / `cargo run` / Python 回退）、`docker-compose.yml`。
+- 自托管反代（Caddyfile / Nginx server 块含 WS Upgrade 头）示例。
+- CI（`.github/workflows/ci.yml`）与 `docs/GITHUB.md`、`docs/ROADMAP.md` 的 MVP 里程碑勾选。
+- 本文件 §7.3 的真 relay 隧道冒烟结果。

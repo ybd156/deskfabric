@@ -1,0 +1,44 @@
+# Cloudflare named tunnel for the remote-desktop relay (see docs/ADR-002 + docs/DEPLOY.md).
+#
+# One-time setup (needs a Cloudflare account and a domain on that account):
+#   cloudflared tunnel login
+#   cloudflared tunnel create rd-relay
+#   cloudflared tunnel route dns rd-relay relay.example.com
+#   # then replace tunnel / credentials-file below with the values printed above
+#
+# Run:
+#   cloudflared tunnel --config deploy/cloudflared/config.yml run rd-relay
+#   (or: deploy/cloudflared/start-tunnel.ps1 -Mode named   |   deploy/cloudflared/start-tunnel.sh named)
+#
+# Hard rule: the relay listens on 127.0.0.1 only. This config is the only thing
+# that reaches it from the public internet; never bind the relay to 0.0.0.0 while
+# RELAY_TRUST_PROXY=1 is set (X-Forwarded-For would become spoofable).
+
+tunnel: REPLACE_WITH_TUNNEL_ID
+credentials-file: C:\Users\REPLACE_WITH_USER\.cloudflared\REPLACE_WITH_TUNNEL_ID.json
+
+# Optional: bind the cloudflared metrics/health endpoint to loopback only.
+# metrics: 127.0.0.1:20241
+
+# QUIC (default) uses outbound UDP 7844. If the network blocks UDP, switch to HTTP/2
+# (outbound TCP 7844) with `protocol: http2` or `--protocol http2` on the CLI.
+# protocol: http2
+
+ingress:
+  # The relay serves everything same-origin: PWA static files at `/`,
+  # REST under `/api/v1/*`, health at `/healthz`, and WebSocket at `/ws`.
+  # cloudflared upgrades WebSocket requests automatically for http:// origins.
+  - hostname: relay.example.com
+    service: http://127.0.0.1:27183
+    originRequest:
+      connectTimeout: 5s
+      noHappyEyeballs: true
+      # Long-lived /ws connections: keep TCP connections to the origin warm.
+      tcpKeepAlive: 30s
+      keepAliveTimeout: 90s
+      keepAliveConnections: 100
+      # Relay itself enforces Origin (RELAY_PUBLIC_URL) and token auth; the
+      # tunnel only forwards. Do not add Cloudflare Access on /ws unless the
+      # controller can present the Access cookie/JWT (see docs/DEPLOY.md §6.4).
+  # Everything not matched above (other hostnames/paths) is refused at the edge.
+  - service: http_status:404

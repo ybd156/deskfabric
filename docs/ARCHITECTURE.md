@@ -15,7 +15,7 @@
 | H1 | **iOS 仅作控制端**。第三方 App 无法被远程控制（iOS 沙箱不允许注入输入/采集其它 App） | 不提供 iOS host；iOS 端只实现 controller（PWA 在 Safari/WKWebView 内运行） |
 | H2 | **TV host 范围 = Android TV / Google TV** | Tizen（三星）、webOS（LG）等非 Android TV 平台**不纳入**，不得承诺 |
 | H3 | **PC host 范围 = Windows 10 / Windows 11** | 不支持 macOS/Linux（post-MVP） |
-| H4 | **MVP 走中继（relay）**，不支持公网 P2P 直连 | 双端 CGNAT 下纯 P2P 不可行，已在前序评估否决；WebRTC/P2P 列入 ROADMAP |
+| H4 | **MVP 走中继（relay）**，不支持公网 P2P 直连；**公网接入默认 Cloudflare Tunnel（cloudflared，反向隧道，不是 P2P）**，自托管 TLS 反代为同级备选 | 双端 CGNAT 下纯 P2P 不可行，已在前序评估否决；Tunnel 只解决 relay 可达性，relay 仍是唯一数据面；WebRTC/P2P 列入 ROADMAP M5 / ADR-003；见 [ADR-002](ADR-002-public-access-cloudflare-tunnel.md)、[DEPLOY.md](DEPLOY.md) |
 | H5 | **Android 手机与 Android TV host 支持 root / 非 root 双后端**，可 `auto/root/nonroot` 切换；root 只执行白名单命令；root 失败回退非 root；非 root = `MediaProjection` + `AccessibilityService` | 见 §5 |
 | H6 | 公网/跨网部署必须 WSS（TLS）；本地回环开发可用 `ws://`；iOS WKWebView 非 localhost 的 `ws://` 会被 ATS 拦截（见 ADR-001 §4） | 见 SECURITY §4 |
 
@@ -32,7 +32,9 @@
 
 ### 1.3 MVP 非目标（明确不做）
 
-音频传输、文件传输、剪贴板同步、iOS 作为 host、公网 P2P/WebRTC 直连、多显示器采集、多 controller 同时控制同一 host、会话恢复/断点续传、录制回放、账号体系/多租户、端到端加密（relay 可见明文帧，见 SECURITY §11）、TV 平台（Tizen/webOS）host、Android TV 作为 controller、macOS/Linux host、游戏手柄。
+音频传输、文件传输、剪贴板同步、iOS 作为 host、公网 P2P/WebRTC 直连（post-MVP，ROADMAP M5）、多显示器采集、多 controller 同时控制同一 host、会话恢复/断点续传、录制回放、账号体系/多租户、端到端加密（relay 可见明文帧，见 SECURITY §11）、TV 平台（Tizen/webOS）host、Android TV 作为 controller、macOS/Linux host、游戏手柄。
+
+> 「公网接入」不是非目标：MVP 通过 **Cloudflare Tunnel** 把 relay（`127.0.0.1:27183`）以 `https://<host>` 暴露到公网（ADR-002）；这是反向隧道/托管 Ingress，与 P2P 无关。
 
 ---
 
@@ -50,7 +52,7 @@
 ### 2.2 拓扑
 
 ```
-        ┌───────────────────────────── relay (Rust, :8787) ─────────────────────────────┐
+        ┌───────────────────────────── relay (Rust, :27183) ─────────────────────────────┐
         │  HTTPS: / (PWA 静态)  /healthz  /api/v1/{devices/register, pairing/*, ...}     │
         │  WSS  : /ws   ← host 连接池（device_id→conn） / controller 连接池（controller_id→conn） │
         │  SQLite: devices · pair_codes · controllers · pairings · audit_log            │
@@ -364,26 +366,32 @@ CREATE TABLE audit_log (
 
 ### 8.1 参考部署（MVP）
 
-- 单机：relay 监听 `0.0.0.0:8787`（或反代后面 `127.0.0.1:8787`）；PWA 由 relay 动态托管（静态文件 + `/api/v1` + `/ws` 同源）。
-- 公网/跨网：Caddy/Nginx 终止 TLS（`wss://` + `https://`），反代到 relay；示例配置写入 `docs/DEPLOY.md`（t13）。局域网演示可先用 `http://<LAN-IP>:8787`，但 **iOS WKWebView 必须 `https://`/`wss://`**（ATS），因此 iOS 演示需要 TLS 反代（或本地 `localhost` 调试）。
+- **默认端口 27183**（用户新规，2026-12-23；原 8787）。`RELAY_PORT` 可覆盖，改端口时同步 `RELAY_PUBLIC_URL` 与隧道目标。
+- 单机/局域网：relay 默认监听 `127.0.0.1:27183`；受信局域网演示可 `RELAY_BIND=0.0.0.0`（明文，`RELAY_TRUST_PROXY` 必须为 0）。PWA 由 relay 托管（静态文件 + `/api/v1` + `/ws` 同源）。
+- **公网/跨网（MVP 默认）= Cloudflare Tunnel（ADR-002）**：`cloudflared` 主动出站连 Cloudflare 边缘（QUIC/UDP 7844，受阻用 `--protocol http2`），边缘把 `https://<tunnel-host>`（PWA、`/api/v1`、`/healthz`、`/ws`）经隧道转到 `http://127.0.0.1:27183`。**无需公网 IP / 端口映射 / 入站端口**。relay 设 `RELAY_BIND=127.0.0.1`（默认）、`RELAY_PUBLIC_URL=https://<tunnel-host>`、`RELAY_TRUST_PROXY=1`（仅回环绑定时）。quick tunnel（`trycloudflare.com`，免账号，URL 随机，演示/冒烟）与 named tunnel（自有域名，稳定）两种入口；配置/脚本在 `deploy/cloudflared/`，步骤与排障见 [DEPLOY.md](DEPLOY.md) §2–§9。
+- 同级备选：Caddy/Nginx 终止 TLS 反代到 `127.0.0.1:27183`（SECURITY §4.2；Caddyfile 示例见 DEPLOY §10，t13）。
+- **iOS WKWebView 必须 `https://`/`wss://`**（ATS）：公网用 Tunnel 或受信证书反代；本地调试用 `localhost`。
+- 明文边界：Cloudflare 边缘 → cloudflared → relay 为回环明文；relay 仍见明文帧（MVP 无 E2E）；信任链额外包含 Cloudflare 边缘（ADR-002 §5、SECURITY §4.5/§11）。
 - 容器：`docker-compose.yml`（relay 单服务 + 数据卷），见 t13。
 
 ### 8.2 环境变量（relay）
 
 | 变量 | 默认 | 说明 |
 |---|---|---|
-| `RELAY_BIND` | `0.0.0.0` | 监听地址 |
-| `RELAY_PORT` | `8787` | 端口 |
+| `RELAY_BIND` | `127.0.0.1` | 监听地址。**公网部署必须回环**（前面放 cloudflared 或 TLS 反代）；`0.0.0.0` 仅受信局域网且必须 `RELAY_TRUST_PROXY=0` |
+| `RELAY_PORT` | `27183` | 端口 |
 | `RELAY_DB_PATH` | `./data/relay.db` | SQLite 路径（`data/` 已 gitignore） |
-| `RELAY_PUBLIC_URL` | `http://127.0.0.1:8787` | 对外 URL（用于文档/QR 展示） |
+| `RELAY_PUBLIC_URL` | `http://127.0.0.1:27183` | 对外 URL；公网部署填 `https://<tunnel-host>`（无尾斜杠）；Origin 校验真源（另接受 Origin 主机 == 请求 Host） |
+| `RELAY_TRUST_PROXY` | `0` | `1` = 信任 `X-Forwarded-For` 首跳为客户端 IP（用于限流/审计）。**仅当 relay 绑定回环、前面是 cloudflared/反代时开启**；`0.0.0.0` 直连时禁止开启 |
 | `RELAY_ENROLL_SECRET` | 空 | 非空时 `register` 必须携带 `X-Enroll-Secret` |
 | `RELAY_ALLOWED_ORIGINS` | 空 | 额外允许的浏览器 Origin（逗号分隔）；默认同源 |
+| `RELAY_STATIC_DIR` | `clients/web`（自动探测） | PWA 静态目录 |
 | `RELAY_MAX_CONTROL_BYTES` | `65536` | 协议常量，不建议改 |
 | `RELAY_MAX_FRAME_BYTES` | `524288` | 协议常量，不建议改 |
 | `RELAY_LOG_LEVEL` | `info` | `error|warn|info|debug` |
 | `RELAY_SESSION_QUEUE_FRAMES` | `8` | controller 发送队列帧数上限 |
 
-`.env.example` 只放占位值；任何真实密钥/凭据不入库。
+`.env.example`（及 `deploy/cloudflared/relay.env.example`）只放占位值；任何真实密钥/凭据不入库。`deploy/cloudflared/run/`（PID、日志、quick URL、冒烟结果）为运行时产物，已 gitignore。
 
 ---
 
@@ -393,7 +401,7 @@ CREATE TABLE audit_log (
 
 | 模块 | 验收门槛（必须可复跑） |
 |---|---|
-| relay（t6） | `cargo test --manifest-path relay/Cargo.toml` 通过：注册、配对码生成/领取/过期/重用/错 5 次锁定、token 鉴权、配对隔离（未配对 `FORBIDDEN`）、会话 invite/accept/reject/timeout、`SESSION_BUSY`、`HOST_OFFLINE`、二进制帧校验与转发、非法帧/超大帧拒绝、drop-oldest、断线清理（`session.closed` + 队列释放）、重连后重新建会话、限流、`/healthz`、静态托管；`.env.example` + 启动命令；审计日志脱敏 |
+| relay（t6） | `cargo test --manifest-path relay/Cargo.toml` 通过：注册、配对码生成/领取/过期/重用/错 5 次锁定、token 鉴权、配对隔离（未配对 `FORBIDDEN`）、会话 invite/accept/reject/timeout、`SESSION_BUSY`、`HOST_OFFLINE`、二进制帧校验与转发、非法帧/超大帧拒绝、drop-oldest、断线清理（`session.closed` + 队列释放）、重连后重新建会话、限流、`/healthz`、静态托管；`RELAY_BIND` 默认 `127.0.0.1`、`RELAY_PORT` 默认 `27183`、`RELAY_TRUST_PROXY` 语义（XFF 首跳）；`.env.example` + 启动命令；审计日志脱敏。**公网隧道冒烟**（t13，DEPLOY §7.3）：经 Cloudflare Tunnel 的 `/healthz`、`/ws` 配对与会话、512 KiB 帧、Origin 403、XFF 限流；不可达时记 `TUNNEL_UNAVAILABLE` 不判产品失败 |
 | rd-protocol（t6） | 帧头 golden vector 与 §13 正反例单测通过；被 relay 与 pc-agent 引用 |
 | PWA（t7） | `node --test clients/web/tests` 通过（协议信封、输入枚举校验、坐标归一化、重连退避、状态机纯函数）；桌面浏览器手工走通配对→观看→点击→文本→D-pad→模式切换（可用假 host）；无构建步骤；SW 不缓存 `/api`/`/ws` |
 | iOS 壳（t7） | Xcode 工程与代码齐备；本环境无 macOS **不编译**，在 `docs/spikes/ios.md` 与 `TEST_REPORT.md` 标注未验证；Info.plist ATS 说明齐全 |
@@ -440,13 +448,15 @@ macOS/Xcode 编译 WKWebView 壳与 iOS 真机；Android 真机 MediaProjection/
 |---|---|---|
 | R1 | 前序评估已确认：**iOS 不能作为被控端**（第三方 App 无法被远控） | 写入本文件 H1、ADR-001、README；不提供 iOS host；需求侧不得复提 |
 | R2 | **Tizen/webOS 电视不能作为被控端**；Android TV 是唯一 TV 平台 | 写入 H2、ADR-001；TV host 仅 `android_tv` |
-| R3 | **双端 CGNAT 下纯 P2P 不可行** | H4：MVP 统一走 relay；WebRTC/P2P 进 ROADMAP |
+| R3 | **双端 CGNAT 下纯 P2P 不可行** | H4：MVP 统一走 relay；WebRTC/P2P 进 ROADMAP M5 / ADR-003。**公网接入（ADR-002，t15）**：默认 Cloudflare Tunnel（cloudflared 出站，非 P2P，穿透 CGNAT），relay 绑 `127.0.0.1:27183`；quick 免账号（本机实测 429）/ named 稳定；备选自托管 TLS 反代 |
 | R4 | 本机无 macOS/Xcode、可能无 JDK/Android SDK；Rust 1.100.1 位于 `D:\AItool\rust\cargo\bin\cargo.exe`（不在 PATH）；建议 cargo `target` 用 ASCII 路径（如 `CARGO_TARGET_DIR=D:\cargo-target\rd`，避免中文路径链接问题） | 各 spike 明确标注未验证项；CI 以实际工具链为准；ADR §5 记录回退 |
 | R5 | Android TV 非 root 方向键注入（原判断「无公开 API」） | **t5 反证后修订（2026-12-23）**：API 31+ 用 `GLOBAL_ACTION_DPAD_*` 系统注入（`key_injection` 仍 `accessibility_nodes`）；API 28–30 退回节点启发式且不虚报 `Dpad*`；`network_adb` 不进 MVP（仅文档化人工 adb）；`takeScreenshot` 不上报 `capture.backend`。已回写 §5.4，详见 `docs/spikes/tv.md` §0.2 |
 | R6 | iOS WKWebView 对非 localhost 的 `ws://` 受 ATS 限制 | SECURITY §4 + ADR §4：生产必须 TLS 反代（`wss://`） |
 | R7 | 各成员并行 spike 可能产出与协议不同的字段命名 | 以 PROTOCOL.md 为准；spike 文档只记录平台事实与风险；发现冲突通知 architect 而不是私改字段 |
 | R8 | 团队无真机（Telegram/测试设备）导致部分验收仅能回环/模拟 | TEST_REPORT 分「已验证 / 本环境不可验证」两栏；不伪称通过 |
 | R9 | §5.5 规则 2 原文「MediaProjection 授权且 Accessibility 已启用，至少其一可采集」措辞歧义（t3 模型实现时提出） | **t3 裁定（2026-12-23）**：「非 root 就绪」= `MediaProjection` 已授权（采集是会话定义能力）；Accessibility 仅决定输入能力，未启用 → 仅观看（`capabilities.input.*` 为空/`none`）。已回写 §5.5 规则 2、PROTOCOL §11.3、`experiments/android/model/backend_fsm.py`；详见 `docs/spikes/android.md` §6.3 |
+| R10 | **公网接入与 P2P 被混为一谈**（用户说法「p2p 打洞 / cloudflare 打洞隧道」） | **t15 裁定（2026-12-23）**：Cloudflare Tunnel = 反向隧道/托管 Ingress，不是打洞；MVP 用它把 relay 暴露到公网（HTTP/WSS 同源，免公网 IP/端口映射/证书）；relay 仍是唯一数据面；TLS 终止在 Cloudflare 边缘，relay 见明文（MVP 无 E2E）。真正 WebRTC P2P 不进 MVP（双端 CGNAT 打洞失败需 TURN），列 ROADMAP M5。见 ADR-002 |
+| R11 | **默认端口 8787 与常见端口冲突**（用户新规，2026-12-23） | 全仓默认改 **27183**（`RELAY_PORT` 可覆盖）；代码默认由 relay-dev 改（t6），e2e 默认由 qa 改，文档/部署脚本由 architect 改；本机冒烟见 DEPLOY §9 |
 
 ---
 
@@ -465,7 +475,8 @@ macOS/Xcode 编译 WKWebView 壳与 iOS 真机；Android 真机 MediaProjection/
 | 编号 | 标题 | 文件 |
 |---|---|---|
 | ADR-001 | 技术栈：Rust（relay / PC Agent / 共享协议）、Kotlin（Android）、PWA+WKWebView（iOS 控制端） | [ADR-001-stack.md](ADR-001-stack.md) |
+| ADR-002 | 公网接入：Cloudflare Tunnel（MVP 默认）与 P2P 边界；relay 绑 127.0.0.1:27183；WebRTC P2P 列 post-MVP | [ADR-002-public-access-cloudflare-tunnel.md](ADR-002-public-access-cloudflare-tunnel.md) |
 | 架构基线 v1 | 本文 | ARCHITECTURE.md |
 | 协议冻结 v1 | 消息、帧、状态机、错误码 | PROTOCOL.md |
 | 安全基线 v1 | 威胁模型与验收清单 | SECURITY.md |
-| 后续 ADR（post-MVP，未建） | ADR-002 WebRTC/P2P；ADR-003 端到端加密；ADR-004 文件/剪贴板/音频；ADR-005 iOS 原生控制器 | ROADMAP.md（t13） |
+| 后续 ADR（post-MVP，未建） | ADR-003 WebRTC/P2P 数据面；ADR-004 端到端加密；ADR-005 文件/剪贴板/音频；ADR-006 iOS 原生控制器 | [ROADMAP.md](ROADMAP.md) |
