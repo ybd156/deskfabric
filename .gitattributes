@@ -1,0 +1,2 @@
+# 脚本保持 LF（adb push / sh / bash 需要 LF）
+*.sh text eol=lf

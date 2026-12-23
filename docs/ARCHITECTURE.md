@@ -190,7 +190,7 @@ class BackendManager(private val policy: BackendPolicy)             // 状态机
 | 滑动/拖拽 | `input swipe x1 y1 x2 y2 ms` | 坐标同上；`ms∈[50,3000]` |
 | 滚动 | `input roll dx dy`（API 21+，不支持则用 `swipe` 合成） | `dx,dy∈[-20,20]` 映射为像素增量并钳制 |
 | 键 | `input keyevent <NAME>` | `NAME` 仅来自 §6.2 映射表（枚举 → Android KEYCODE 名），不接受任意数字/字符串 |
-| 文本 | `input text <arg>` | 仅 ASCII 0x20–0x7E；空格转 `%s`；非 ASCII 回 `UNSUPPORTED_ACTION`（建议切非 root 后端） |
+| 文本 | `input text <arg>` | 仅 ASCII 0x20–0x7E；空格转 `%s`；且编码后 token 必须通过词法校验 `^[A-Za-z0-9_.%-]+$`（即仅字母数字与 `_ . % -` + 空格）；非 ASCII、其余标点、字面 `%s` 一律回 `UNSUPPORTED_ACTION`（建议切非 root 后端） |
 | 屏幕尺寸 | `wm size` | 无参数；解析 `Physical size: WxH` |
 
 **实现约束**
@@ -206,6 +206,7 @@ class BackendManager(private val policy: BackendPolicy)             // 状态机
 - Android 14+：每次采集会话需用户重新授权 + 强制注册 `MediaProjection.Callback`（`onStop` 时上报 `nonroot_permission_missing` 并停止采集）。
 - 屏幕旋转/尺寸变化：重配 VirtualDisplay，更新帧头 `width/height`。
 - 边界：`FLAG_SECURE` 窗口（银行、DRM 视频、部分设置页）采集为黑屏 → `capabilities.capture.secure_content_black=true`，UI 提示。
+- 降级采集通道 `AccessibilityService.takeScreenshot()`（API 30+，需 `canTakeScreenshot`）**不纳入 MVP，也不上报为 `capture.backend`**（无此枚举值）；未授权 MediaProjection 即 `capture.backend="none"` → 无采集后端（`session.reject{reason:"unsupported"}`）。见 §5.4「t5 结论回写」与 §5.5 规则 2（R9）。
 
 **输入**：`AccessibilityService`（用户在系统设置中手动开启）
 - `dispatchGesture`：tap / long-press / swipe / drag / double-tap（`pointer.click`/`drag`/`scroll` 映射）；坐标按屏幕像素。
@@ -216,29 +217,31 @@ class BackendManager(private val policy: BackendPolicy)             // 状态机
 
 ### 5.4 Android TV 非 root D-pad 路径（冻结选择与边界）
 
-> TV 与手机的关键差异：TV 应用以 **D-pad 焦点导航**为主，且多数 TV 设备无触摸屏；`AccessibilityService` **没有**注入方向键事件的公开 API。
-> 本决策部分依赖 t5（spike-tv）结论；若 t5 提供反证，按下方「变更条件」修订并在 `docs/spikes/tv.md` 记录。
+> TV 与手机的关键差异：TV 应用以 **D-pad 焦点导航**为主，且多数 TV 设备无触摸屏。
+> **2026-12-23 修订（依据 t5 反证，见 `docs/spikes/tv.md` §0.2 / F1–F6）**：Android 12（API 31）起 `AccessibilityService.performGlobalAction` 新增 `GLOBAL_ACTION_DPAD_UP/DOWN/LEFT/RIGHT/CENTER`，非 root 可系统级注入方向键与确认。原文「AccessibilityService 没有注入方向键事件的公开 API」仅对 API 28–30 成立；冻结选择按下述 1a/1b 分版本修订，`key_injection` 仍报 `accessibility_nodes`（不新增协议枚举，`proto` 不变，`network_adb` 保留为预留值）。`network_adb` 经 t5 评估**不纳入 MVP 交付**（仅文档化人工 adb 救急）。
 
 **冻结选择（按优先级）**
-1. **必选非 root 基线 = `AccessibilityService` 节点导航（`key_injection="accessibility_nodes"`）**：
-   - `DpadCenter`/`Enter`：对当前焦点节点（`findFocus`）执行 `ACTION_CLICK`；无焦点时按屏幕中心命中最近可点击节点。
-   - `Back`：`GLOBAL_ACTION_BACK`（可配置为 `KEYCODE_BACK` 经 ADB 时）；`Home`：`GLOBAL_ACTION_HOME`。
-   - `DpadUp/Down/Left/Right` **启发式方向导航**：遍历 `getWindows()` 活动窗口的 `AccessibilityNodeInfo` 树，收集 `isFocusable||isClickable` 且有可见 bounds 的节点；以「当前焦点节点 bounds 中心」为参考点，按方向（例如 Down：候选节点中心 y > 当前中心 y 且水平重叠）选最近者，先 `ACTION_FOCUS`（API 28+，失败则 `ACTION_ACCESSIBILITY_FOCUS`），再可选 `ACTION_CLICK` 由 `DpadCenter` 触发。
-   - `Menu`：API 能力允许时 `KEYCODE_MENU` 不可注入 → 返回 `UNSUPPORTED_ACTION`（`keys` 列表不含 `Menu`）。
-   - 文本：焦点节点 `ACTION_SET_TEXT`。
-2. **可选增强 = 局域网 ADB 注入（`key_injection="network_adb"`）**：用户在 TV「开发者选项 → 网络调试/无线调试」开启并配对；TV Agent 内实现最小 ADB 客户端（连接本机 `127.0.0.1:<端口>` 或配对后端口）发送 `input keyevent KEYCODE_DPAD_*`。**仅当 t5 证明在时间盒内可行才交付**；交付后 `capabilities.input.keys` 扩展为完整 D-pad，`key_injection="network_adb"`。
+1. **必选非 root 基线 = `AccessibilityService`（`key_injection="accessibility_nodes"`）**：
+   - **1a. API 31+（Android 12+）首选（系统级注入，不依赖节点）**：`DpadUp/Down/Left/Right` → `performGlobalAction(GLOBAL_ACTION_DPAD_UP/DOWN/LEFT/RIGHT)`；`DpadCenter` 与 `Enter` **同映射** `GLOBAL_ACTION_DPAD_CENTER`（返回 false 时可回退焦点节点 `ACTION_CLICK`）；`Back`/`Escape` → `GLOBAL_ACTION_BACK`；`Home` → `GLOBAL_ACTION_HOME`。`keys` 声明 `["DpadUp","DpadDown","DpadLeft","DpadRight","DpadCenter","Enter","Back","Home"]`。
+   - **1b. API 28–30**：无法注入方向键 → 退回节点启发式（`DpadCenter`/`Enter`：焦点节点 `ACTION_CLICK`，无焦点时按屏幕中心命中最近可点击节点；`DpadUp/Down/Left/Right` 启发式 `ACTION_FOCUS`）；**不得虚报**：`keys` 只声明 `["DpadCenter","Enter","Back","Home"]`。
+   - `Menu`：无公开注入通道 → 返回 `UNSUPPORTED_ACTION`（`keys` 列表不含 `Menu`）。
+   - 文本：焦点节点 `ACTION_SET_TEXT`（`capabilities.input.text="accessibility"`）。
+   - 边界：自绘/游戏界面无节点时，API 31+ 仍可用 `GLOBAL_ACTION_DPAD_*`；API 28–30 无解（见下表）。
+2. **不纳入 MVP（t5 评估后作废）**：局域网 ADB 注入（`network_adb`，App 内最小 ADB host + RSA 配对，成本与安全面不划算）。仅写入部署文档作为**人工救急通道**（`adb connect <TV_IP>:5555` + `adb shell input keyevent ...`），不进 App 代码；`capabilities.input.key_injection` 不得上报 `network_adb`。
 3. **不纳入 MVP**：Android TV Remote Service v2 逆向协议（复杂度/稳定性风险，列 ROADMAP）；root 路径照常通过 `su + input keyevent`（`key_injection="root_input"`，完整 D-pad）。
 
 **边界声明（必须写入 TV README 与控制器 UI）**
-| 场景 | 非 root 仅 accessibility_nodes | 非 root + network_adb | root |
+| 场景 | 非 root API 31+（`GLOBAL_ACTION_DPAD_*`） | 非 root API 28–30（节点启发式） | root |
 |---|---|---|---|
-| 标准 Leanback/Android View 应用的方向导航 | ⚠️ 启发式，可能丢焦点/选错节点 | ✅ 真实 D-pad 事件 | ✅ |
-| 自绘界面 / 游戏 / 部分视频 App 播放器控件 | ❌ 仅能点击可访问节点 | ✅ | ✅ |
-| 系统设置/厂商桌面 | ⚠️ 取决于节点暴露 | ✅（部分系统界面受权限限制） | ✅ |
+| 标准 Leanback/Android View 应用的方向导航 | ✅ 系统级 D-pad 注入 | ⚠️ 启发式，可能丢焦点/选错节点 | ✅ |
+| 自绘界面 / 游戏 / 部分视频 App 播放器控件 | ✅（系统注入，不依赖节点） | ❌ 仅能点击可访问节点 | ✅ |
+| 系统设置/厂商桌面 | ✅（个别界面受系统限制） | ⚠️ 取决于节点暴露 | ✅ |
 | DRM/FLAG_SECURE 画面 | 黑屏 | 黑屏 | 通常仍黑屏（硬件保护） |
-| 文本输入 | ✅ 焦点 EditText | ⚠️ `input text` 仅 ASCII | ⚠️ `input text` 仅 ASCII |
+| 文本输入 | ✅ 焦点 EditText（`ACTION_SET_TEXT`） | ✅ 焦点 EditText | ⚠️ `input text` 仅 ASCII |
 
-**变更条件**：若 t5 证明 `network_adb` 在普通 TV 上不可行、且 accessibility 方向启发式无法在至少一个真实 TV 模拟器（Android TV AVD）上完成「打开设置→移动焦点→点击应用→返回」闭环，则 TV 非 root 降级为**只读观看 + Back/Home/点击**并在 `docs/TEST_REPORT.md` 的验证矩阵标注为已知限制；root 路径作为完整控制路径。
+**t5 结论回写（2026-12-23，替代原「变更条件」）**：
+- API 31+ 方向键注入成立 → 原「降级为只读观看」的变更条件不再适用；API 28–30 的降级口径 = `keys` 仅 `DpadCenter/Enter/Back/Home` + 节点启发式，并在 TV UI 标注「受限：仅节点导航」。
+- `AccessibilityService.takeScreenshot()`（API 30+）**不作为 `capture.backend` 上报**：`capture.backend` 枚举（`media_projection`|`root_screencap`|`gdi`|`dxgi`|`none`）无此项；未授权 MediaProjection 即 `capture.backend="none"` → 无采集后端 → `session.reject{reason:"unsupported"}`（与 §5.5 规则 2 裁定 R9 一致）。
 
 ### 5.5 BackendManager 状态机（冻结）
 
@@ -246,7 +249,7 @@ class BackendManager(private val policy: BackendPolicy)             // 状态机
 
 **解析规则（`resolve()`，启动时、`mode.set` 时、权限变化时执行）**
 1. `requested=ROOT`：`root_available` → `ROOT`；否则尝试 `NONROOT`（权限就绪→`NONROOT`+`root_not_granted`/`root_unsupported`；否则 `NONE`）。
-2. `requested=NONROOT`：非 root 权限就绪（MediaProjection 授权且 Accessibility 已启用，至少其一可采集）→ `NONROOT`；否则 `NONE` + `nonroot_permission_missing`。
+2. `requested=NONROOT`：非 root **采集**就绪（`MediaProjection` 已授权）→ `NONROOT`；否则 `NONE` + `nonroot_permission_missing`。`AccessibilityService` 已启用只决定**输入能力**（`capabilities.input.*`），不影响 `active`：未启用时仍为 `active=NONROOT`（仅观看），`input.pointer=[]`、`input.keys=[]`、`input.key_injection="none"`、`input.text="none"`，host 提示用户开启无障碍（见下方裁定 R9）。
 3. `requested=AUTO`：`root_available` → 先 `ROOT`；否则/失败 → `NONROOT`。
 4. 任何 `ROOT` 运行期失败（白名单命令连续 3 次失败 / `su` 失效 / 权限丢失）→ 尝试 `NONROOT`：成功 → `NONROOT` + `fallback_reason=root_command_failed`；失败 → `NONE`。
 5. `NONROOT` 采集授权被撤销（`MediaProjection.Callback.onStop`）→ 尝试保持仅输入能力？**冻结**：`active` 变为 `NONE`，发 `mode.state`，若在会话中则 `session.close{reason:"backend_lost"}`。
@@ -397,7 +400,7 @@ CREATE TABLE audit_log (
 | PC Agent（t8） | 实际通过的单测（协议校验、输入白名单、配置）+ 本机 Windows 真采一帧 JPEG 并完成一次安全区内的鼠标点击自检（记录尺寸、耗时）；配对码→relay→PWA 可观看（假/真 relay 均可） |
 | Android core（t9） | Gradle 配置 + 单测（无 JDK/SDK 时静态校验并标注）：探测器/白名单解析/帧编解码/BackendManager 状态转移表（含 12 条转移用例）/错误映射 |
 | Android phone（t10） | Manifest 权限（MediaProjection 前台服务、Accessibility、INTERNET）、资源、引导流程代码、README；缺失工具链项标明 |
-| Android TV（t11） | Leanback Manifest/banner、DPAD 焦点、`accessibility_nodes` 后端实现（`network_adb` 可选）、能力声明与 UI 边界提示、adb 安装说明 |
+| Android TV（t11） | Leanback Manifest/banner、DPAD 焦点、`accessibility_nodes` 后端实现（API 31+ `GLOBAL_ACTION_DPAD_*` 首选；API 28–30 节点启发式且 `keys` 不声明 `Dpad*`；`network_adb` 不交付）、接口/无障碍服务声明、能力声明与 UI 边界提示、adb 安装说明 |
 | E2E（t12） | `tests/e2e/` 全绿（见 §9.2），产出 `docs/TEST_REPORT.md`：逐项 PASS/FAIL + 命令 + 证据；不可验证项（macOS/Xcode、Android SDK、真机）单列矩阵 |
 
 ### 9.2 E2E 场景清单（QA 必测，编号冻结）
@@ -439,10 +442,11 @@ macOS/Xcode 编译 WKWebView 壳与 iOS 真机；Android 真机 MediaProjection/
 | R2 | **Tizen/webOS 电视不能作为被控端**；Android TV 是唯一 TV 平台 | 写入 H2、ADR-001；TV host 仅 `android_tv` |
 | R3 | **双端 CGNAT 下纯 P2P 不可行** | H4：MVP 统一走 relay；WebRTC/P2P 进 ROADMAP |
 | R4 | 本机无 macOS/Xcode、可能无 JDK/Android SDK；Rust 1.100.1 位于 `D:\AItool\rust\cargo\bin\cargo.exe`（不在 PATH）；建议 cargo `target` 用 ASCII 路径（如 `CARGO_TARGET_DIR=D:\cargo-target\rd`，避免中文路径链接问题） | 各 spike 明确标注未验证项；CI 以实际工具链为准；ADR §5 记录回退 |
-| R5 | Android TV 非 root 无公开方向键注入 API | §5.4：accessibility_nodes 为基线 + network_adb 可选；边界表写入 UI；依赖 t5 结论，必要时按 §5.4「变更条件」降级 |
+| R5 | Android TV 非 root 方向键注入（原判断「无公开 API」） | **t5 反证后修订（2026-12-23）**：API 31+ 用 `GLOBAL_ACTION_DPAD_*` 系统注入（`key_injection` 仍 `accessibility_nodes`）；API 28–30 退回节点启发式且不虚报 `Dpad*`；`network_adb` 不进 MVP（仅文档化人工 adb）；`takeScreenshot` 不上报 `capture.backend`。已回写 §5.4，详见 `docs/spikes/tv.md` §0.2 |
 | R6 | iOS WKWebView 对非 localhost 的 `ws://` 受 ATS 限制 | SECURITY §4 + ADR §4：生产必须 TLS 反代（`wss://`） |
 | R7 | 各成员并行 spike 可能产出与协议不同的字段命名 | 以 PROTOCOL.md 为准；spike 文档只记录平台事实与风险；发现冲突通知 architect 而不是私改字段 |
 | R8 | 团队无真机（Telegram/测试设备）导致部分验收仅能回环/模拟 | TEST_REPORT 分「已验证 / 本环境不可验证」两栏；不伪称通过 |
+| R9 | §5.5 规则 2 原文「MediaProjection 授权且 Accessibility 已启用，至少其一可采集」措辞歧义（t3 模型实现时提出） | **t3 裁定（2026-12-23）**：「非 root 就绪」= `MediaProjection` 已授权（采集是会话定义能力）；Accessibility 仅决定输入能力，未启用 → 仅观看（`capabilities.input.*` 为空/`none`）。已回写 §5.5 规则 2、PROTOCOL §11.3、`experiments/android/model/backend_fsm.py`；详见 `docs/spikes/android.md` §6.3 |
 
 ---
 

@@ -155,7 +155,7 @@ relay 在每个入站消息上按 `(role, 连接身份, session 表中该 sessio
 
 ### 7.3 root 后端命令白名单（冻结，禁止扩充除非 ADR）
 - **只允许** ARCHITECTURE §5.2 表中的可执行文件与子命令：`id`、`screencap -p`（stdout）、`input tap|swipe|roll|keyevent|text`、`wm size`。
-- **禁止**：`sh -c` 任意字符串拼接、`pm`/`am`/`settings`/`rm`/`dd`/`cat`/重定向/管道/通配符；`input text` 非 ASCII（避免编码歧义与注入）。
+- **禁止**：`sh -c` 任意字符串拼接、`pm`/`am`/`settings`/`rm`/`dd`/`cat`/重定向/管道/通配符；`input text` 非 ASCII（避免编码歧义与注入）；`input text` 中含 `[A-Za-z0-9_.%-]` 之外的字符或字面 `%s`（空格→`%s` 后 token 无法通过词法校验 → `UNSUPPORTED_ACTION`）。
 - **参数构造**：每个 token MUST 通过 `^[A-Za-z0-9_.%-]+$` 校验（或纯整数且显式范围检查）；拒绝含空白/引号/`;|&$><\`` 的参数；`ProcessBuilder` 以参数数组调用（不经过本地 shell）；对 `su -c` 的单字符串命令，逐参数词法校验后再拼接空格分隔（因为所有参数已限定字符集，无元字符风险）。
 - **执行超时** 3 s；连续 3 次失败触发回退非 root（状态机 ARCHITECTURE §5.5）。
 - **审计**：每次 root 命令记录 `{ts, cmd, arg_len/summary}`，`text` 仅记录长度不记录内容；不写入屏幕内容。

@@ -144,7 +144,7 @@
 - **失败处置**：WKWebView 被证明阻塞（仅真机可证）→ 保留 PWA（Safari 直接可用）作为 iOS 过渡方案，ROADMAP 原生控制器。
 
 ### G6 — TV 非 root 路径（t5 / t11）
-- 按 ARCHITECTURE §5.4：`accessibility_nodes` 基线 + `network_adb` 可选；t5 产出明确推荐与降级边界；门禁结果不改变协议（`capabilities.input.key_injection` 已抽象）。
+- 按 ARCHITECTURE §5.4（2026-12-23 依 t5 反证修订）：`key_injection` 仍为 `accessibility_nodes`，协议不变；API 31+ 首选 `GLOBAL_ACTION_DPAD_*` 系统注入，API 28–30 退回节点启发式且 `keys` 不虚报 `Dpad*`；`network_adb` 不进 MVP（仅文档化人工 adb）；`takeScreenshot` 不作 `capture.backend`。
 
 ---
 

@@ -54,3 +54,7 @@ logs/
 *.db
 *.db-wal
 *.db-shm
+
+# Spike 探针输出（本地产物）
+experiments/*/out/
+experiments/android/out/

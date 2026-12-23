@@ -406,7 +406,7 @@ Space, F1, F2, F3, F4, F5, F6, F7, F8, F9, F10, F11, F12
 
 | 协议 `code` | Windows (SendInput) | Android root (`input keyevent`) | Android 非 root / TV |
 |---|---|---|---|
-| `DpadUp/Down/Left/Right` | 方向键 VK_UP/DOWN/LEFT/RIGHT | `KEYCODE_DPAD_UP/DOWN/LEFT/RIGHT` | 见 ARCHITECTURE §5.4（`network_adb` → 同名 keycode；`accessibility_nodes` → 方向焦点启发式） |
+| `DpadUp/Down/Left/Right` | 方向键 VK_UP/DOWN/LEFT/RIGHT | `KEYCODE_DPAD_UP/DOWN/LEFT/RIGHT` | 见 ARCHITECTURE §5.4：API 31+ `accessibility_nodes` → `GLOBAL_ACTION_DPAD_UP/DOWN/LEFT/RIGHT`；API 28–30 → 方向焦点启发式且 `keys` 不得声明 `Dpad*`（`network_adb` 为预留枚举，MVP 不上报） |
 | `DpadCenter` / `Enter` | VK_RETURN | `KEYCODE_DPAD_CENTER` / `KEYCODE_ENTER` | 无障碍节点点击 / `KEYCODE_DPAD_CENTER` |
 | `Back` / `Escape` | VK_ESCAPE | `KEYCODE_BACK` / `KEYCODE_ESCAPE` | `GLOBAL_ACTION_BACK` / `KEYCODE_BACK` |
 | `Home` | VK_HOME | `KEYCODE_HOME` | `GLOBAL_ACTION_HOME` |
@@ -414,7 +414,8 @@ Space, F1, F2, F3, F4, F5, F6, F7, F8, F9, F10, F11, F12
 | `Space`, `Tab`, `Delete`, `Backspace`, `PageUp/Down`, `Arrow*`, `F1..F12`, `Insert`, `End` | 对应 VK | 对应 `KEYCODE_*`（无对应则 `UNSUPPORTED_ACTION`） | 按能力声明 |
 
 - 不可打印字符不通过 `key` 发送，一律走 `text`。
-- `text` 在 Android root 后端仅支持 ASCII 0x20–0x7E（`input text` 限制）；含非 ASCII 时 host 回 `UNSUPPORTED_ACTION` 并建议改用非 root `accessibility` 后端（见 ARCHITECTURE §5 已知边界）。
+- `text` 在 Android root 后端仅支持 ASCII 0x20–0x7E（`input text` 限制）；含非 ASCII 时 host 回 `UNSUPPORTED_ACTION` 并建议改用非 root `accessibility` 后端（见 ARCHITECTURE §5 已知边界）。此外因 host 对 `su -c` 参数做词法白名单（`^[A-Za-z0-9_.%-]+$`），含其他可打印 ASCII 标点或字面 `%s` 的文本同样回 `UNSUPPORTED_ACTION`（见 ARCHITECTURE §5.2）。
+- `capabilities.input.keys` 是「当前生效后端 + 当前系统 API 级别」的精确子集：声明了就必须能执行，不能执行必须不声明（发送未声明键 → `UNSUPPORTED_ACTION`）。TV/手机非 root 的 `keys` 口径见 ARCHITECTURE §5.4 与 §5.3。
 
 ---
 
@@ -612,7 +613,7 @@ stateDiagram-v2
   [*] --> RESOLVING: 启动 / mode.set / 权限变化
   RESOLVING --> ROOT: requested=root 且 root 可用
   RESOLVING --> ROOT: requested=auto 且 root 可用
-  RESOLVING --> NONROOT: requested=nonroot 且 非root 权限就绪
+  RESOLVING --> NONROOT: requested=nonroot 且 非root 采集就绪（MediaProjection 已授权）
   RESOLVING --> NONROOT: root 不可用/失败 → 回退非root（fallback_reason）
   RESOLVING --> NONE: 非root 权限也不可用
   ROOT --> RESOLVING: 白名单命令连续失败3次 / su 失效
@@ -631,6 +632,7 @@ stateDiagram-v2
              "fallback_reason": "root_not_granted", "remote_switch_allowed": true,
              "since": 1798000000000, "capabilities": {"...": "§5.5"}}}
 ```
+- 「非 root 采集就绪」= `MediaProjection` 已授权（ARCHITECTURE §5.5 规则 2 裁定 R9）。`AccessibilityService` 未启用时仍可 `active="nonroot"`（仅观看）：`capabilities.input` 必须为 `pointer=[]`、`keys=[]`、`key_injection="none"`、`text="none"`，controller 只展示画面并提示在 host 上开启无障碍；host 不因缺少无障碍而关闭会话。
 - 切换导致 `active == "none"` 时：host 先发 `mode.state`，再发 `session.close{reason:"backend_lost"}`。
 
 ### 11.4 controller 客户端视图（参考）
@@ -682,3 +684,4 @@ STREAMING --session.closed/断线--> IDLE 或 DISCONNECTED(自动重连退避)
 |---|---|---|
 | 2026-12-23 | v1（冻结） | 初版：REST 配对/注册、WS 握手、会话、输入白名单、24 字节帧头、错误码、心跳、流策略、测试向量 |
 | 2026-12-23 | v1.1（勘误，实现前裁定，`proto` 仍为 1） | §7 帧头 `jpeg_bytes` 由 u16 改 **u32 BE（偏移 20..23）**，取消 `reserved` 字段（原约束 1..524264 与 u16 上限 65535 自相矛盾，>65535 字节的合法帧无法编码）；头长仍 24 字节；Golden vector 与 §13 正反例同步更新。裁定人 architect，提出人 relay-dev（t14）。 |
+| 2026-12-23 | v1.1（澄清，无线上格式变化，`proto` 仍为 1） | §11.3 明确「非 root 采集就绪」= `MediaProjection` 已授权；`AccessibilityService` 未启用时仍可 `active="nonroot"`（仅观看，`capabilities.input.*` 为空/`none`）。§6.2 映射表：TV/手机非 root 的 D-pad 按 API 31+ `GLOBAL_ACTION_DPAD_*` / API 28–30 节点启发式（不得声明 `Dpad*`）；`network_adb` 为预留枚举，MVP 不上报。同步 ARCHITECTURE §5.4/§5.5 与 §10 R5/R9。裁定人 architect（t3 + t5 反证）。 |
