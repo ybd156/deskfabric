@@ -11,8 +11,8 @@
   verified and the script exits 3 with TUNNEL_UNAVAILABLE (not a product failure).
 
   The relay itself is exercised separately by `cargo test` (relay) and the t13 smoke
-  run; this script uses a dependency-free stub (origin_stub.py) so it can run before
-  the relay is merged and never touches relay/ while relay-dev works on it.
+  run; this script uses a dependency-free Node stub (origin_stub.mjs) so it can run
+  before the relay is merged and never touches relay/ while relay-dev works on it.
 
 .PARAMETER Port
   Loopback port for the stub (default 27183 = relay default). If another local
@@ -61,19 +61,17 @@ function Resolve-Cloudflared {
 
 try {
   & {
-    $python = (Get-Command python -ErrorAction SilentlyContinue).Source
     $node = (Get-Command node -ErrorAction SilentlyContinue).Source
     $cf = Resolve-Cloudflared
-    if (-not $python) { throw 'python not found in PATH' }
     if (-not $node) { throw 'node not found in PATH (need Node >= 22 for global WebSocket)' }
-    Add-Result 'toolchain' 'PASS' "python=$python node=$node cloudflared=$(if ($cf) { $cf } else { 'MISSING' })"
+    Add-Result 'toolchain' 'PASS' "node=$node cloudflared=$(if ($cf) { $cf } else { 'MISSING' })"
 
     # 0. Port must be free (127.0.0.1:$Port).
     $busy = Get-NetTCPConnection -LocalPort $Port -State Listen -ErrorAction SilentlyContinue
     if ($busy) { throw "port $Port is already in use (pid $($busy[0].OwningProcess)); pass -Port <free port>" }
 
     # 1. Start stub on loopback only.
-    $stub = Start-Process -FilePath $python -ArgumentList @('-X', 'utf8', (Join-Path $here 'origin_stub.py'), '--bind', '127.0.0.1', '--port', "$Port") `
+    $stub = Start-Process -FilePath $node -ArgumentList @((Join-Path $here 'origin_stub.mjs'), '--bind', '127.0.0.1', '--port', "$Port") `
         -PassThru -WindowStyle Hidden -RedirectStandardOutput $stubOut -RedirectStandardError $stubErr
     $up = $false
     for ($i = 0; $i -lt 30; $i++) {

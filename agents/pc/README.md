@@ -4,7 +4,7 @@ Windows 10/11 的远程桌面 **host** 端：采集主显示器、JPEG 编码并
 
 - 协议契约：`docs/PROTOCOL.md`（v1，帧头 v1.1：`jpeg_bytes` 为 u32 BE，无 `reserved`）
 - 架构契约：`docs/ARCHITECTURE.md` §5.6；技术栈：`docs/ADR-001-stack.md` / `docs/spikes/rust.md`
-- 实测依据：`docs/spikes/pc.md`、`experiments/pc/`（Python 原型；帧率、DPI、UIPI 边界）
+- 实测依据：`docs/spikes/pc.md`、`experiments/pc/results/`（历史原型结果；帧率、DPI、UIPI 边界；Python 脚本已按用户要求移除）
 - 不涉及 root/nonroot 切换：`capabilities.backend.requested/active="nonroot"`、`root_available=false`、`remote_switch_allowed=false`；`mode.set root` 会被 relay 以 `FORBIDDEN` 拒绝，host 侧也只回 `mode.state`，永不切模式。
 
 ## 1. 构建

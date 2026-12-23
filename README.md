@@ -48,7 +48,7 @@ PC 与 Android 手机互控；PC / Android 手机可控制 TV。Android 手机�
 - 角色、模块边界、后端抽象（root/非 root 状态机）、目录结构：[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)
 - 协议 v1（REST/WS 消息、24 字节帧头、错误码、流参数、测试向量）：[docs/PROTOCOL.md](docs/PROTOCOL.md)
 - 安全模型与安全验收清单：[docs/SECURITY.md](docs/SECURITY.md)
-- 技术栈 ADR（Rust / Kotlin / PWA+WKWebView，含 PoC 门禁与回退）：[docs/ADR-001-stack.md](docs/ADR-001-stack.md)
+- 技术栈 ADR（Rust / Kotlin / PWA+WKWebView；不使用 Python）：[docs/ADR-001-stack.md](docs/ADR-001-stack.md)
 - 公网接入 ADR（Cloudflare Tunnel vs 自托管反代；P2P 边界）：[docs/ADR-002-public-access-cloudflare-tunnel.md](docs/ADR-002-public-access-cloudflare-tunnel.md)
 
 ## 4. 目录结构
@@ -58,7 +58,7 @@ relay/                  Rust 中继服务（设备注册、配对、会话、转
 crates/rd-protocol/     共享 Rust 协议库（relay 与 PC Agent 共用）
 clients/web/            PWA 控制端（零构建 vanilla JS/CSS，含 node --test 测试）
 clients/ios/            SwiftUI WKWebView 壳 + Xcode 工程（无 macOS 不编译，标注）
-agents/pc/              Windows PC Agent（Rust 优先；Python 回退，见 ADR）
+agents/pc/              Windows PC Agent（Rust）
 agents/android/core/    Android 共享核心库（Kotlin：协议客户端、RootBackend、NonRootBackend、BackendManager）
 agents/android/phone/   Android 手机 Agent App
 agents/android/tv/      Android TV Agent App（Leanback）
@@ -73,7 +73,7 @@ docs/spikes/            ios.md · android.md · pc.md · tv.md · rust.md
 
 > 以下为占位骨架；整合阶段（t13）填入经实测的一键命令、环境变量与 Docker 步骤。
 
-- 启动 relay：`# TODO(t13): relay 启动命令（Rust 或 Python 回退，见 docs/ADR-001-stack.md）`
+- 启动 relay：`cargo run --manifest-path relay/Cargo.toml`（默认 `127.0.0.1:27183`）
 - 打开控制端：浏览器访问 `# TODO(t13): RELAY_PUBLIC_URL`
 - 配对：host 启动 → 屏幕显示 6 位配对码 → controller 输入 → 会话列表点击连接
 - 模式切换：controller 内选择 `auto / root / nonroot` → host 切换并回报 `mode.state`（失败回退非 root）

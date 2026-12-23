@@ -122,7 +122,7 @@ deploy/cloudflared/stop-tunnel.sh
 | `deploy/cloudflared/relay.env.example` | relay + tunnel 环境变量占位（复制为 `.env` 使用） |
 | `deploy/cloudflared/start-tunnel.ps1` / `stop-tunnel.ps1` | Windows 启停（PID 文件 `run/tunnel.pid`，日志 `run/tunnel*.log`） |
 | `deploy/cloudflared/start-tunnel.sh` / `stop-tunnel.sh` | Linux/macOS 启停（同上） |
-| `deploy/cloudflared/smoke/` | 冒烟：`origin_stub.py`（零依赖 HTTP+WS 回显源站）、`ws_echo_client.mjs`（Node ≥22 内置 WebSocket）、`smoke.ps1` |
+| `deploy/cloudflared/smoke/` | 冒烟：`origin_stub.mjs`（零依赖 Node HTTP+WS 回显源站）、`ws_echo_client.mjs`（Node ≥22 内置 WebSocket）、`smoke.ps1` |
 | `deploy/cloudflared/run/` | **运行时产物**：PID、日志、`quick-url.txt`、`smoke-results.txt` —— 已 gitignore，不提交 |
 
 ## 6. 安全与运维
@@ -231,7 +231,7 @@ pwsh -NoProfile -File deploy/cloudflared/smoke/smoke.ps1 -Port 27183
 
 ## 10. 待 t13 补全
 
-- relay 的真实一键启动命令（Rust 二进制 / `cargo run` / Python 回退）、`docker-compose.yml`。
+- relay 的真实一键启动命令（Rust 二进制 / `cargo run`）、`docker-compose.yml`。
 - 自托管反代（Caddyfile / Nginx server 块含 WS Upgrade 头）示例。
 - CI（`.github/workflows/ci.yml`）与 `docs/GITHUB.md`、`docs/ROADMAP.md` 的 MVP 里程碑勾选。
 - 本文件 §7.3 的真 relay 隧道冒烟结果。

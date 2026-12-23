@@ -11,7 +11,7 @@
 | `relay.env.example` | relay + tunnel 环境变量占位（复制为 `.env`，已 gitignore） |
 | `start-tunnel.ps1` / `stop-tunnel.ps1` | Windows 启停：`-Mode quick`（免账号，URL 随机，演示/冒烟）或 `-Mode named -TunnelName rd-relay`；`-RelayPort` 默认 27183；PID/日志/quick URL 写到 `run/` |
 | `start-tunnel.sh` / `stop-tunnel.sh` | Linux/macOS 同功能：`start-tunnel.sh [quick|named] [tunnel_name] [port]` |
-| `smoke/smoke.ps1` | 冒烟：本地 stub 源站（`origin_stub.py`，零依赖，`/healthz` + WS echo）→ quick tunnel → `https://…/healthz` 与 `wss://…/ws` 文本 + 512 KiB 二进制回显。`-Port` 默认 27183；exit 0 全过 / 3 `TUNNEL_UNAVAILABLE` / 1 失败；结果写 `run/smoke-results.txt` |
+| `smoke/smoke.ps1` | 冒烟：本地 stub 源站（`origin_stub.mjs`，零依赖 Node，`/healthz` + WS echo）→ quick tunnel → `https://…/healthz` 与 `wss://…/ws` 文本 + 512 KiB 二进制回显。`-Port` 默认 27183；exit 0 全过 / 3 `TUNNEL_UNAVAILABLE` / 1 失败；结果写 `run/smoke-results.txt` |
 | `smoke/ws_echo_client.mjs` | 独立的 Node（≥22，内置 WebSocket）WS echo 客户端：`node ws_echo_client.mjs <https-or-http-url> [text]` |
 | `run/` | **运行时产物**（PID、日志、`quick-url.txt`、冒烟结果）——已 gitignore，不提交 |
 

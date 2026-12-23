@@ -44,9 +44,9 @@
 
 | 层 | 决策 | 备选（未选） | 关键理由 |
 |---|---|---|---|
-| **relay** | **Rust**：`axum`（0.7/0.8，以 t14 PoC 锁定版本为准）+ `tokio` + `tokio-tungstenite`/axum ws + `rusqlite`（bundled SQLite）或 `sqlx` + `tower-http`（静态托管）+ `tracing` | Go（gorilla/ws + sqlite）；Node.js（ws + better-sqlite3）；Python（FastAPI + uvicorn + websockets） | 与共享协议库同语言；单二进制、无运行时依赖；二进制帧转发/背压/并发连接性能与内存可预测；`cargo test` 内建集成测试；团队 PoC 已验证工具链（t14） |
+| **relay** | **Rust**：`axum`（0.7/0.8，以 t14 PoC 锁定版本为准）+ `tokio` + `tokio-tungstenite`/axum ws + `rusqlite`（bundled SQLite）或 `sqlx` + `tower-http`（静态托管）+ `tracing` | Go（gorilla/ws + sqlite）；Node.js（ws + better-sqlite3） | 与共享协议库同语言；单二进制、无运行时依赖；二进制帧转发/背压/并发连接性能与内存可预测；`cargo test` 内建集成测试；团队 PoC 已验证工具链（t14） |
 | **共享协议库** | **Rust crate `crates/rd-protocol`**（无 async、无平台依赖）：消息常量、信封与动作校验、24 字节帧头编解码、错误码、测试向量 | 各语言各写一份 | relay 与 PC Agent 复用同一份校验逻辑，避免「两处白名单不一致」；Android/JS 按 PROTOCOL.md §13 向量对齐 |
-| **PC Agent** | **Rust 优先**：`windows`/`windows-sys`（SendInput、DPI、GDI）、`xcap`（或 `scrap`/`windows-capture`）采集、`image`/`jpeg-encoder` 编码、`tokio-tungstenite` WS 客户端、`serde_json` | Python 3.12 + Pillow ImageGrab + ctypes SendInput + `websockets`（t4 原型已验证思路） | 与 relay 共用协议 crate；帧率/CPU 更优；单 exe 分发；风险是 Windows crate 编译时间与 MSVC 工具链，由门禁 G3 判定 |
+| **PC Agent** | **Rust**：`windows`/`windows-sys`（SendInput、DPI、GDI）、`xcap`（或 `scrap`/`windows-capture`）采集、`image`/`jpeg-encoder` 编码、`tokio-tungstenite` WS 客户端、`serde_json` | 不使用 Python（2026-12-23 用户裁定） | 与 relay 共用协议 crate；帧率/CPU 更优；单 exe 分发；风险是 Windows crate 编译时间与 MSVC 工具链，由门禁 G3 判定 |
 | **Android 平台层** | **Kotlin**（core 库 + phone App + tv App）：OkHttp WebSocket、`MediaProjection`、`AccessibilityService`、`EncryptedSharedPreferences`、Leanback | Java；Flutter/RN（跨平台 UI）；Rust via JNI/UniFFI | 平台 API 全为 Java/Kotlin；协程处理采集循环与 WS；无跨语言桥成本；Android 端自成体系（JSON + 帧头仅 ~200 行） |
 | **iOS 控制端** | **PWA（零构建 vanilla JS/CSS，relay 托管） + SwiftUI `WKWebView` 壳** | 原生 SwiftUI 控制器（URLSessionWebSocketTask + 自绘输入层）；Capacitor/Cordova | 一套控制器代码覆盖 iOS/PC 浏览器/Android 浏览器；无构建链、离线可用（SW 仅静态壳）；壳只负责全屏/安全区/键盘/ATS；原生方案列为 post-MVP 回退 |
 | **Rust 复用到 Android/iOS** | **不纳入 MVP** | JNI / UniFFI 把协议/校验共享到 Android | Android 侧协议体量小、Kotlin 直接实现 + 向量测试成本低于引入 NDK/UniFFI 构建链 |
@@ -58,20 +58,20 @@
 
 ### 3.1 relay 语言
 
-| 维度 | Rust (axum/tokio) | Go (net/http + gorilla/ws) | Node.js (ws) | Python (FastAPI/uvicorn) |
+| 维度 | Rust (axum/tokio) | Go (net/http + gorilla/ws) | Node.js (ws) | Python (已否决) |
 |---|---|---|---|---|
 | 二进制帧转发吞吐/内存 | ★★★★★ 零拷贝切片、背压可控 | ★★★★☆ | ★★★☆☆（单线程事件循环 + Buffer 拷贝，需注意背压） | ★★☆☆☆（asyncio + uvicorn 可行但 CPU 密集校验弱） |
 | 单二进制部署 | ★★★★★ | ★★★★★ | ★★☆☆☆（需 node 运行时） | ★★☆☆☆（需解释器 + venv） |
 | 与 PC Agent 共享协议代码 | ★★★★★（同 crate） | ★★☆☆☆ | ★★★☆☆（可共享 JS，但 PC Agent 非 JS） | ★★★☆☆（PC 回退同语言） |
-| 团队/环境可得性 | Rust 1.100.1 已安装但不在 PATH（t14 门禁验证构建） | 未验证（本机可能无 Go） | 需确认 Node 版本（PWA 测试用 Node `node:test`） | Python 3.12 可用（t4 原型环境） |
+| 团队/环境可得性 | Rust 1.100.1 已安装但不在 PATH（t14 门禁验证构建） | 未验证（本机可能无 Go） | 需确认 Node 版本（PWA 测试用 Node `node:test`） | 用户裁定不使用 |
 | 测试生态 | `cargo test` + `tokio::test` 内建 | `go test` | `node --test` | `unittest`/`pytest` |
 | 长期演进（加密、P2P 信令、QUIC） | ★★★★★ | ★★★★☆ | ★★★☆☆ | ★★★☆☆ |
 
-**结论**：首选 Rust；**Python 3.12 + FastAPI/uvicorn/websockets 作为 relay 回退**（与 PC Agent 回退同语言、t4 已验证环境可用）。Go/Node 不作为回退（与团队既有 PoC 证据不符）。
+**结论**：Rust。**不使用 Python 回退**（2026-12-23 用户裁定）；Rust 构建/性能失败时停在门禁，评审非 Python 替代方案。
 
 ### 3.2 PC Agent 语言
 
-| 维度 | Rust（windows/xcap/ image） | Python（Pillow ImageGrab + ctypes SendInput） | C#/.NET |
+| 维度 | Rust（windows/xcap/ image） | Python（已否决） | C#/.NET |
 |---|---|---|---|
 | 采集性能（JPEG 编码 12–15 fps @960/1280） | ★★★★★ | ★★★☆☆（Pillow JPEG 编码 + GIL，需限帧） | ★★★★★ |
 | 输入注入实现 | `SendInput` 经 `windows` crate 直接调用 | `ctypes` 调 `user32.SendInput`（t4 已跑通原型思路） | P/Invoke |
@@ -79,7 +79,7 @@
 | 与 relay 共享协议 | 同 crate | 需 Python 副本 | 需另写 |
 | 环境风险 | MSVC 链接器/Windows crate 编译时间；`xcap` API 变动 | 低（当前环境可跑） | 需 .NET SDK（未验证） |
 
-**结论**：首选 Rust；**Python 回退**允许 PC 单独回退（门禁 G3 失败时），协议一致性靠 `tests/e2e/vectors` 与共享测试向量保证。
+**结论**：Rust；**不使用 Python 回退**（2026-12-23 用户裁定）。协议一致性靠 `tests/e2e/vectors` 与共享测试向量保证。
 
 ### 3.3 Android 平台层
 
@@ -114,7 +114,7 @@
 ### G1 — Rust 工具链（t14 / relay-dev）
 - **通过条件**：能执行 `cargo --version`（显式路径或加入 PATH）并成功创建/构建最小 crate；`CARGO_TARGET_DIR` 设为 ASCII 路径可完成链接；记录 rustc/cargo 版本、依赖下载耗时。
 - **已有证据**：Rust 1.100.1 存在于 `D:\AItool\rust\cargo\bin\cargo.exe`（不在 PATH）。
-- **失败处置**：无法构建 → 启用 §7 回退（relay 与 PC 分别回退 Python）。
+- **失败处置**：无法构建 → 停在门禁，修复 Rust 工具链；不使用 Python 回退。
 
 ### G2 — relay PoC：axum + tokio WebSocket 二进制帧转发（t14 / relay-dev）
 - **通过条件**：
@@ -122,7 +122,7 @@
   2. 100 帧 × 100 KB 连续转发不丢、不乱序（或按背压策略可控丢弃），单帧延迟 < 50 ms（本机回环）；
   3. 非法帧头被拒；
   4. 记录 build 时间、二进制约大小、启动耗时。
-- **失败处置**：构建/依赖不可用或性能不达标 → relay 回退 Python（FastAPI + uvicorn + websockets），`docs/spikes/rust.md` 记录确切报错。
+- **失败处置**：构建/依赖不可用或性能不达标 → 停在门禁，记录确切报错并评审非 Python 替代；不使用 Python 回退。
 
 ### G3 — PC Agent crates：Windows 采集 + SendInput 编译与自检（t4 / t14 / pc-dev）
 - **通过条件**：
@@ -130,7 +130,7 @@
   2. 本机 Windows 实际运行：截取主显示器一帧并编码 JPEG（记录尺寸/耗时）；通过 `SendInput` 在安全区域完成一次鼠标移动+点击与一次文本输入；
   3. 无管理员权限下的边界记录（UIPI/UAC 观察）；
   4. 若采用 `xcap`，记录其 DXGI/GDI 行为与失败回退选项。
-- **失败处置**：Rust 采集/注入 crate 无法编译或运行不达标 → PC Agent 回退 Python（Pillow + ctypes SendInput + websockets），relay 与协议 crate 不受影响。
+- **失败处置**：Rust 采集/注入 crate 无法编译或运行不达标 → 停在门禁，记录确切报错并评审非 Python 替代；不使用 Python 回退。
 
 ### G4 — Android 跨语言向量一致（t3 / t9）
 - **通过条件**：Kotlin `rd-protocol` 副本通过 PROTOCOL §13 全部向量（帧头 golden vector、JSON 信封、坐标映射、非法动作反例）；`BackendManager` 状态机转移表单测覆盖 ARCHITECTURE §5.5 的 6 条规则。
@@ -168,8 +168,8 @@
 ## 6. 生效与记录方式
 
 - 本 ADR 随 t1 产出一并通过（MVP 默认决策）。
-- t14（`docs/spikes/rust.md`）、t4（`docs/spikes/pc.md`）完成后，relay-dev / pc-dev 在各自模块 README 引用门禁证据；**若门禁失败，在 `docs/spikes/rust.md` 写明确切命令与报错并启用 §7 回退，同时在 `docs/TEST_REPORT.md` 标注**。
-- 任何对语言/框架的偏离（例如用 Python 实现 relay）都必须在本 ADR 末尾「修订记录」追加一条，不得只在代码里默默切换。
+- t14（`docs/spikes/rust.md`）、t4（`docs/spikes/pc.md`）完成后，relay-dev / pc-dev 在各自模块 README 引用门禁证据；**若门禁失败，在 `docs/spikes/rust.md` 写明确切命令与报错，停在门禁并评审非 Python 替代，同时在 `docs/TEST_REPORT.md` 标注**。
+- 任何对语言/框架的偏离都必须在本 ADR 末尾「修订记录」追加一条，不得只在代码里默默切换；**禁止引入 Python 实现或 Python 运行时依赖**（2026-12-23 用户裁定）。
 
 ---
 
@@ -177,13 +177,13 @@
 
 | 模块 | 触发条件 | 回退 | 影响 |
 |---|---|---|---|
-| relay | G1/G2 失败（无法构建、依赖不可用、性能不达标） | **Python 3.12 + FastAPI + uvicorn + `websockets`（或 `starlette` WebSocket）+ sqlite3（内置）**；目录 `relay/` 内保持 REST/WS 路径、状态机、错误码与 PROTOCOL v1 完全一致；测试命令 `python -m unittest discover -s relay/tests -v` | 协议不变；部署需 Python 运行时；`crates/rd-protocol` 仅 PC Agent 使用或 PC 同回退 |
-| PC Agent | G3 失败 | **Python 3.12 + Pillow（ImageGrab、JPEG 编码）+ ctypes（SendInput / DPI）+ `websockets`**；协议字段不变；测试 `python -m unittest discover -s agents/pc/tests -v` | 需 Python 运行时；性能目标降为 ≥8 fps @960（文档记录实测） |
+| relay | G1/G2 失败（无法构建、依赖不可用、性能不达标） | **不启用 Python 回退**；停在门禁，修复 Rust 工具链/依赖，或评审非 Python 替代方案 | 可能延后交付；不得引入 Python 运行时 |
+| PC Agent | G3 失败 | **不启用 Python 回退**；停在门禁，修复 Rust 采集/注入或评审非 Python 替代方案 | 可能延后交付；不得引入 Python 运行时 |
 | Android | 无 JDK/SDK（环境限制，非设计失败） | 不回退语言；交付源码 + Gradle 配置 + 静态校验 + 未验证清单 | 真机验证延后 |
 | iOS 壳 | 无 macOS | 不回退；PWA 在 Safari 可直接使用；壳代码静态交付 | 真机验证延后 |
 | 共享协议 | 任一 Rust 模块回退 | 回退语言实现自己的协议校验，并跑 `tests/e2e/vectors` 全部向量 | 需 QA 向量作为真源 |
 
-**注意**：回退是「按模块独立」的——relay 用 Python 不强迫 PC 用 Python，反之亦然；两者之间的契约只有 PROTOCOL.md。
+**注意**：2026-12-23 用户裁定项目不使用 Python；原 Python 回退路径作废。契约仍只有 PROTOCOL.md。
 
 ---
 

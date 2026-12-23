@@ -79,17 +79,17 @@
 
 | 目录 | 语言（ADR） | 负责 task | 必须做 | 明确不做 |
 |---|---|---|---|---|
-| `relay/` | Rust（axum + tokio + SQLite）；回退 Python FastAPI（见 ADR §5） | t6 relay-dev | PROTOCOL §2–§12 的服务端全部：注册、配对、鉴权、会话状态机、转发、帧校验、drop-oldest、心跳、限流、审计、静态托管 | 不解析 JPEG 内容；不做转码；不持久化帧 |
+| `relay/` | Rust（axum + tokio + SQLite）；不使用 Python | t6 relay-dev | PROTOCOL §2–§12 的服务端全部：注册、配对、鉴权、会话状态机、转发、帧校验、drop-oldest、心跳、限流、审计、静态托管 | 不解析 JPEG 内容；不做转码；不持久化帧 |
 | `crates/rd-protocol/` | Rust 库（无 async） | t6（relay-dev，pc-dev 消费） | 消息常量、信封/动作校验、帧头编解码、错误码；单元测试向量 | 不做网络 IO、不做平台 API |
 | `clients/web/` | 零构建 vanilla JS/CSS（ES modules）+ PWA（manifest + service worker 仅缓存静态壳） | t7 ios-dev | 配对/设备列表/会话/帧渲染/输入映射/模式与流控制/重连/统计；`node --test clients/web/tests` 纯函数测试 | 不直接连 host；不保存帧到持久存储；不实现 host 功能 |
 | `clients/ios/` | SwiftUI + WKWebView 壳（Xcode 工程，本机无 macOS 不编译，标注） | t7 ios-dev | 全屏 WKWebView 加载 PWA（relay URL 可配置）、安全区、禁止休眠、软键盘、TB 级 ATS 配置说明 | 不重写业务逻辑（全部复用 PWA） |
-| `agents/pc/` | Rust 优先（windows/xcap/SendInput 等），回退 Python（Pillow + ctypes） | t8 pc-dev | 注册/配对码/WS 客户端/会话/采集（主显示器→JPEG）/SendInput 输入/模式固定 `nonroot`（PC 无 root，`backend.active="native"` 映射见 §5.5）/日志 | 不控制锁屏/UAC 安全桌面；不支持多显示器 |
+| `agents/pc/` | Rust（windows/xcap/SendInput 等）；不使用 Python | t8 pc-dev | 注册/配对码/WS 客户端/会话/采集（主显示器→JPEG）/SendInput 输入/模式固定 `nonroot`（PC 无 root，`backend.active="native"` 映射见 §5.5）/日志 | 不控制锁屏/UAC 安全桌面；不支持多显示器 |
 | `agents/android/core/` | Kotlin 库（OkHttp WebSocket） | t9 android-dev | 协议客户端、JSON/帧编解码（与 Rust/JS 同向量）、token 持久化（EncryptedSharedPreferences）、配对流程、`RootBackend`、`NonRootBackend`、`BackendManager`（状态机 §5）、错误模型 | 不含 UI；不执行任意 shell |
 | `agents/android/phone/` | Kotlin Android App | t10 android-dev | 首启引导（配对码显示、MediaProjection 授权、无障碍开启引导、root 检测）、前台服务、模式切换 UI、作为 host 的完整链路 | 不作为 controller 的独立 App（用 PWA） |
 | `agents/android/tv/` | Kotlin Android TV App（Leanback） | t11 tv-dev | Leanback 入口、大屏配对码、DPAD 焦点导航、TV 采集/注入后端（§5.4）、adb 安装说明 | 不作为 controller |
-| `tests/e2e/` | Python 或 Node 测试脚本 + 假 controller/host | t12 qa | 回环 E2E、协议负向用例、安全验收、`docs/TEST_REPORT.md` | 不改产品代码（缺陷回报 lead） |
+| `tests/e2e/` | Node 测试脚本 + 假 controller/host | t12 qa | 回环 E2E、协议负向用例、安全验收、`docs/TEST_REPORT.md` | 不改产品代码（缺陷回报 lead） |
 | `docs/` | Markdown | t1（基线）+ 各 spike | 本基线 4 篇 + `docs/spikes/*.md` + `docs/TEST_REPORT.md` + `docs/DEPLOY.md` + `docs/ROADMAP.md` + `docs/GITHUB.md`（t13） | — |
-| `.github/workflows/ci.yml` | GitHub Actions | t13 architect | 按实际工具链跑 Rust/Node/Python 测试与静态检查 | 不提交密钥 |
+| `.github/workflows/ci.yml` | GitHub Actions | t13 architect | 按实际工具链跑 Rust/Node 测试与静态检查 | 不提交密钥 |
 
 **依赖方向（禁止反向）**：
 `clients/*` → 协议（按 PROTOCOL.md 实现）；`agents/pc` → `crates/rd-protocol`；`relay` → `crates/rd-protocol`；`agents/android/*` → `agents/android/core`；`tests/e2e` → 只通过 HTTP/WS 黑盒访问 relay 与进程；任何模块不得 import 另一个模块的内部实现；协议常量只从 PROTOCOL.md 同步。
@@ -292,7 +292,7 @@ PC Agent 无 root/nonroot 之分：`backend.requested="nonroot"`（固定）、`
 │  │  ├─ index.html  app.js  styles.css  manifest.webmanifest  sw.js  src/(protocol, input, ui)  tests/
 │  └─ ios/                       # SwiftUI WKWebView 壳 + Xcode 工程      [t7 ios-dev]
 ├─ agents/
-│  ├─ pc/                        # Windows PC Agent（Rust 优先 / Python 回退） [t8 pc-dev]
+│  ├─ pc/                        # Windows PC Agent（Rust） [t8 pc-dev]
 │  └─ android/
 │     ├─ core/                   # Kotlin 共享核心库                      [t9 android-dev]
 │     ├─ phone/                  # 手机 Agent App                          [t10 android-dev]
@@ -454,7 +454,7 @@ macOS/Xcode 编译 WKWebView 壳与 iOS 真机；Android 真机 MediaProjection/
 | R6 | iOS WKWebView 对非 localhost 的 `ws://` 受 ATS 限制 | SECURITY §4 + ADR §4：生产必须 TLS 反代（`wss://`） |
 | R7 | 各成员并行 spike 可能产出与协议不同的字段命名 | 以 PROTOCOL.md 为准；spike 文档只记录平台事实与风险；发现冲突通知 architect 而不是私改字段 |
 | R8 | 团队无真机（Telegram/测试设备）导致部分验收仅能回环/模拟 | TEST_REPORT 分「已验证 / 本环境不可验证」两栏；不伪称通过 |
-| R9 | §5.5 规则 2 原文「MediaProjection 授权且 Accessibility 已启用，至少其一可采集」措辞歧义（t3 模型实现时提出） | **t3 裁定（2026-12-23）**：「非 root 就绪」= `MediaProjection` 已授权（采集是会话定义能力）；Accessibility 仅决定输入能力，未启用 → 仅观看（`capabilities.input.*` 为空/`none`）。已回写 §5.5 规则 2、PROTOCOL §11.3、`experiments/android/model/backend_fsm.py`；详见 `docs/spikes/android.md` §6.3 |
+| R9 | §5.5 规则 2 原文「MediaProjection 授权且 Accessibility 已启用，至少其一可采集」措辞歧义（t3 模型实现时提出） | **t3 裁定（2026-12-23）**：「非 root 就绪」= `MediaProjection` 已授权（采集是会话定义能力）；Accessibility 仅决定输入能力，未启用 → 仅观看（`capabilities.input.*` 为空/`none`）。已回写 §5.5 规则 2、PROTOCOL §11.3 与 Kotlin `BackendStateMachine.kt`；详见 `docs/spikes/android.md` §6.3 |
 | R10 | **公网接入与 P2P 被混为一谈**（用户说法「p2p 打洞 / cloudflare 打洞隧道」） | **t15 裁定（2026-12-23）**：Cloudflare Tunnel = 反向隧道/托管 Ingress，不是打洞；MVP 用它把 relay 暴露到公网（HTTP/WSS 同源，免公网 IP/端口映射/证书）；relay 仍是唯一数据面；TLS 终止在 Cloudflare 边缘，relay 见明文（MVP 无 E2E）。真正 WebRTC P2P 不进 MVP（双端 CGNAT 打洞失败需 TURN），列 ROADMAP M5。见 ADR-002 |
 | R11 | **默认端口 8787 与常见端口冲突**（用户新规，2026-12-23） | 全仓默认改 **27183**（`RELAY_PORT` 可覆盖）；代码默认由 relay-dev 改（t6），e2e 默认由 qa 改，文档/部署脚本由 architect 改；本机冒烟见 DEPLOY §9 |
 

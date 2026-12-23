@@ -1,5 +1,7 @@
 # Spike：Windows PC 采集与输入注入实测（t4 / spike-pc）
 
+> **历史记录（2026-12-23）**：用户已裁定项目不使用 Python。本文件保留当时 Python 原型的实测数据作为设计证据；所有 Python 脚本已移除，正式实现为 Rust（`agents/pc/`）。文中的 `python ...` 命令与 `.py` 路径仅作历史记录，不再可执行。
+
 - 状态：**已在本机 Windows 实测**（2026-12-23，真实桌面、单一 2560×1600 @150% 显示器、提权进程会话 1 console）。
 - 适用版本：Windows 10 22H2（10.0.19045）/ Windows 11（API 相同，本机仅 Win10 实测）。
 - 关联：`docs/PROTOCOL.md` §5.5/§5.6/§6/§7/§9、`docs/ARCHITECTURE.md` §5.5、`docs/ADR-001-stack.md` G3、后续实现 t14（`agents/pc/`）。

@@ -203,7 +203,7 @@ relay 在每个入站消息上按 `(role, 连接身份, session 表中该 sessio
 
 ### 9.2 仓库与依赖
 - `.gitignore` 覆盖 `.agent-teams/`、`.env*`（除 `.env.example`）、`secrets/`、`*.pem/*.key/*.p12`、`target/`、`build/`、`dist/`、`*.apk/*.aab/*.keystore/*.jks`、`data/`、`runtime/`、`logs/`、`*.db*`。
-- 提交 `Cargo.lock`（relay / pc-agent）锁定依赖；Python 回退路径使用 `requirements.txt` 精确版本（`==`）；Node 测试不引入运行时依赖（内置 `node:test`）。
+- 提交 `Cargo.lock`（relay / pc-agent）锁定依赖；项目不使用 Python；Node 测试不引入运行时依赖（内置 `node:test`）。
 - CI（t13）不得打印 secrets；不在 PR 中回显 `.env`；可选 `gitleaks`-style 简单扫描（正则 `rdt_[A-Za-z0-9_-]{43}`、`-----BEGIN .* PRIVATE KEY-----`）作为 CI 步骤。
 - 示例配置（`.env.example`）只含占位值。
 

@@ -1,5 +1,7 @@
 # Spike：Android 手机作为 host 的采集与注入路径及 root 边界（t3）
 
+> **历史记录（2026-12-23）**：用户已裁定项目不使用 Python。历史 Python 参考模型已移除，正式实现为 Kotlin（`agents/android/core/`）；文中的 Python 代码、`python` 命令与 `.py` 路径仅作设计记录，不再可执行。
+
 - 状态：**定稿（桌面研究 + 可执行参考模型）；全部运行时行为未真机验证**
 - 适用版本：Android 11（API 30）– Android 14（API 34）；`targetSdk = 34`。Android 8–10 仅作兼容参考（不在验收矩阵）。Android 15+ 不在范围。
 - 关联：`docs/ARCHITECTURE.md` §5（后端抽象）、`docs/PROTOCOL.md` §5.5/§6/§7/§9/§11.3、`docs/SECURITY.md` §7、`docs/spikes/tv.md`（TV 侧结论）；实现任务 t9（`agents/android/core/`）与 t10（`agents/android/phone/`）。
@@ -619,6 +621,7 @@ Select-String -Path $f.FullName -Pattern '^SPIKE\|(device|root|nonroot)\|'
 | 2026-12-23 | **root `input text` 口径收紧**（模型与冻结文档对齐） | ARCHITECTURE §5.2 文本行、SECURITY §7.3、PROTOCOL §6.2 注释：编码后 token 须过 `^[A-Za-z0-9_.%-]+$`；其余（非 ASCII、其它可打印标点、字面 `%s`）→ `UNSUPPORTED_ACTION` |
 | 2026-12-23 | 新增参考模型与探针脚本 | `experiments/android/model/{backend_fsm,root_whitelist}.py` + 测试（82 用例 OK）；`experiments/android/scripts/{device_spike.sh,run_spike.ps1}` |
 | 2026-12-23 | 未改动项（确认一致） | PROTOCOL §7 帧头（v1.1 u32 BE）与 §9 流策略、§5.5 capabilities 枚举、SECURITY §7.2 非 root 注入边界 |
+| 2026-12-23 | **t9 核心库落地** | 新增 `agents/android/core/`（Kotlin，AGP 8.13.2 / Kotlin 2.0.20 / OkHttp 4.12.0）：协议/帧/配对/凭据存储、`RootWhitelist`+`RootBackend`+`SuExecutor`、`NonRootBackend`+`MediaProjectionCapture`+`ProjectionService`+`RdAccessibilityService`、`BackendStateMachine`+`BackendManager`、`HostAgent`；与参考模型语义对齐（§16）。JVM 单测 78 项全过；真机项未验证 |
 
 ---
 
@@ -633,3 +636,33 @@ Select-String -Path $f.FullName -Pattern '^SPIKE\|(device|root|nonroot)\|'
 - `input` / `screencap` / `screenrecord` / `wm`：AOSP `frameworks/base/cmds/`（`input`、`screencap`、`screenrecord`）
 - 受限设置（侧载 App 无障碍开关）：<https://developer.android.com/guide/topics/manifest/manifest-application> / Android 13 行为变更文档 `[B]`
 - 本仓库：`docs/spikes/tv.md`（TV 侧结论 F1–F6）、`tests/e2e/vectors/`（帧向量，QA 提供）
+
+---
+
+## 16. t9 实现落地：`agents/android/core/`（Kotlin 共享核心）
+
+> 参考模型 `experiments/android/model/*.py`（t3）→ Kotlin 正式实现（t9）。源码与 API 见 `agents/android/core/README.md`。
+
+### 16.1 与参考模型对照
+
+| 参考模型（t3） | Kotlin 实现（t9） | 一致性 |
+|---|---|---|
+| `root_whitelist.py`（白名单命令构建、文本编码、`KEYCODE_MAP` 34 项、探测失败分类） | `root/RootWhitelist.kt`（`planId/planWmSize/planScreencap/planTap/Swipe/Roll/Keyevent/Text`、`buildRootCommand`、`encodeRootText`、`parseSuIdOutput`、`parseWmSize`、`classifyProbeFailure`） | 语义逐条移植：同白名单二进制（`id`、`wm size`、`screencap -p`、`input tap|swipe|roll|keyevent|text`）、同 `SAFE_TOKEN_RE=^[A-Za-z0-9_.%-]+$`、同 ASCII 0x20–0x7E 文本约束（1–1024 字符 / ≤4096 B，非 ASCII 与字面 `%s` → `UNSUPPORTED_ACTION`）、同 drag 50–3000 ms、scroll ±20、同 `KEYCODE_MAP`；支持 3 种 su 启动形态（`SU_C`/`SU_0_SH_C`/`SU_0_ARGV`） |
+| `backend_fsm.py`（模式/回退/3 次失败/权限事件/输出动作） | `backend/BackendStateMachine.kt` + `backend/BackendManager.kt` | 规则 1–7 与 §8 表一致：`AUTO` 探测→root/回退；`ROOT` 不可用即回退；`NONROOT` 不探测 root；root 运行期 3 次失败（采集或 `ACTION_FAILED`）→ `root_available=false` + `STOP_ROOT_CAPTURE` + 回退 `nonroot`（`root_command_failed`）；`ProjectionStopped` → 会话中 `SESSION_CLOSE(backend_lost)`；`ModeSet` 恒回 `mode.state`（远程禁切 `FORBIDDEN`、未知模式 `INVALID_ACTION`）；能力门禁在 `BackendManager.dispatch` 先行（不触达后端、不计失败） |
+| `device_spike.sh` / `run_spike.ps1`（真机探针） | `nonroot/ProjectionService.kt`、`MediaProjectionCapture.kt`、`RdAccessibilityService.kt`、`root/RootBackend.kt`、`SuExecutor.kt` | 组件实现与探针假设一致；**真机行为仍未验证**（见 §13） |
+
+### 16.2 新增实现范围（超出参考模型的工程件）
+
+- 协议层：`protocol/{Protocol,Json,Errors,Envelope,Capabilities,StreamConfig,InputAction,FrameCodec}.kt`（零依赖 JSON、25 错误码、24 B 帧头 `"RD"` v1、3 档流策略 + 自适应降档）。
+- 连接层：`ws/{Transport,OkHttpTransport,ProtocolClient}.kt`（hello 5 s 超时、ping 10 s/pong 30 s 超时、指数退避、不可重试 close code 4001/4002/4005/4006/4011）。
+- 配对与凭据：`pairing/{RelayRestClient,PairingManager}.kt`、`store/{TokenStore,EncryptedTokenStore}.kt`（REST `/api/v1/*`，token 只走 `Authorization` 头与 `hello` payload）。
+- 编排：`host/HostAgent.kt`（`session.invite→accept(h-reply)`、`session.opened→stream.state+mode.state`、`input` 路由与 `ref`、`mode.get/set`、`stream.configure`、采集循环/节流/降档、`Observer` 输出 `HostAction`）。
+- Android 组件：`ProjectionService`（`foregroundServiceType="mediaProjection"`，Android 14 `MediaProjection.Callback`）、`RdAccessibilityService`（API 31+ `GLOBAL_ACTION_DPAD_*`；API 28–30 Enter/DpadCenter 走焦点节点 `ACTION_CLICK` 启发式）、`AndroidFrameEncoder`（PNG/Bitmap → JPEG）。
+
+### 16.3 验证证据（2026-12-23，本机）
+
+- 环境：JDK 17 `D:\AItool\jdk17`、Android SDK `D:\AItool\android-sdk`、Gradle 8.14.6、AGP 8.13.2、Kotlin 2.0.20、OkHttp 4.12.0。
+- 工作区路径含非 ASCII（`D:\Documents\远程桌面`）导致 Gradle test worker `@argfile` 在 GBK 下乱码（`ClassNotFoundException`）；用目录联接 `C:\Users\Z\AppData\Local\Temp\rd-android → agents/android` 规避。
+- `:core:testDebugUnitTest`：**78 tests, 0 failures**（`HostAgentTest` 36、`RelayRestClientTest` 22、`ProtocolClientTest` 20）。
+- `:core:assembleDebug`：成功，`core-debug.aar` 340,785 B。
+- 未验证：真机/模拟器上的 MediaProjection 像素路径、前台服务通知与 Android 10/13/14 权限、AccessibilityService 手势与 `ACTION_SET_TEXT`、Keystore 加密存储、真实 `su` 授权/SELinux、真实 WebSocket 断线重连。需按 §11 格式回填 §13 表。
