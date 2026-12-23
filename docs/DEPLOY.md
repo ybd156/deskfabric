@@ -350,7 +350,7 @@ CI 见 `.github/workflows/ci.yml`（4 个 job：`rust`、`node`、`pc-agent`、`
 | 项 | 值 |
 |---|---|
 | 服务器 | `192.168.150.100`（内网），公网 IP `203.88.113.214`；Debian 12，2C / 2G + 5G swap |
-| 域名 | `relay.683868.xyz` → A 记录指向 `203.88.113.214`（建议 Cloudflare **DNS only / 灰云**；走代理也可，但长连接与真实 IP 不如直连） |
+| 域名 | `relay.683868.xyz` → A 记录指向 `203.88.113.214`（当前经 Cloudflare **代理 / 橙云**：`104.21.29.64`、`172.67.148.139`；灰云直连也可，见 11.4） |
 | 进程 | systemd `deskfabric-relay.service`，`/opt/deskfabric-relay/relay`，只监听 `127.0.0.1:27183` |
 | 反代 | 1Panel OpenResty 容器（host 网络）：`/opt/1panel/www/conf.d/relay.683868.xyz.conf` + `/opt/1panel/www/sites/relay.683868.xyz/proxy/root.conf` |
 | 证书 | `/opt/1panel/www/sites/relay.683868.xyz/ssl/{fullchain.pem,privkey.pem}`（DNS 生效前为自签占位，之后换 ACME） |
@@ -422,7 +422,25 @@ curl.exe https://relay.683868.xyz/healthz                 # → {"devices_online
 curl.exe -i --http1.1 -H "Connection: Upgrade" -H "Upgrade: websocket" -H "Sec-WebSocket-Version: 13" -H "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==" https://relay.683868.xyz/ws
 ```
 
-2026-12-24 实测（服务器本机 `--resolve`）：`/healthz` 200、`/ws` 101、80→443 301、relay `active`；**公网解析待加 DNS A 记录**。
+2026-12-24 实测（服务器本机 `--resolve`）：`/healthz` 200、`/ws` 101、80→443 301、relay `active`。
+
+2026-12-24 00:52（配好 DNS + 证书后，从本机经公网）：
+
+```
+https://relay.683868.xyz/healthz  → 200 {"devices_online":0,"proto":1,"status":"ok",...}（CF 边缘证书校验通过）
+https://relay.683868.xyz/ws       → HTTP/1.1 101 Switching Protocols (Server: cloudflare)
+```
+
+### 11.4 Cloudflare 代理 + 1Panel 1PWAF 踩坑（2026-12-24 实测）
+
+DNS 加好后经 Cloudflare（橙云）访问一直 403，页面是 1Panel 的「网站不存在」。排查结论：
+
+1. **1PWAF 有自己的站点白名单**：`/opt/1panel/apps/openresty/openresty/1pwaf/data/conf/sites.json`（JSON 数组，每项 `{"key":"host","domains":["host"],"host":["host:80"]}`）。未登记的主机由 lua 直接返回 403 `unknown.html`，与 nginx vhost、1Panel 站点是否建好无关。
+2. 该文件在 OpenResty **init 阶段读取并缓存**，`nginx -s reload` 不生效；必须 `docker restart 1Panel-openresty-vb9a`（约 3 秒，其它站点中断数秒）。重启后 `relay.683868.xyz/healthz` 经公网 IP 与 Cloudflare 均 200。
+3. 配套两处（脚本里都做了，幂等）：`1pwaf/data/sites/relay.683868.xyz/config.json`（从已有站点模板复制，`"state":"on"` 全改 `"off"`，避免 WAF/CC 误杀长连接）；`1pwaf/data/db/waf/websites.db` 的 `websites(value)` 表登记主机名。
+4. Cloudflare SSL/TLS 模式：源站为自签证书时 **Full** 可用；换成 ACME 正式证书后建议 **Full (strict)**。橙色代理下 WebSocket 空闲约 100 秒会被 CF 断开，relay 的 ping/pong 心跳（≤ 心跳周期）可保活；客户端真实 IP 取 `CF-Connecting-IP`（relay 开了 `RELAY_TRUST_PROXY=1`，按 `X-Forwarded-For` 取链首，CF 场景下即客户端 IP）。
+5. 本次 ACME：`acme.sh --issue -d relay.683868.xyz -w /opt/1panel/apps/openresty/openresty/root --keylength ec-256`（HTTP-01 经 CF 回源 80 可通）。acme.sh 默认 CA 为 **ZeroSSL**：`issuer=ZeroSSL ECC DV SSL CA 3`，`notAfter=2027-03-23`。`--install-cert ... --ecc --fullchain-file .../ssl/fullchain.pem --key-file .../ssl/privkey.pem --reloadcmd "docker exec 1Panel-openresty-vb9a nginx -s reload"` 后源站证书 `Verify return code: 0 (ok)`。续期由 acme.sh 安装时写入的 cron 负责。
+6. `deploy/relay-server/setup-relay-server.sh` 已包含以上全部步骤（1PWAF 注册 → 需要时重启容器 → 证书缺失才签发/安装），可安全重复执行。
 
 ### 11.4 安全说明
 

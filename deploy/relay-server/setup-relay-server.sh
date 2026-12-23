@@ -96,10 +96,65 @@ systemctl restart deskfabric-relay
 sleep 1
 systemctl is-active deskfabric-relay
 ss -ltnp | grep 27183 || true
+
+# --- 1Panel 1PWAF：未登记的站点会被 lua 拦截为 403「网站不存在」---
+# 真正的白名单是 1pwaf/data/conf/sites.json，读于 init 阶段并缓存到 shared dict，
+# 因此新增站点后必须重启 OpenResty 容器（reload 不够）。
+PWAF_DATA=/opt/1panel/apps/openresty/openresty/1pwaf/data
+if [ -d "$PWAF_DATA" ]; then
+  mkdir -p "$PWAF_DATA/sites/relay.683868.xyz/rules"
+  if [ ! -f "$PWAF_DATA/sites/relay.683868.xyz/config.json" ] && [ -d "$PWAF_DATA/sites/music.683868.xyz" ]; then
+    cp "$PWAF_DATA/sites/music.683868.xyz/config.json" "$PWAF_DATA/sites/relay.683868.xyz/config.json"
+    # 新站点默认关闭 1PWAF 的 WAF/CC，避免误杀远程桌面长连接与 WebSocket
+    sed -i 's/"state":"on"/"state":"off"/g' "$PWAF_DATA/sites/relay.683868.xyz/config.json"
+  fi
+  if [ -f "$PWAF_DATA/db/waf/websites.db" ]; then
+    sqlite3 "$PWAF_DATA/db/waf/websites.db" \
+      "INSERT INTO websites(value) SELECT 'relay.683868.xyz' WHERE NOT EXISTS (SELECT 1 FROM websites WHERE value='relay.683868.xyz');" || true
+  fi
+  SITES_JSON="$PWAF_DATA/conf/sites.json"
+  RELAY_IN_SITES=$(python3 - "$SITES_JSON" <<'PY'
+import json,sys
+p=sys.argv[1]
+try:
+    d=json.load(open(p))
+except Exception:
+    d=[]
+if any(s.get("key")=="relay.683868.xyz" for s in d):
+    print("yes")
+else:
+    d.append({"key":"relay.683868.xyz","domains":["relay.683868.xyz"],"host":["relay.683868.xyz:80"]})
+    json.dump(d,open(p,"w"),ensure_ascii=False)
+    print("no")
+PY
+)
+  if [ "$RELAY_IN_SITES" = "no" ]; then
+    echo "1PWAF sites.json: registered relay.683868.xyz -> restarting OpenResty (brief downtime)"
+    docker restart 1Panel-openresty-vb9a >/dev/null
+    sleep 3
+  fi
+fi
+
 docker exec 1Panel-openresty-vb9a nginx -t 2>&1 | tail -2
 docker exec 1Panel-openresty-vb9a nginx -s reload
 sleep 1
-echo '--- healthz via nginx (self-signed) ---'
+
+# --- 正式证书（acme.sh，HTTP-01 webroot）。DNS 生效后自动签发；证书失效不阻断脚本 ---
+ACME=/root/.acme.sh/acme.sh
+CERT_DIR=/root/.acme.sh/relay.683868.xyz_ecc
+if [ -x "$ACME" ]; then
+  if [ ! -f "$CERT_DIR/fullchain.cer" ]; then
+    HOME=/root "$ACME" --issue -d relay.683868.xyz -w /opt/1panel/apps/openresty/openresty/root --keylength ec-256 || \
+      echo "WARN: acme.sh issue failed (DNS not propagated yet?) - keeping current cert"
+  fi
+  if [ -f "$CERT_DIR/fullchain.cer" ] && ! grep -q ZeroSSL "$SITE/ssl/fullchain.pem" 2>/dev/null && ! openssl x509 -in "$SITE/ssl/fullchain.pem" -noout -issuer 2>/dev/null | grep -qiE 'ZeroSSL|Let.s Encrypt'; then
+    HOME=/root "$ACME" --install-cert -d relay.683868.xyz --ecc \
+      --fullchain-file "$SITE/ssl/fullchain.pem" --key-file "$SITE/ssl/privkey.pem" \
+      --reloadcmd "docker exec 1Panel-openresty-vb9a nginx -s reload" || true
+  fi
+fi
+
+echo '--- healthz via nginx ---'
 curl -sk --resolve relay.683868.xyz:443:127.0.0.1 https://relay.683868.xyz/healthz -o /dev/null -w '%{http_code}\n' || true
 curl -sk --resolve relay.683868.xyz:443:127.0.0.1 https://relay.683868.xyz/healthz
 echo
