@@ -1,0 +1,316 @@
+{
+  "protocol": "proto 1 (erratum v1.1, 2026-12-23)",
+  "spec": "docs/PROTOCOL.md §7 (binary frame) / §13 (conformance vectors); jpeg_bytes = u32 BE at offset 20..23, no reserved field",
+  "constants": {
+    "header_bytes": 24,
+    "min_frame_bytes": 28,
+    "max_frame_bytes": 524288,
+    "min_jpeg_bytes": 4,
+    "max_jpeg_bytes": 524264,
+    "max_dimension": 7680
+  },
+  "golden_hex": "5244010100000001000001A2A126BC0003C0021C0000000CFFD8FFE000104A464946FFD9",
+  "golden_fields": {
+    "seq": 1,
+    "capture_ts_ms": 1798000000000,
+    "width": 960,
+    "height": 540,
+    "jpeg_bytes": 12
+  },
+  "vectors": [
+    {
+      "name": "golden_960x540",
+      "group": "golden",
+      "source": "PROTOCOL.md §7 Golden vector / §13(1)",
+      "description": "36-byte golden frame: 24B header + 12B pseudo JPEG; jpeg_bytes=12 as u32 BE at 20..23",
+      "size_bytes": 36,
+      "header_hex": "5244010100000001000001a2a126bc0003c0021c0000000c",
+      "payload_hex": "ffd8ffe000104a464946ffd9",
+      "expected": {
+        "outcome": "VALID",
+        "error_code": null,
+        "close_code": null
+      }
+    },
+    {
+      "name": "boundary_jpeg_bytes_65536",
+      "group": "boundary_positive",
+      "source": "PROTOCOL.md §7 边界向量 / §13(1)",
+      "description": "jpeg_bytes=65536 (0x00010000, first legal value above the old u16 limit); total 65560",
+      "size_bytes": 65560,
+      "header_hex": "5244010100000002000001a2a126bc0003c0021c00010000",
+      "payload_recipe": {
+        "size": 65536,
+        "head_hex": "ffd8",
+        "fill_byte": "5a",
+        "tail_hex": "ffd9"
+      },
+      "expected": {
+        "outcome": "VALID",
+        "error_code": null,
+        "close_code": null
+      }
+    },
+    {
+      "name": "boundary_jpeg_bytes_102400",
+      "group": "boundary_positive",
+      "source": "PROTOCOL.md §7 边界向量 / §13(1)",
+      "description": "jpeg_bytes=102400 (0x00019000, 100 KiB); total 102424",
+      "size_bytes": 102424,
+      "header_hex": "5244010100000003000001a2a126bc0003c0021c00019000",
+      "payload_recipe": {
+        "size": 102400,
+        "head_hex": "ffd8",
+        "fill_byte": "5a",
+        "tail_hex": "ffd9"
+      },
+      "expected": {
+        "outcome": "VALID",
+        "error_code": null,
+        "close_code": null
+      }
+    },
+    {
+      "name": "boundary_jpeg_bytes_524264",
+      "group": "boundary_positive",
+      "source": "PROTOCOL.md §7 边界向量 / §13(1)",
+      "description": "jpeg_bytes=524264 = max_frame_bytes(524288) - 24; total 524288, legal at the cap",
+      "size_bytes": 524288,
+      "header_hex": "5244010100000004000001a2a126bc0003c0021c0007ffe8",
+      "payload_recipe": {
+        "size": 524264,
+        "head_hex": "ffd8",
+        "fill_byte": "5a",
+        "tail_hex": "ffd9"
+      },
+      "expected": {
+        "outcome": "VALID",
+        "error_code": null,
+        "close_code": null
+      }
+    },
+    {
+      "name": "negative_magic_5245",
+      "group": "negative",
+      "source": "PROTOCOL.md §13(1) 反例",
+      "description": "magic replaced with 5245 (golden has 5244)",
+      "size_bytes": 36,
+      "header_hex": "5245010100000001000001a2a126bc0003c0021c0000000c",
+      "payload_hex": "ffd8ffe000104a464946ffd9",
+      "mutation_from_golden": {
+        "offset": 0,
+        "golden_hex": "5244",
+        "value_hex": "5245"
+      },
+      "expected": {
+        "outcome": "INVALID_FRAME",
+        "error_code": "INVALID_FRAME",
+        "close_code": null,
+        "note": "drop + error INVALID_FRAME (non-fatal per occurrence)"
+      }
+    },
+    {
+      "name": "negative_version_02",
+      "group": "negative",
+      "source": "PROTOCOL.md §13(1) 反例",
+      "description": "version=0x02 (only version 0x01 is supported)",
+      "size_bytes": 36,
+      "header_hex": "5244020100000001000001a2a126bc0003c0021c0000000c",
+      "payload_hex": "ffd8ffe000104a464946ffd9",
+      "mutation_from_golden": {
+        "offset": 2,
+        "golden_hex": "01",
+        "value_hex": "02"
+      },
+      "expected": {
+        "outcome": "INVALID_FRAME",
+        "error_code": "INVALID_FRAME",
+        "close_code": null,
+        "note": "drop + error INVALID_FRAME"
+      }
+    },
+    {
+      "name": "negative_flags_02",
+      "group": "negative",
+      "source": "PROTOCOL.md §13(1) 反例",
+      "description": "flags=0x02 (reserved bit1 set; bit1..7 must be 0)",
+      "size_bytes": 36,
+      "header_hex": "5244010200000001000001a2a126bc0003c0021c0000000c",
+      "payload_hex": "ffd8ffe000104a464946ffd9",
+      "mutation_from_golden": {
+        "offset": 3,
+        "golden_hex": "01",
+        "value_hex": "02"
+      },
+      "expected": {
+        "outcome": "INVALID_FRAME",
+        "error_code": "INVALID_FRAME",
+        "close_code": null,
+        "note": "drop + error INVALID_FRAME"
+      }
+    },
+    {
+      "name": "negative_jpeg_bytes_zero",
+      "group": "negative",
+      "source": "PROTOCOL.md §13(1) 反例",
+      "description": "jpeg_bytes=0 (u32 BE at 20..23) with 12-byte payload; below the minimum of 4",
+      "size_bytes": 36,
+      "header_hex": "5244010100000001000001a2a126bc0003c0021c00000000",
+      "payload_hex": "ffd8ffe000104a464946ffd9",
+      "mutation_from_golden": {
+        "offset": 20,
+        "golden_hex": "0000000C",
+        "value_hex": "00000000"
+      },
+      "expected": {
+        "outcome": "INVALID_FRAME",
+        "error_code": "INVALID_FRAME",
+        "close_code": null,
+        "note": "drop + error INVALID_FRAME"
+      }
+    },
+    {
+      "name": "negative_jpeg_bytes_mismatch_13_vs_12",
+      "group": "negative",
+      "source": "PROTOCOL.md §13(1) 反例",
+      "description": "header declares jpeg_bytes=13 but payload is 12 bytes (total 36 != 24+13)",
+      "size_bytes": 36,
+      "header_hex": "5244010100000001000001a2a126bc0003c0021c0000000d",
+      "payload_hex": "ffd8ffe000104a464946ffd9",
+      "mutation_from_golden": {
+        "offset": 20,
+        "golden_hex": "0000000C",
+        "value_hex": "0000000D"
+      },
+      "expected": {
+        "outcome": "INVALID_FRAME",
+        "error_code": "INVALID_FRAME",
+        "close_code": null,
+        "note": "drop + error INVALID_FRAME"
+      }
+    },
+    {
+      "name": "negative_jpeg_bytes_mismatch_65536_vs_total36",
+      "group": "negative",
+      "source": "PROTOCOL.md §13(1) 反例",
+      "description": "header declares jpeg_bytes=65536 (in range) but total is 36; isolates the length==24+jpeg_bytes check",
+      "size_bytes": 36,
+      "header_hex": "5244010100000001000001a2a126bc0003c0021c00010000",
+      "payload_hex": "ffd8ffe000104a464946ffd9",
+      "mutation_from_golden": {
+        "offset": 20,
+        "golden_hex": "0000000C",
+        "value_hex": "00010000"
+      },
+      "expected": {
+        "outcome": "INVALID_FRAME",
+        "error_code": "INVALID_FRAME",
+        "close_code": null,
+        "note": "drop + error INVALID_FRAME"
+      }
+    },
+    {
+      "name": "negative_missing_eoi",
+      "group": "negative",
+      "source": "PROTOCOL.md §13(1) 反例",
+      "description": "payload does not end with FFD9 (last two bytes replaced with 0000); header still says 12",
+      "size_bytes": 36,
+      "header_hex": "5244010100000001000001a2a126bc0003c0021c0000000c",
+      "payload_hex": "ffd8ffe000104a4649460000",
+      "mutation_from_golden": {
+        "offset": 34,
+        "golden_hex": "FFD9",
+        "value_hex": "0000"
+      },
+      "expected": {
+        "outcome": "INVALID_FRAME",
+        "error_code": "INVALID_FRAME",
+        "close_code": null,
+        "note": "drop + error INVALID_FRAME"
+      }
+    },
+    {
+      "name": "negative_header_only_24",
+      "group": "negative",
+      "source": "PROTOCOL.md §13(1) 反例",
+      "description": "24-byte header only, no payload; total length 24 < 25 and jpeg_bytes=12 unfulfilled",
+      "size_bytes": 24,
+      "header_hex": "5244010100000001000001a2a126bc0003c0021c0000000c",
+      "payload_hex": "",
+      "mutation_from_golden": {
+        "offset": 24,
+        "truncate_to": 24
+      },
+      "expected": {
+        "outcome": "INVALID_FRAME",
+        "error_code": "INVALID_FRAME",
+        "close_code": null,
+        "note": "drop + error INVALID_FRAME"
+      }
+    },
+    {
+      "name": "over_limit_total_524289",
+      "group": "over_limit",
+      "source": "PROTOCOL.md §7 rule 6 / §13(1)",
+      "description": "jpeg_bytes=524265 (0x0007FFE9), total 524289 = 512 KiB + 1; otherwise structurally consistent",
+      "size_bytes": 524289,
+      "header_hex": "5244010100000005000001a2a126bc0003c0021c0007ffe9",
+      "payload_recipe": {
+        "size": 524265,
+        "head_hex": "ffd8",
+        "fill_byte": "5a",
+        "tail_hex": "ffd9"
+      },
+      "expected": {
+        "outcome": "FRAME_TOO_LARGE",
+        "error_code": "FRAME_TOO_LARGE",
+        "close_code": 4009,
+        "note": "error{code:FRAME_TOO_LARGE} + close 4009"
+      }
+    },
+    {
+      "name": "extra_min_jpeg_bytes_4",
+      "group": "extra_positive",
+      "source": "PROTOCOL.md §7 (jpeg_bytes >= 4)",
+      "description": "smallest legal payload: FF D8 FF D9 (4 bytes), total 28, jpeg_bytes=4",
+      "size_bytes": 28,
+      "header_hex": "5244010100000006000001a2a126bc0003c0021c00000004",
+      "payload_hex": "ffd8ffd9",
+      "expected": {
+        "outcome": "VALID",
+        "error_code": null,
+        "close_code": null
+      }
+    },
+    {
+      "name": "extra_negative_width_zero",
+      "group": "extra_negative",
+      "source": "PROTOCOL.md §7 rule 3 (width,height in 1..7680)",
+      "description": "width=0 (golden frame otherwise); width must be >= 1",
+      "size_bytes": 36,
+      "header_hex": "5244010100000007000001a2a126bc000000021c0000000c",
+      "payload_hex": "ffd8ffe000104a464946ffd9",
+      "expected": {
+        "outcome": "INVALID_FRAME",
+        "error_code": "INVALID_FRAME",
+        "close_code": null,
+        "note": "drop + error INVALID_FRAME"
+      }
+    },
+    {
+      "name": "extra_negative_payload_not_soi",
+      "group": "extra_negative",
+      "source": "PROTOCOL.md §7 rule 3 (payload must start FF D8)",
+      "description": "payload starts 00 00 instead of FF D8, ends with FFD9, length/header consistent",
+      "size_bytes": 36,
+      "header_hex": "5244010100000001000001a2a126bc0003c0021c0000000c",
+      "payload_hex": "0000ffe000104a464946ffd9",
+      "expected": {
+        "outcome": "INVALID_FRAME",
+        "error_code": "INVALID_FRAME",
+        "close_code": null,
+        "note": "drop + error INVALID_FRAME"
+      }
+    }
+  ]
+}

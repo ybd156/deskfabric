@@ -3,7 +3,7 @@
 - 版本基线：`docs/PROTOCOL.md` **v1.2**（proto 仍 1，无线上格式变化；commit `1acae30`）、`docs/SECURITY.md`
 - 报告时间：2026-12-23
 - 执行人：qa（测试与安全验收工程师，t12 委派任务）
-- 被测物：`relay/`（Rust 中继，`relay/target/debug/relay.exe`，2026-12-23 15:29:31 重建，含 `relay/src/ws.rs` 的 >1MiB 优雅 1009 修复，该修复后提交为 `6149b62`）、`clients/web`（PWA 静态壳 + 单元测试）、`agents/pc`（`rd-pc-agent.exe` release，2026-12-23 15:34:30 构建）
+- 被测物：`relay/`（Rust 中继，`relay/target/debug/relay.exe`，2026-12-23 **15:40:14** 自提交 `6149b62` 重建，见 §8 复测记录）、`clients/web`（PWA 静态壳 + 单元测试）、`agents/pc`（`rd-pc-agent.exe` release，2026-12-23 15:34:30 构建）
 - 测试资产：`tests/e2e/`（黑盒假 host / 假 controller 客户端、帧向量、假中继、逐用例独立 relay 进程）
 
 ## 1. 结论摘要
@@ -72,7 +72,7 @@ node --test "clients/web/tests/*.test.mjs"
 | E2E-13 | 5 次错误尝试后正确码也 `429 PAIR_ATTEMPTS_EXCEEDED`；新码冷却后可用 | PASS |
 | E2E-14 | controller 发二进制帧 → error `FORBIDDEN` + close 4006（会话外/会话内） | PASS |
 | E2E-15 | 非法帧向量逐个 → `INVALID_FRAME`（不转发）；累计 10 个/10s → close 4003；>512 KiB → `FRAME_TOO_LARGE` + close 4009 | PASS |
-| E2E-16 | 文本 65536B 合法 / 65537B → `PAYLOAD_TOO_LARGE`；二进制 1 MiB+1 → 连接关闭（1009/1006）不转发；600000B → `FRAME_TOO_LARGE` + close 4009 | PASS |
+| E2E-16 | 文本 65536B 合法 / 65537B → `PAYLOAD_TOO_LARGE`；二进制 1 MiB+1 → 连接关闭（1009/1006）不转发；600000B 与恰好 1048576B → `FRAME_TOO_LARGE` + close 4009 | PASS |
 | E2E-17 | 持续超速输入（~140/s 共 8s）→ `RATE_LIMITED` 错误 + close 4004 | PASS |
 | E2E-18 | 同身份新连接顶替旧连接 → 旧 close 4011；新连接可开会话 | PASS |
 | E2E-19 | host/controller 双向撤销配对：活跃会话关闭 `rejected`/`unpaired` + 后续 `FORBIDDEN` + 列表清空 + 404 | PASS |
@@ -80,7 +80,7 @@ node --test "clients/web/tests/*.test.mjs"
 | E2E-21 | `remote_switch_allowed=false` → `mode.set` `FORBIDDEN`；21 个非法动作 → `INVALID_ACTION` 不转发；合法 input 仍转发 | PASS |
 | E2E-22 | relay 托管的 PWA 静态壳可加载 + 安全响应头（CSP/nosniff/X-Frame-Options 等）+ 路径穿越防护 + 未鉴权 401 | PASS |
 
-最终全量运行时间 2026-12-23 15:30:43（`relay.exe` 15:29:31 构建，`relay/src/ws.rs` 已含 >1 MiB 修复）。
+最终全量运行时间 2026-12-23 15:45:25（`relay.exe` 15:40:14 自提交 `6149b62` 构建；15:30:43 的中间全量结果同为 20 PASS / 0 FAIL / 1 SKIP，基于修复未提交时的 15:29:31 构建）。
 
 ## 4. 已实测 PASS 项的证据要点
 
@@ -115,7 +115,7 @@ node --test "clients/web/tests/*.test.mjs"
 ### 4.5 二进制帧格式与非法帧（E2E-02 / 15 / 16）
 - golden 帧与边界帧（`jpeg_bytes` = 65536 / 102400 / 524264，总长 65560 / 102424 / 524288）全部原样转发到 controller，帧头字段（magic/version/flags/seq/ts/size/`jpeg_bytes`）逐字段校验通过（E2E-02）。
 - 非法帧向量逐个注入 → error `INVALID_FRAME`（`retryable=true`），**不转发**；累计 10 个/10s → close 4003；>512 KiB → `FRAME_TOO_LARGE` + close 4009（E2E-15）。覆盖：magic 错误、version=02、flags=02、`jpeg_bytes=0`、`jpeg_bytes` 与长度不符（`0000000D` 而载荷 12B；`00010000` 而总长 36）、缺 FFD9、总长 24。
-- 控制消息大小：65536B 合法（relay 重新序列化后转发，按字段断言）；65537B → error `PAYLOAD_TOO_LARGE` 且不转发；二进制 >1 MiB → 连接被关闭（close ∈ {1009, 1006} 或传输层重置）且不转发；512 KiB < len ≤ 1 MiB（600000B）→ error `FRAME_TOO_LARGE` + close 4009（E2E-16）。
+- 控制消息大小：65536B 合法（relay 重新序列化后转发，按字段断言）；65537B → error `PAYLOAD_TOO_LARGE` 且不转发；二进制 >1 MiB → 连接被关闭（close ∈ {1009, 1006} 或传输层重置）且不转发；512 KiB < len ≤ 1 MiB（600000B 与**恰好 1048576B**）→ error `FRAME_TOO_LARGE` + close 4009（E2E-16；1 MiB 边界归属 4009 区间见 PROTOCOL §7.6/§10.1）。
 - 注：转发语义按 v1.2 —— relay 重新序列化并补 `ts`（relay 毫秒）与 `session_id`，`type/id/payload` 原样；转发后字节长度可大于入站（65536 → 65555），用例一律按解析后字段断言。
 
 ### 4.6 输入动作与 root / 非 root 模式（E2E-03 / 04 / 21）
@@ -162,10 +162,10 @@ node --test "clients/web/tests/*.test.mjs"
 | F-1 | **>1 MiB 二进制帧未按协议发 close 1009**：旧版 relay 在 tungstenite `Capacity(MessageTooLong)` 后流已失败，close(1009) 无法写出，客户端观察到 `ECONNRESET`（close code `null`）。E2E-16 12 次运行 10 次失败、2 次通过。 | 中（协议行为不符） | 已报 relay-dev。relay-dev 修改 `relay/src/ws.rs`（提高 WS 库读上限 `WS_READ_HARD_LIMIT_BYTES`，由 relay 自行判定 >1 MiB → 优雅 close 1009）；同时 architect 在 PROTOCOL v1.2 冻结「1009 或 1006 均合规」。重建 `relay.exe`（15:29:31）后 E2E-16 连跑 5 次全 PASS、全量 PASS。**已关闭**。 |
 | F-2 | `error` 帧不保证带 `ref`（`PAYLOAD_TOO_LARGE` 等无 `ref`/顶层 `id`） | 低（协议澄清） | 已报 architect；v1.2 明确 `ref` 非必填、客户端 MUST 容忍缺失。用例改为按 `code` 断言。**已关闭（协议澄清）**。 |
 | F-3 | relay 转发时重新序列化并补 `ts`、`session_id`，转发字节长度 ≠ 入站长度（65536 → 65555） | 低（协议澄清） | 已报 architect；v1.2 写明转发语义，用例按解析后字段断言。**已关闭（协议澄清）**。 |
-| F-4 | 4004（持续超速关闭）只在有入站消息时评估，无独立定时器；桶耗尽约 1.5 s，close 约 6.5 s | 低（实现细节） | 用例以 8 s 连续洪泛触发；协议未规定定时器语义。**记录，不阻塞**。 |
+| F-4 | 4004（持续超速关闭）只在有入站消息时评估，无独立定时器；桶耗尽约 1.5 s，close 约 6.5 s | 低（实现细节） | 用例以 8 s 连续洪泛触发；relay-dev 在 `6149b62` 中补了定时驱动的 4004 关闭（行为不变、闭环更稳）。**记录，不阻塞**。 |
 | F-5 | `pair_codes` 表活跃码明文 | 低（设计内残余风险） | `docs/SECURITY.md` §8/§11 已记录；MVP 接受，post-MVP 改哈希。**已关闭（接受风险）**。 |
 | F-6 | 静态目录内 `clients/web/README.md` 可被公开读取（无敏感信息） | 低（加固建议） | 建议移出静态目录或对 `*.md` 返回 404；不阻塞。**建议**。 |
-| F-7 | `cargo test` 首次运行出现 1 次偶发失败：`relay_api::input_rate_limit_and_sustained_overflow_close` panic `closed without frame`（`tests/relay_api.rs:1661`）；单独重跑与随后 2 次全量均 29/29 PASS | 低（测试时序抖动） | 记录并建议 relay-dev 关注（并行测试负载下 close 帧与连接关闭的时序）；E2E-17 对同一行为 5 次以上稳定 PASS。**观察项**。 |
+| F-7 | `cargo test` 首次运行出现 1 次偶发失败：`relay_api::input_rate_limit_and_sustained_overflow_close` panic `closed without frame`（`tests/relay_api.rs:1661`）；单独重跑与随后 2 次全量均 29/29 PASS | 低（测试时序抖动） | relay-dev 定位为 RST 吞 close 帧（洪水场景下对端有未读数据，drop socket 时内核发 RST），在 `6149b62` 中修复（发 close 帧后 drain 残留入站 ≤500 ms）；复测 `cargo test` 29/29 ×2 未再出现。**已闭环**。 |
 | F-8 | relay 修复（`relay/src/ws.rs`）与 `relay/tests/relay_api.rs` 当时为未提交工作区改动；E2E 依赖 `relay/target/debug/relay.exe` 需先 `cargo build` | 流程 | 报告基于 15:29:31 重建的二进制；relay-dev 已于 15:39 提交为 **`6149b62`**（仅上述两文件，含 4 条回归测试），提交后 `cargo test` 29 passed ×3、`node tests/e2e/run.mjs` 20 passed/1 skipped、`--only E2E-16` PASS。**已闭环**。 |
 
 ## 6. 未验证项（明确列出）
@@ -199,7 +199,22 @@ agents/pc/tests/e2e_with_relay.mjs  # PC Agent 真进程 E2E（22 项）
 clients/web/tests/*.test.mjs        # Web 客户端单测（49 项）
 ```
 
-## 8. 复现与回归建议
+## 8. 复测记录（提交 `6149b62`，2026-12-23 15:40–15:45）
+
+relay-dev 提交 `6149b62 fix(relay): graceful close 1009 for >1MiB WS messages, timer-based 4004 close and RST-safe shutdown`（仅 `relay/src/ws.rs` + `relay/tests/relay_api.rs`，含 4 条回归测试）后，按提交后的源码重建并复测：
+
+| 复测项 | 结果 |
+| --- | --- |
+| `cargo build`（relay） | 成功，`relay/target/debug/relay.exe` 时间戳 **15:40:14** |
+| `cargo test`（relay，连跑 2 次） | **29/29 PASS ×2**（F-7 的 `closed without frame` 未再出现） |
+| `node tests/e2e/run.mjs --only E2E-16`（含新增「恰好 1048576B → FRAME_TOO_LARGE + 4009」断言） | **PASS ×3**（~1.15 s/次） |
+| `node tests/e2e/run.mjs` 全量 | **20 PASS / 0 FAIL / 1 SKIP**（15:45:25；归档 `tests/e2e/reports/full-run-2026-12-23.json`） |
+| `agents/pc/tests/e2e_with_relay.mjs`（真 `rd-pc-agent.exe` + 15:40:14 relay） | **22/22 PASS** |
+| `node --test "clients/web/tests/*.test.mjs"` | 49/49 PASS（与 15:35 一致，客户端未改动） |
+
+与 PROTOCOL 对齐：§7.6/§10.1 明确「恰好 `1048576` 字节 → `FRAME_TOO_LARGE` + 4009；> 1 MiB → 1009/1006」，E2E-16 已覆盖该边界（600000B、1048576B → 4009；1048577B → 连接关闭且不转发）。
+
+## 9. 复现与回归建议
 
 1. `cargo build` 重建 relay（确认二进制时间戳晚于 `relay/src` 最新修改）→ `node tests/e2e/run.mjs`，预期 20 PASS / 0 FAIL / 1 SKIP。
 2. `agents/pc` 构建并运行 `agents/pc/tests/e2e_with_relay.mjs`，预期 22/22。
