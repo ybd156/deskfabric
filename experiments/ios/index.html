@@ -1,0 +1,207 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, interactive-widget=resizes-content">
+  <!-- Meta CSP: `frame-ancestors` is ignored when delivered via <meta>, so the
+       relay/mock-relay also sends the full policy (including frame-ancestors
+       'none') as an HTTP header. -->
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' blob:; connect-src 'self' ws: wss:; object-src 'none'; base-uri 'none'; form-action 'none'">
+  <meta name="referrer" content="no-referrer">
+  <meta name="theme-color" content="#0b1220">
+  <meta name="color-scheme" content="dark">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <meta name="mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+  <meta name="apple-mobile-web-app-title" content="远程桌面">
+  <meta name="format-detection" content="telephone=no">
+  <title>远程桌面 · iOS 控制端 Spike</title>
+  <link rel="manifest" href="./manifest.webmanifest">
+  <link rel="icon" type="image/png" sizes="180x180" href="./icons/icon-180.png">
+  <link rel="apple-touch-icon" sizes="180x180" href="./icons/icon-180.png">
+  <link rel="stylesheet" href="./styles.css">
+</head>
+<body data-conn="local" data-mode="touch" data-source="local">
+  <div id="app">
+    <header class="topbar" id="topbar">
+      <div class="brand" aria-label="远程桌面控制端">
+        <svg class="brand-mark" viewBox="0 0 24 24" width="20" height="20" aria-hidden="true">
+          <rect x="2.5" y="4" width="19" height="12.5" rx="2" fill="none" stroke="currentColor" stroke-width="1.6"/>
+          <path d="M8 20h8M12 16.5V20" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/>
+          <circle cx="17" cy="10" r="1.6" fill="currentColor"/>
+        </svg>
+        <span class="brand-name">远程桌面</span>
+        <span class="brand-tag">控制端</span>
+      </div>
+      <div class="conn" title="连接状态">
+        <span id="connDot" class="dot" data-state="local" aria-hidden="true"></span>
+        <span id="connText">本地演示</span>
+      </div>
+      <div class="top-actions">
+        <button id="btnFullscreen" class="icon-btn" type="button" aria-label="全屏" aria-pressed="false" title="全屏">
+          <svg viewBox="0 0 24 24" width="20" height="20" aria-hidden="true">
+            <path d="M4 9V4h5M20 9V4h-5M4 15v5h5M20 15v5h-5" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>
+          </svg>
+        </button>
+        <button id="btnSheet" class="icon-btn" type="button" aria-label="控制面板与设置" title="控制面板">
+          <svg viewBox="0 0 24 24" width="20" height="20" aria-hidden="true">
+            <path d="M4 7h10M18 7h2M4 12h2M10 12h10M4 17h8M16 17h4" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/>
+            <circle cx="16" cy="7" r="2" fill="none" stroke="currentColor" stroke-width="1.6"/>
+            <circle cx="8" cy="12" r="2" fill="none" stroke="currentColor" stroke-width="1.6"/>
+            <circle cx="14" cy="17" r="2" fill="none" stroke="currentColor" stroke-width="1.6"/>
+          </svg>
+        </button>
+      </div>
+    </header>
+
+    <main id="stage" class="stage" aria-label="远程画面">
+      <canvas id="screen" width="16" height="9" aria-label="远程桌面画面"></canvas>
+      <div id="stageMsg" class="stage-msg" hidden>
+        <div id="stageMsgText" class="stage-msg-text"></div>
+        <div id="stageMsgSub" class="stage-msg-sub" hidden></div>
+      </div>
+      <div id="hud" class="hud" aria-live="off">— fps · — KB · — ms</div>
+      <div id="toast" class="toast" role="status" aria-live="polite"></div>
+    </main>
+
+    <section id="textBar" class="textbar" hidden aria-label="文字输入">
+      <input id="textInput" type="text" inputmode="text" autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false" enterkeyhint="send" placeholder="输入文字发送到主机（支持中文输入法组合）">
+      <button id="btnTextSend" class="btn btn-primary" type="button">发送 ↵</button>
+      <button id="btnTextDone" class="btn" type="button">收起</button>
+    </section>
+
+    <footer class="dock" id="dock">
+      <div id="modeSeg" class="seg" role="tablist" aria-label="输入模式">
+        <button type="button" data-mode="touch" class="active" role="tab" aria-selected="true">触摸</button>
+        <button type="button" data-mode="trackpad" role="tab" aria-selected="false">触控板</button>
+        <button type="button" data-mode="tv" role="tab" aria-selected="false">TV 遥控</button>
+      </div>
+
+      <div id="pad" class="pad">
+        <div class="pad-row mouse-row">
+          <button id="btnLeft" class="btn" type="button" title="触控板模式：左键；触摸模式请直接点按画面">左键</button>
+          <button id="btnRight" class="btn" type="button" title="触控板模式：右键；触摸模式：下一次点按=右键">右键</button>
+          <button id="btnScrollUp" class="btn" type="button" title="向上滚动">滚 ↑</button>
+          <button id="btnScrollDown" class="btn" type="button" title="向下滚动">滚 ↓</button>
+        </div>
+
+        <div id="modRow" class="pad-row mods" aria-label="修饰键（一次性粘滞）">
+          <button type="button" class="btn key" data-mod="ctrl" aria-pressed="false">Ctrl</button>
+          <button type="button" class="btn key" data-mod="alt" aria-pressed="false">Alt</button>
+          <button type="button" class="btn key" data-mod="shift" aria-pressed="false">Shift</button>
+          <button type="button" class="btn key" data-mod="meta" aria-pressed="false">Meta</button>
+        </div>
+
+        <div id="keyRow" class="pad-row mods" aria-label="编辑键">
+          <button id="btnEsc" type="button" class="btn key">Esc</button>
+          <button id="btnTab" type="button" class="btn key">Tab</button>
+          <button id="btnEnter" type="button" class="btn key">↵ Enter</button>
+          <button id="btnBackspace" type="button" class="btn key">⌫ 退格</button>
+        </div>
+
+        <div id="dpad" class="dpad" aria-label="TV 方向键与遥控">
+          <div class="dpad-grid">
+            <button type="button" class="btn dkey d-up" data-key="DpadUp" aria-label="上">▲</button>
+            <button type="button" class="btn dkey d-left" data-key="DpadLeft" aria-label="左">◀</button>
+            <button type="button" class="btn dkey d-center" data-key="DpadCenter" aria-label="确认">OK</button>
+            <button type="button" class="btn dkey d-right" data-key="DpadRight" aria-label="右">▶</button>
+            <button type="button" class="btn dkey d-down" data-key="DpadDown" aria-label="下">▼</button>
+          </div>
+          <div class="dpad-side">
+            <button type="button" class="btn dkey" data-key="Back">返回</button>
+            <button type="button" class="btn dkey" data-key="Home">主页</button>
+            <button type="button" class="btn dkey" data-key="Menu">菜单</button>
+          </div>
+        </div>
+
+        <div class="pad-row tail-row">
+          <button id="btnKeyboard" class="btn wide" type="button" aria-pressed="false" title="打开文字输入条（软键盘 + IME）">⌨ 文字 / 键盘输入</button>
+        </div>
+      </div>
+    </footer>
+  </div>
+
+  <div id="sheetBackdrop" class="sheet-backdrop" aria-hidden="true"></div>
+
+  <aside id="sheet" class="sheet" role="dialog" aria-modal="true" aria-label="控制面板与设置" aria-hidden="true">
+    <header class="sheet-head">
+      <h2>控制面板</h2>
+      <button id="btnSheetClose" class="btn" type="button">关闭</button>
+    </header>
+
+    <div id="sheetBody" class="sheet-body">
+      <section class="card">
+        <h3>1 · 画面来源</h3>
+        <label class="radio"><input type="radio" name="src" id="srcLocal" value="local" checked> <span>本地回环演示（由页面内 MockHost 生成合成画面，无需任何服务端）</span></label>
+        <label class="radio"><input type="radio" name="src" id="srcRemote" value="remote"> <span>中继连接（experiments/ios/mock-relay.mjs，或真实 relay 的 spike 模式）</span></label>
+        <p class="hint">本页面同时提供两个角色：控制器（本页）与 MockHost 主机（<code>?role=host</code> 可打开独立主机页，便于双标签页联调）。</p>
+      </section>
+
+      <section class="card">
+        <h3>2 · 中继连接（角色 = controller）</h3>
+        <label class="field">中继地址（http(s)://主机:端口 或 同源留空）
+          <input id="relayOrigin" type="url" inputmode="url" placeholder="留空 = 当前同源，例如 http://127.0.0.1:8787" autocomplete="off" spellcheck="false">
+        </label>
+        <label class="field">房间号（6 位数字）
+          <input id="roomInput" type="text" inputmode="numeric" pattern="[0-9]*" maxlength="6" placeholder="123456" autocomplete="off">
+        </label>
+        <div class="row">
+          <button id="btnConnect" class="btn btn-primary" type="button">连接中继</button>
+          <button id="btnDisconnect" class="btn btn-danger" type="button">断开</button>
+        </div>
+        <p class="hint" id="remoteStatus" aria-live="polite">未连接</p>
+        <p class="hint">spike 中继为明文 ws://（仅本机联调）。正式 relay 走 wss:// 且 token 不入 URL（PROTOCOL §9）。</p>
+      </section>
+
+      <section class="card">
+        <h3>3 · Mock 主机参数（仅本地演示）</h3>
+        <label class="field">合成帧率 <span class="val" id="mockFpsVal">12</span> fps
+          <input id="mockFps" type="range" min="1" max="24" step="1" value="12">
+        </label>
+        <label class="field">JPEG 质量 <span class="val" id="mockQualityVal">0.55</span>
+          <input id="mockQuality" type="range" min="0.2" max="0.9" step="0.05" value="0.55">
+        </label>
+        <label class="field">画面尺寸
+          <select id="mockRes">
+            <option value="960x600">960×600（landscape 16:10）</option>
+            <option value="1280x720">1280×720（720p）</option>
+            <option value="640x480">640×480（4:3）</option>
+            <option value="540x960">540×960（竖屏手机）</option>
+            <option value="1440x320">1440×320（超宽 32:9）</option>
+          </select>
+        </label>
+        <div class="row"><button id="optApplyMock" class="btn" type="button">应用 Mock 参数</button></div>
+      </section>
+
+      <section class="card">
+        <h3>4 · 输入与设备选项</h3>
+        <label class="check"><input type="checkbox" id="kbCapture" checked> <span>捕获硬件键盘（蓝牙键盘 / 桌面浏览器；可打印字符走 <code>text</code>，功能键走 <code>key</code>）</span></label>
+        <label class="check"><input type="checkbox" id="chkWakeLock" checked> <span>尽量保持屏幕常亮（Screen Wake Lock，iOS 需 16.4+ 且仅 PWA/全屏可用）</span></label>
+      </section>
+
+      <section class="card">
+        <h3>5 · 能力探测（当前浏览器）</h3>
+        <table class="kv" id="capTable"><tbody></tbody></table>
+        <p class="hint">Service Worker：<span id="swStatus">检测中…</span></p>
+      </section>
+
+      <section class="card">
+        <h3>6 · 运行统计（渲染 / 传输）</h3>
+        <table class="kv" id="statTable"><tbody></tbody></table>
+        <div class="row"><button id="btnResetStats" class="btn" type="button">重置统计</button></div>
+      </section>
+
+      <section class="card">
+        <h3>7 · 事件日志</h3>
+        <ol class="log" id="logList"></ol>
+        <div class="row"><button id="btnClearLog" class="btn" type="button">清空日志</button></div>
+      </section>
+
+      <p class="hint footer-note">Spike 页面：用于验证 iOS Safari/PWA 的能力边界，不是最终产品 UI。协议帧格式遵循 PROTOCOL.md v1.1（24 字节帧头，<code>jpeg_bytes</code> 为 u32 BE）。</p>
+    </div>
+  </aside>
+
+  <noscript>此页面需要启用 JavaScript。</noscript>
+  <script type="module" src="./src/app.js"></script>
+</body>
+</html>
