@@ -3,24 +3,27 @@
 - 版本基线：`docs/PROTOCOL.md` **v1.2**（proto 仍 1，无线上格式变化；commit `1acae30`）、`docs/SECURITY.md`
 - 报告时间：2026-12-23
 - 执行人：qa（测试与安全验收工程师，t12 委派任务）
-- 被测物：`relay/`（Rust 中继，`relay/target/debug/relay.exe`，2026-12-23 **15:40:14** 自提交 `6149b62` 重建，见 §8 复测记录）、`clients/web`（PWA 静态壳 + 单元测试）、`agents/pc`（`rd-pc-agent.exe` release，2026-12-23 15:34:30 构建）
+- 被测物：`relay/`（Rust 中继，`relay/target/debug/relay.exe`，2026-12-23 **15:40:14** 自提交 `6149b62` 重建，见 §8 复测记录）、`clients/web`（PWA 静态壳 + 单元测试）、`agents/pc`（`rd-pc-agent.exe` release，2026-12-23 15:34:30 构建）、`agents/android`（`:core` / `:phone` / `:tv` Kotlin 单测，QA 复跑）、`clients/ios`（静态检查；未编译）
 - 测试资产：`tests/e2e/`（黑盒假 host / 假 controller 客户端、帧向量、假中继、逐用例独立 relay 进程）
 
 ## 1. 结论摘要
 
 | 测试面 | 结果 |
 | --- | --- |
-| `tests/e2e` 真 relay 端到端（21 个用例） | **20 PASS / 0 FAIL / 1 SKIP**（`tests/e2e/reports/full-run-2026-12-23.json`） |
-| `agents/pc` 真 `rd-pc-agent.exe` + 真 relay 端到端 | **22/22 检查 PASS** |
-| `clients/web` 单元测试（`node --test clients/web/tests/*.test.mjs`） | **49/49 PASS** |
-| `relay` 自带集成测试（`cargo test`） | **29/29 PASS**（15:36 连跑 2 次均全绿；15:35 首次曾出现 1 次偶发失败，见 §5.7） |
-| 缺少真机而未验证 | Android 手机 / Android TV Agent、iOS 控制端、真实浏览器 UI 交互、配对码过期（E2E-07 SKIP） |
+| `tests/e2e` 真 relay 端到端（22 个用例，含假 Android 手机 / TV 多平台 host） | **21 PASS / 0 FAIL / 1 SKIP**（2026-12-23 16:16 全量，`tests/e2e/reports/full-run-2026-12-23.json`） |
+| `agents/pc` 真 `rd-pc-agent.exe` + 真 relay 端到端 | **22/22 检查 PASS**（16:14 复跑） |
+| `clients/web` 单元测试（`node --test "clients/web/tests/*.test.mjs"`） | **49/49 PASS**（16:14 复跑） |
+| `relay` 自带集成测试（`cargo test --offline`） | **29/29 PASS**（16:16 复跑） |
+| `agents/pc` 库单元测试（`cargo test --offline --lib`） | **48/48 PASS**（16:14 复跑） |
+| `agents/android` 单元测试（QA 用 ASCII junction 复跑 `:core` / `:phone` / `:tv`） | **125/125 PASS**（core 78、phone 18、tv 29；16:10） |
+| `clients/ios` 静态检查（`node clients/ios/scripts/check-static.mjs`） | **15/15 PASS**（16:14；仅静态，未编译/未运行） |
+| 缺少真机/模拟器而未验证 | Android 手机 / Android TV Agent 真机行为（MediaProjection、AccessibilityService、su、前台服务）、iOS 编译与运行、真实浏览器 UI 交互、配对码过期（E2E-07 SKIP） |
 
-**准出判断**：协议冻结范围内、可由本机（Windows + Node + Rust 工具链）验证的中继与 PC Agent 链路**全部实测通过**；发现并处置了 1 个中继缺陷（>1 MiB 帧未发 close 1009，已由 relay-dev 修复并复测通过）。Android/iOS/TV 真机链路属于未验证项，不能以本报告作为已验收依据。
+**准出判断**：协议冻结范围内、可由本机（Windows + Node + Rust + JDK/Gradle/Android SDK 工具链）验证的中继、PC Agent、Web 客户端与 Android 共享核心/手机/TV 的**单元与协议层**链路**全部实测通过**；发现并处置了 1 个中继缺陷（>1 MiB 帧未发 close 1009，已由 relay-dev 修复并复测通过），t12 终验未发现新的阻塞缺陷。Android/iOS/TV **真机链路**（采集、注入、root/非 root 实际切换、前台服务、iOS 构建）属于未验证项，不能以本报告作为已验收依据。
 
 ## 2. 环境与方法
 
-- 主机：Windows（`win32 x64`），Node.js **v24.21.0**，cargo 1.100.1（`C:\Users\Z\.cargo\bin\cargo.exe`，不在默认 PATH，需自行加入）。
+- 主机：Windows（`win32 x64`），Node.js **v24.21.0**，cargo 1.100.1（`C:\Users\Z\.cargo\bin\cargo.exe`，不在默认 PATH，需自行加入）。Android 单测另用 `D:\AItool\jdk17`（OpenJDK 17.0.21.1）、`D:\AItool\android-sdk`、`D:\AItool\gradle-8.14.6`（均不在默认 PATH / 环境变量中，需显式指定）。
 - 方法：**黑盒**。每个用例由 `tests/e2e/lib/relay.mjs` 启动一个**全新**的 `relay.exe` 子进程（临时目录、全新 SQLite、全新限流计数），用例通过 `tests/e2e/lib/wsraw.mjs`（原生 WebSocket 客户端，可精确控制帧/时序/非法输入）与 `tests/e2e/lib/api.mjs` 扮演 host 与 controller。**不 mock relay**。
 - 帧向量：`tests/e2e/vectors/frames.json`（v1.1 勘误：`jpeg_bytes` 为 u32 BE 偏移 20..23；golden 完整帧 `5244010100000001000001A2A126BC0003C0021C0000000CFFD8FFE000104A464946FFD9`；正向边界 65536 / 102400 / 524264；反例与 524289 超限见 §13）。
 - 假中继 `tests/e2e/mock/mock-relay.mjs`：仅用于校验用例自身的判别力（在无 `relay.exe` 时验证用例能跑通并会变红），不作为验收证据。
@@ -52,6 +55,18 @@ node agents/pc/tests/e2e_with_relay.mjs
 
 # Web 客户端单元测试
 node --test "clients/web/tests/*.test.mjs"
+
+# PC Agent 库单元测试
+cd agents/pc; cargo test --offline --lib
+
+# iOS 壳静态检查（不编译）
+node clients/ios/scripts/check-static.mjs
+
+# Android 单测（工作区路径含中文，需 ASCII 目录联接 + GBK jvmargs + --offline；每个模块单独 --rerun）
+cmd /c mklink /J C:\Users\Z\AppData\Local\Temp\rd-android "D:\Documents\远程桌面\agents\android"
+$env:JAVA_HOME = "D:\AItool\jdk17"; $env:ANDROID_HOME = "D:\AItool\android-sdk"; $env:ANDROID_SDK_ROOT = "D:\AItool\android-sdk"
+D:\AItool\gradle-8.14.6\bin\gradle.bat -p C:\Users\Z\AppData\Local\Temp\rd-android :core:testDebugUnitTest --rerun --offline "-Dorg.gradle.jvmargs=-Xmx2g -Dfile.encoding=GBK"
+# 对 :phone / :tv 重复（逐模块单独调用；一次调用多个模块时 --rerun 只作用于最后一个任务）
 ```
 
 ## 3. 用例清单与结果
@@ -79,8 +94,9 @@ node --test "clients/web/tests/*.test.mjs"
 | E2E-20 | 日志/响应/DB（除设计内的 pair_codes 明文码）不含完整 token、配对码明文、输入文本明文 | PASS |
 | E2E-21 | `remote_switch_allowed=false` → `mode.set` `FORBIDDEN`；21 个非法动作 → `INVALID_ACTION` 不转发；合法 input 仍转发 | PASS |
 | E2E-22 | relay 托管的 PWA 静态壳可加载 + 安全响应头（CSP/nosniff/X-Frame-Options 等）+ 路径穿越防护 + 未鉴权 401 | PASS |
+| E2E-23 | 假 Android 手机 / 假 Android TV host：平台枚举与配对列表、跨平台越权 `FORBIDDEN`、root↔nonroot 状态机（`mode.get/set/state`、回退 `root_not_granted`、`backend_lost`）、仅观看能力（`pointer=[] keys=[] key_injection=none text=none`）、`remote_switch_allowed=false` 时 relay 拒绝 `mode.set` 且不转发、清理后可重开 | PASS |
 
-最终全量运行时间 2026-12-23 15:45:25（`relay.exe` 15:40:14 自提交 `6149b62` 构建；15:30:43 的中间全量结果同为 20 PASS / 0 FAIL / 1 SKIP，基于修复未提交时的 15:29:31 构建）。
+最终全量运行时间 2026-12-23 **16:16**（`relay.exe` 15:40:14 自提交 `6149b62` 构建；15:45:25 的上一轮为 20 PASS / 0 FAIL / 1 SKIP，不含 E2E-23；本轮新增 E2E-23 后为 21 PASS / 0 FAIL / 1 SKIP）。
 
 ## 4. 已实测 PASS 项的证据要点
 
@@ -122,6 +138,7 @@ node --test "clients/web/tests/*.test.mjs"
 - PROTOCOL §6 全部合法动作（含坐标/键码边界值）经 relay 原样转发到 host；21 个非法动作 → `INVALID_ACTION` 不转发（E2E-03 / 21）。
 - `mode.get` → `mode.state`（`active` / `root_available` / `remote_switch_allowed`）转发；`mode.set` 合法 → relay 应答并转发；host 处于 `active=none` 时输入触发 `backend_lost`（E2E-04）。
 - root/非 root 切换协议：`remote_switch_allowed=false` 时 `mode.set` → `FORBIDDEN`（不转发）；合法 `input` 仍转发（E2E-21）。PC Agent 侧实测 `mode.get` → `active=nonroot root_available=false`、`mode.set(root)` → `FORBIDDEN`（PC E2E `mode.get` / `mode.set_root_forbidden`）。
+- 多平台假 host（E2E-23）：假 Android 手机 host 实测 `mode.set(root)` → host 收到转发 → 确认 `mode.state{active:"root",fallback_reason:null}` → root 态帧转发逐字节一致、`pointer.click` 转发 → `mode.set(auto)` 回退 `nonroot`（`fallback_reason:"root_not_granted"`）→ `active=none` 先 `mode.state` 再 `session.close{backend_lost}`；假 Android TV host 实测仅观看能力原样下发、`remote_switch_allowed=false` 时 relay 直接 `error FORBIDDEN`（带 `ref` 与当前 `mode_state`）且不向 host 转发 `mode.set`、清理后可重开新 `session_id`。均为**协议层假客户端**，不代表真机后端行为。
 - **未验证**：Android 手机 / TV 的真实 root / 非 root 后端切换（`MediaProjection` ↔ `su` 采集、`AccessibilityService` 等）——无真机/模拟器，仅在协议与 PC Agent 非 root 路径上验证。
 
 ### 4.7 流参数、限流与配额（E2E-05 / 17）
@@ -155,6 +172,28 @@ node --test "clients/web/tests/*.test.mjs"
   - `session.close` 后帧停止（stray frames 0）、可重新开会话；CLI `pairings` 列出 controller，`unpair` 成功。
 - 说明：该 E2E 会移动鼠标指针（仅 `pointer.move`，不注入点击/按键）；在无人值守机器上运行前需注意。
 
+### 4.12 多平台假 host 与 root / 非 root 状态机（E2E-23，`cases/23-android-tv-modes.mjs`）
+- 平台枚举：`POST /api/v1/devices/register` 接受 `android_phone` / `android_tv`，拒绝 host `platform:"android"`（400 `INVALID_REQUEST`）；controller `platform` 接受 `ios` / `android`；`GET /api/v1/controller/pairings` 与 `/host/pairings` 按平台正确回显。
+- 跨平台越权：ios controller 向未配对的 TV host 发 `session.request`、android controller 向未配对的手机 host 发 `session.request` → 均 `error FORBIDDEN`（带 `payload.ref`），两个 host 均未收到 `session.invite`。
+- 假 Android 手机会话（root ↔ nonroot）：host 推初始 `mode.state{requested:"auto",active:"nonroot",root_available:true,fallback_reason:"root_not_granted"}` → controller 收到同 payload；controller `mode.set{root}` → host 收到同 `session_id/id/payload` → host 回 `mode.state{requested:"root",active:"root",fallback_reason:null}` → controller 收到；root 态下二进制帧逐字节一致、`pointer.click` 动作对象原样转发；`mode.get` → host 收到并回 `mode.state`；限速 1/2 s 等待后 `mode.set{auto}` → host 回退 `active:"nonroot", fallback_reason:"root_not_granted"`，帧仍转发；`active:"none"` + `fallback_reason:"nonroot_permission_missing"` → 先 `mode.state` 再 `session.close{backend_lost}` → 两端收到 `session.closed{reason:"backend_lost"}` → 之后 controller `input` → `error SESSION_NOT_FOUND`（带 `ref`）。
+- 假 Android TV 会话（仅观看 R9）：`session.opened` 中 `host.platform=android_tv`、`capabilities.input={pointer:[],keys:[],key_injection:"none",text:"none"}`；`remote_switch_allowed=false` 时 controller `mode.set{root}` → relay 直接 `error FORBIDDEN`（`ref` 回显、`retryable=false`、附带当前 `mode_state`），且 300 ms 内 host 未收到 `mode.set`；仅观看下帧转发仍逐字节一致；`backend_lost` 清理同上。
+- 清理后同一 TV host 可重开新会话（`session_id` 不同），controller 主动 `session.close{user_closed}` 两端均收到 `session.closed`。
+
+### 4.13 单元测试与静态检查复跑矩阵（QA 独立执行，2026-12-23 16:10–16:16）
+
+| 套件 | 命令（要点） | 结果 |
+| --- | --- | --- |
+| relay 集成测试 | `cd relay; cargo test --offline` | **29 passed / 0 failed** |
+| PC Agent 库单测 | `cd agents/pc; cargo test --offline --lib` | **48 passed / 0 failed** |
+| PC Agent 端到端 | `RDPC_AGENT_EXE=...\rd-pc-agent.exe node agents/pc/tests/e2e_with_relay.mjs` | **22/22 checks** |
+| Web 客户端单测 | `node --test "clients/web/tests/*.test.mjs"` | **49 pass / 0 fail** |
+| Android `:core` 单测 | ASCII junction + `gradle :core:testDebugUnitTest --rerun --offline`（JDK17 / Android SDK / Gradle 8.14.6 位于 `D:\AItool`） | **78 tests / 0 fail / 0 err**（HostAgent 36、RelayRestClient 22、ProtocolClient 20） |
+| Android `:phone` 单测 | 同上 `:phone:testDebugUnitTest --rerun` | **18 tests / 0 fail**（PhoneModelsTest） |
+| Android `:tv` 单测 | 同上 `:tv:testDebugUnitTest --rerun` | **29 tests / 0 fail**（TvInputCaps 5、TvBackendManager 14、TvUiModel 10） |
+| iOS 壳静态检查 | `node clients/ios/scripts/check-static.mjs` | **15/15 PASS**（仅静态；未编译、未运行） |
+
+说明：Android 单测因工作区路径含中文，需 `mklink /J` 到 ASCII 目录并以 `-Dorg.gradle.jvmargs=-Xmx2g -Dfile.encoding=GBK` 运行（Gradle test worker 的 `@argfile` 编码问题）；`:phone` / `:tv` 的 APK 构建与 `aapt2` 核对结果来自 t10/t11 交付记录，本次 QA 复跑范围为单测（未重新打包 APK）。所有 Android 单测均为 **JVM 单元测试**，不包含 Instrumentation / 真机测试。
+
 ## 5. 发现与处置
 
 | # | 发现 | 级别 | 处置 |
@@ -171,13 +210,14 @@ node --test "clients/web/tests/*.test.mjs"
 ## 6. 未验证项（明确列出）
 
 1. **E2E-07 配对码过期**（SKIP）：relay 固定 TTL 300 s 且无可注入测试开关，无法实测 410 `PAIR_CODE_EXPIRED`；仅 relay 单测覆盖。
-2. **Android 手机 Agent**（root / 非 root 采集、输入注入、`mode.set` 切换、配对/会话）：无真机或模拟器，未运行。
-3. **Android TV Agent**：同上，未运行。
-4. **iOS 控制端**（仅控制端）：无 iOS 设备/模拟器，未运行；协议层与 Web/PWA 客户端共用部分已由 Web 单测与 relay E2E 间接覆盖。
-5. **PC Agent 与 Android/TV 互控矩阵**：仅验证了「假 controller → relay → PC Agent」；「Android 手机 ↔ PC」「PC → TV」等跨端组合未验证。
+2. **Android 手机 Agent 真机行为**（MediaProjection 授权与像素采集、AccessibilityService 手势/文本/节点、真实 `su` 与 SELinux、前台服务保活、Keystore 加密存储、真实 WS 重连）：无真机/模拟器/Instrumentation 运行，未验证；仅 JVM 单测（78 + 18 项）与假 host 协议层用例（E2E-23）通过。
+3. **Android TV Agent 真机行为**（MediaProjection 采集、API 31+ `performGlobalAction` D-pad、API 28–30 焦点回退、Leanback 焦点 UI、`su` 白名单）：无真机/模拟器，未验证；仅 JVM 单测（29 项）与假 host 协议层用例（E2E-23）通过。
+4. **iOS 控制端**（仅控制端）：本机无 macOS/Xcode，`clients/ios` 的 SwiftUI WKWebView 壳**未编译、未运行**，仅 15/15 静态检查通过；无 iOS 设备/模拟器。协议层与 Web/PWA 客户端共用部分已由 Web 单测与 relay E2E 间接覆盖。
+5. **PC Agent 与 Android/TV 互控矩阵**：已实测「假 controller → relay → PC Agent」（22/22）与「假 controller → relay → 假 Android 手机 / 假 TV host」（E2E-23，协议层）；真实「Android 手机 ↔ PC」「PC → TV」端到端未验证。
 6. **Web 客户端真实浏览器 UI**：未做浏览器自动化（点击/渲染/Service Worker/离线），仅静态托管 HTTP 层 + 49 项单测。
 7. **公网部署链路**（Cloudflare Tunnel、`deploy/`）：未在本次验收范围内运行。
 8. **性能/长时间稳定性**：未做长稳、内存/CPU 基线、弱网（高延迟/丢包）测试；PC Agent 帧率实测 ~8.4 fps（本机 GDI 采集能力），非性能验收结论。
+9. **Android APK 安装/启动与真机联调**：t10/t11 交付记录中的 APK 构建（phone-debug.apk、tv-debug.apk）与 `aapt2` 清单核对未由 QA 复跑；APK 未安装到设备/模拟器。
 
 ## 7. 测试资产清单
 
@@ -192,11 +232,13 @@ tests/e2e/
   vectors/frames.json         # §13 帧向量（v1.1）
   vectors/frame_vectors.mjs   # 向量生成/自检
   mock/mock-relay.mjs         # 假中继（仅自检用例判别力，非验收证据）
-  cases/01..22-*.mjs          # 21 个用例（E2E-01, 01b, 02..07, 10..22）
+  cases/01..23-*.mjs          # 22 个用例（E2E-01, 01b, 02..07, 10..23；23 为假 Android 手机/TV 多平台与模式状态机）
   reports/last-run.json       # 最近一次运行
   reports/full-run-2026-12-23.json  # 本报告归档
 agents/pc/tests/e2e_with_relay.mjs  # PC Agent 真进程 E2E（22 项）
 clients/web/tests/*.test.mjs        # Web 客户端单测（49 项）
+clients/ios/scripts/check-static.mjs # iOS 壳静态检查（15 项，不编译）
+agents/android/{core,phone,tv}/src/test  # Android JVM 单测（core 78 / phone 18 / tv 29）
 ```
 
 ## 8. 复测记录（提交 `6149b62`，2026-12-23 15:40–15:45）
@@ -208,16 +250,32 @@ relay-dev 提交 `6149b62 fix(relay): graceful close 1009 for >1MiB WS messages,
 | `cargo build`（relay） | 成功，`relay/target/debug/relay.exe` 时间戳 **15:40:14** |
 | `cargo test`（relay，连跑 2 次） | **29/29 PASS ×2**（F-7 的 `closed without frame` 未再出现） |
 | `node tests/e2e/run.mjs --only E2E-16`（含新增「恰好 1048576B → FRAME_TOO_LARGE + 4009」断言） | **PASS ×3**（~1.15 s/次） |
-| `node tests/e2e/run.mjs` 全量 | **20 PASS / 0 FAIL / 1 SKIP**（15:45:25；归档 `tests/e2e/reports/full-run-2026-12-23.json`） |
+| `node tests/e2e/run.mjs` 全量 | **20 PASS / 0 FAIL / 1 SKIP**（15:45:25；归档文件 `full-run-2026-12-23.json` 在 16:16 复跑时被 22 用例版本覆盖，见 §8.1） |
 | `agents/pc/tests/e2e_with_relay.mjs`（真 `rd-pc-agent.exe` + 15:40:14 relay） | **22/22 PASS** |
 | `node --test "clients/web/tests/*.test.mjs"` | 49/49 PASS（与 15:35 一致，客户端未改动） |
 
 与 PROTOCOL 对齐：§7.6/§10.1 明确「恰好 `1048576` 字节 → `FRAME_TOO_LARGE` + 4009；> 1 MiB → 1009/1006」，E2E-16 已覆盖该边界（600000B、1048576B → 4009；1048577B → 连接关闭且不转发）。
 
+### 8.1 t12 终验复跑（2026-12-23 16:08–16:17）
+
+| 复跑项 | 结果 |
+| --- | --- |
+| `node tests/e2e/run.mjs` 全量（含新增 E2E-23，共 22 个用例） | **21 PASS / 0 FAIL / 1 SKIP**（16:16；归档 `tests/e2e/reports/full-run-2026-12-23.json`） |
+| `node tests/e2e/run.mjs --only E2E-23` | PASS（~3.1 s；首次运行因用例内 `input.payload.action` 写成字符串被 relay 判 `INVALID_ACTION`，已按 §6 对象结构修正后通过——属用例笔误，非产品缺陷） |
+| `relay`: `cargo test --offline` | **29 passed / 0 failed**（16:16） |
+| `agents/pc`: `cargo test --offline --lib` | **48 passed / 0 failed**（16:14） |
+| `agents/pc/tests/e2e_with_relay.mjs`（真 `rd-pc-agent.exe` + relay） | **22/22 checks**（16:14） |
+| `clients/web`: `node --test "tests/*.test.mjs"` | **49 pass / 0 fail**（16:14） |
+| `agents/android`: `:core` / `:phone` / `:tv` `testDebugUnitTest --rerun --offline` | **78 / 18 / 29 tests，全部 0 fail / 0 err / 0 skip**（16:10；ASCII junction + GBK jvmargs） |
+| `clients/ios/scripts/check-static.mjs` | **15/15 PASS**（16:14；未编译） |
+
+本轮未发现新的阻塞缺陷。E2E-07（配对码过期）仍为 SKIP，原因同 §4.1。
+
 ## 9. 复现与回归建议
 
-1. `cargo build` 重建 relay（确认二进制时间戳晚于 `relay/src` 最新修改）→ `node tests/e2e/run.mjs`，预期 20 PASS / 0 FAIL / 1 SKIP。
-2. `agents/pc` 构建并运行 `agents/pc/tests/e2e_with_relay.mjs`，预期 22/22。
-3. `node --test "clients/web/tests/*.test.mjs"`，预期 49/49。
-4. relay-dev 提交 `ws.rs` 修复后复跑全量；若 `cargo test` 再出现 `input_rate_limit_and_sustained_overflow_close` 失败，请转 relay-dev 定位（见 F-7）。
-5. 有真机后，按 §6 清单补测 Android 手机 / TV / iOS，并在本报告追加「真机验证」章节。
+1. `cargo build` 重建 relay（确认二进制时间戳晚于 `relay/src` 最新修改）→ `node tests/e2e/run.mjs`，预期 **21 PASS / 0 FAIL / 1 SKIP**（22 个用例，E2E-07 为设计内 SKIP）。
+2. `agents/pc` 构建并运行 `agents/pc/tests/e2e_with_relay.mjs`，预期 22/22；`cargo test --offline --lib` 预期 48/48。
+3. `node --test "clients/web/tests/*.test.mjs"`，预期 49/49；`node clients/ios/scripts/check-static.mjs` 预期 15/15。
+4. Android 单测按 §2.1 的 ASCII junction + GBK jvmargs 方式逐模块 `--rerun` 运行，预期 core 78 / phone 18 / tv 29。
+5. relay-dev 提交 `ws.rs` 修复后复跑全量；若 `cargo test` 再出现 `input_rate_limit_and_sustained_overflow_close` 失败，请转 relay-dev 定位（见 F-7）。
+6. 有真机后，按 §6 清单补测 Android 手机 / TV / iOS，并在本报告追加「真机验证」章节。
