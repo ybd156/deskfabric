@@ -22,7 +22,7 @@
 - 流量路径：`controller → Cloudflare 边缘 → cloudflared → relay → cloudflared → Cloudflare 边缘 → host`。relay 仍然是唯一的数据面，**TLS 只在 Cloudflare 边缘终止，relay 看到明文 HTTP/WS 与明文帧**（MVP 无端到端加密，见 SECURITY §4.5/§11）。
 - 真正的 P2P（WebRTC ICE/STUN/TURN）不在 MVP（ADR-002 §2、ROADMAP M5）；CGNAT / 对称 NAT 下仍走 relay。
 - 托管内容：PWA 静态（`/`）、REST（`/api/v1/*`）、健康检查（`/healthz`）、WebSocket（`/ws`）—— 全部同源，一域名搞定，无 CORS。
-- **不暴露管理面**：relay 没有 admin 路由；SQLite 在本地 `data/`；cloudflared 的 metrics（可选）只绑 `127.0.0.1:20241`。
+- **管理面只走账号鉴权**：v1.7 起 `/api/v1/admin/*` 需要 `role=admin` 的账号 Bearer 令牌（首个注册用户/迁移时最早用户为 admin，可用 `RELAY_ADMIN_USERNAME` 指定）；SQLite 在本地 `data/`；cloudflared 的 metrics（可选）只绑 `127.0.0.1:20241`。
 
 ## 3. 安装 cloudflared（一次性）
 
@@ -133,7 +133,7 @@ deploy/cloudflared/stop-tunnel.sh
 - 安全响应头（HSTS/CSP/nosniff 等）由 relay 设置；Cloudflare 的 SSL/TLS 模式应为 **Full (strict)**（或经 tunnel 的默认模式），不要设成 Flexible。
 
 ### 6.2 不暴露管理面
-- relay 无 admin 路由；`/healthz` 仅返回 `{status:"ok",...}`；SQLite 在本地；日志不写 token/配对码/输入文本。
+- admin 接口（`/api/v1/admin/*`）仅接受 admin 账号令牌（非 admin → 403，未登录 → 401）；`/healthz` 仅返回 `{status:"ok",...}`；SQLite 在本地；日志不写 token/配对码/输入文本。
 - cloudflared metrics（若启用）只绑 `127.0.0.1:20241`；不要 `--metrics 0.0.0.0:...`。
 - 不要把 `data/`、`.env`、`~/.cloudflared/*.json` 提交或打包进镜像。
 
@@ -458,6 +458,22 @@ DNS 加好后经 Cloudflare（橙云）访问一直 403，页面是 1Panel 的�
 4. Cloudflare SSL/TLS 模式：源站为自签证书时 **Full** 可用；换成 ACME 正式证书后建议 **Full (strict)**。橙色代理下 WebSocket 空闲约 100 秒会被 CF 断开，relay 的 ping/pong 心跳（≤ 心跳周期）可保活；客户端真实 IP 取 `CF-Connecting-IP`（relay 开了 `RELAY_TRUST_PROXY=1`，按 `X-Forwarded-For` 取链首，CF 场景下即客户端 IP）。
 5. 本次 ACME：`acme.sh --issue -d relay.683868.xyz -w /opt/1panel/apps/openresty/openresty/root --keylength ec-256`（HTTP-01 经 CF 回源 80 可通）。acme.sh 默认 CA 为 **ZeroSSL**：`issuer=ZeroSSL ECC DV SSL CA 3`，`notAfter=2027-03-23`。`--install-cert ... --ecc --fullchain-file .../ssl/fullchain.pem --key-file .../ssl/privkey.pem --reloadcmd "docker exec 1Panel-openresty-vb9a nginx -s reload"` 后源站证书 `Verify return code: 0 (ok)`。续期由 acme.sh 安装时写入的 cron 负责。
 6. `deploy/relay-server/setup-relay-server.sh` 已包含以上全部步骤（1PWAF 注册 → 需要时重启容器 → 证书缺失才签发/安装），可安全重复执行。
+
+### 11.6 v1.7 部署记录（2026-12-24 15:20 +08）
+
+CI run `51531675085`（commit `1e2e4dd`）的 `relay-linux` 产物：账号会话、`/api/v1/controller/session`（`controller_id` 轮换同一控制器）、`/api/v1/account/devices`、`/api/v1/admin/*`、81 键键码、Web 纯净登录页/我的设备/后台管理/桌面直控。
+
+```powershell
+ssh root@192.168.150.100 'cp /opt/deskfabric-relay/relay.db /opt/deskfabric-relay/relay.db.bak-$(date +%Y%m%d-%H%M)-v17'
+gh run download 51531675085 -n relay-linux -D artifacts\relay-linux-v17
+scp artifacts\relay-linux-v17\relay-linux.tar.gz root@192.168.150.100:/opt/deskfabric-relay/relay-linux.tar.gz
+ssh root@192.168.150.100 'cd /opt/deskfabric-relay && tar -xzf relay-linux.tar.gz && systemctl restart deskfabric-relay && systemctl is-active deskfabric-relay'
+```
+
+- 本机验证（临时 relay，`127.0.0.1:27999`，独立 `relay.db`）：注册 → 自动登录进入「我的设备」；管理页可打开（概览/用户管理/设备管理）；`POST /api/v1/devices/register` 201 后设备以「同账号 · 离线」出现；`/api/v1/controller/session` 带旧 `controller_id` 返回同一 id（轮换），不带则生成新 id。
+- Web 缓存版本 `?v=` / `sw.js` `VER` 统一升到 `20261224c`（原为 `20261224b`），已随重打包的 `web/` 一起上线。
+- **踩坑**：在 Windows 上用 bsdtar 解包再重打包会丢可执行位，`relay` 变成 `-rw-rw-rw-`，systemd 报 `203/EXEC`（`Failed to locate executable /opt/deskfabric-relay/relay: Permission denied`），公网 502。修法：`ssh ... 'chmod 755 /opt/deskfabric-relay/relay && chmod -R a+rX /opt/deskfabric-relay/web && systemctl restart deskfabric-relay'`。以后重打包需在服务器上 `chmod 755 relay`（或直接用 CI 产物不重打包）。
+- 公网验收：`https://relay.683868.xyz/healthz` 200；`/index.html` 引 `?v=20261224c`；`/sw.js` `VER='20261224c'`。
 
 ### 11.5 安全说明
 

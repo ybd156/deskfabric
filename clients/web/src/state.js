@@ -9,8 +9,8 @@
 //
 // `link` is the relay WebSocket state: closed | connecting | authenticating | ready.
 
-import { describeClosedReason, buildStreamSpec, PRESET_NAMES } from './protocol.js?v=20261224b';
-import { resolveInputPlan } from './input.js?v=20261224b';
+import { describeClosedReason, buildStreamSpec, PRESET_NAMES } from './protocol.js?v=20261224c';
+import { resolveInputPlan } from './input.js?v=20261224c';
 
 /** Numeric `stream.state` fields (protocol v1.5 adds max_bitrate_kbps, actual_kbps). */
 const STREAM_NUMERIC_FIELDS = Object.freeze([

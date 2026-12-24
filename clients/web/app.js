@@ -47,9 +47,9 @@ import {
   describeClosedReason,
   describeFallbackReason,
   hostPlatformLabel,
-} from './src/protocol.js?v=20261224b';
-import * as input from './src/input.js?v=20261224b';
-import { parseFrame, computeContainRect, normalizePoint, formatBytes } from './src/frame.js?v=20261224b';
+} from './src/protocol.js?v=20261224c';
+import * as input from './src/input.js?v=20261224c';
+import { parseFrame, computeContainRect, normalizePoint, formatBytes } from './src/frame.js?v=20261224c';
 import {
   initialState,
   reducer,
@@ -58,11 +58,11 @@ import {
   selectLinkLabel,
   selectStageMessage,
   selectStreamMeters,
-} from './src/state.js?v=20261224b';
-import { createReconnect } from './src/reconnect.js?v=20261224b';
-import { createStats } from './src/stats.js?v=20261224b';
-import { createApi, ApiError } from './src/api.js?v=20261224b';
-import { createRelayClient } from './src/ws.js?v=20261224b';
+} from './src/state.js?v=20261224c';
+import { createReconnect } from './src/reconnect.js?v=20261224c';
+import { createStats } from './src/stats.js?v=20261224c';
+import { createApi, ApiError } from './src/api.js?v=20261224c';
+import { createRelayClient } from './src/ws.js?v=20261224c';
 import {
   detectFeatures,
   probeRuntime,
@@ -70,27 +70,27 @@ import {
   requestAppFullscreen,
   exitAppFullscreen,
   isFullscreenNow,
-} from './src/features.js?v=20261224b';
+} from './src/features.js?v=20261224c';
 import {
   createP2P,
   shouldAttemptP2P,
   buildP2PEnvelope,
   transportLabel,
   P2P_STATES,
-} from './src/p2p.js?v=20261224b';
-import { detectDesktopModeFromWindow, isMobileUserAgent } from './src/desktop.js?v=20261224b';
+} from './src/p2p.js?v=20261224c';
+import { detectDesktopModeFromWindow, isMobileUserAgent } from './src/desktop.js?v=20261224c';
 import {
   formatDeviceList,
   deviceStatusText,
   canConnectDevice,
   canUnpairDevice,
-} from './src/devices.js?v=20261224b';
+} from './src/devices.js?v=20261224c';
 import {
   formatOverview,
   formatAdminUserList,
   formatAdminDeviceList,
   formatAdminError,
-} from './src/admin.js?v=20261224b';
+} from './src/admin.js?v=20261224c';
 
 // ---------------------------------------------------------------------------
 // Constants & DOM
@@ -3008,7 +3008,7 @@ function registerSw() {
   }
   const doReg = () =>
     navigator.serviceWorker
-      .register('./sw.js?v=20261224b')
+      .register('./sw.js?v=20261224c')
       .then((reg) => log('Service Worker 已注册（作用域 ' + (reg.scope || './') + '）'))
       .catch((err) => log('Service Worker 注册失败：' + (err && err.message ? err.message : String(err))));
   if (document.readyState === 'complete') doReg();
