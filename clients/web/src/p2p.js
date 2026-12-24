@@ -51,10 +51,17 @@ export function normalizeCandidate(candidate) {
   if (!candidate || typeof candidate !== 'object') return null;
   const c = candidate;
   if (typeof c.candidate !== 'string' || c.candidate.length === 0) return null;
+  const midRaw = c.sdpMid == null ? null : String(c.sdpMid);
+  const sdpMid = midRaw === '' ? null : midRaw;
+  let sdpMLineIndex = c.sdpMLineIndex == null ? null : Number(c.sdpMLineIndex);
+  // Browsers throw TypeError for addIceCandidate({candidate, sdpMid: null,
+  // sdpMLineIndex: null}); webrtc-rs sends an empty sdpMid. The frames
+  // DataChannel is the first (and only) m-line, so default the index to 0.
+  if (sdpMid === null && sdpMLineIndex === null) sdpMLineIndex = 0;
   return {
     candidate: c.candidate,
-    sdpMid: c.sdpMid == null ? null : String(c.sdpMid),
-    sdpMLineIndex: c.sdpMLineIndex == null ? null : Number(c.sdpMLineIndex),
+    sdpMid,
+    sdpMLineIndex,
     usernameFragment: typeof c.usernameFragment === 'string' ? c.usernameFragment : null,
   };
 }

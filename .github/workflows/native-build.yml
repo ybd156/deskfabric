@@ -173,7 +173,6 @@ jobs:
         with:
           name: windows-exes
           path: |
-            agents/pc/target/release/rd-pc-agent.exe
             agents/pc/target/release/rd-pc-client.exe
             relay/target/release/relay.exe
           if-no-files-found: error

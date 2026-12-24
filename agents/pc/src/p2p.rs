@@ -144,13 +144,29 @@ struct HostHandler {
     dc_open: Arc<AtomicBool>,
     dc_frames: Arc<AtomicU64>,
     failed: Arc<AtomicBool>,
+    /// `a=mid:` of the remote (browser) offer's m-line. Chrome rejects an
+    /// `addIceCandidate` whose `sdpMid` is empty and does not match any
+    /// m-line ("timeout" P2P failures), so host candidates carry this mid.
+    remote_mid: Arc<StdMutex<Option<String>>>,
 }
 
 #[async_trait]
 impl PeerConnectionEventHandler for HostHandler {
     async fn on_ice_candidate(&self, event: RTCPeerConnectionIceEvent) {
         match event.candidate.to_json() {
-            Ok(init) if !init.candidate.trim().is_empty() => {
+            Ok(mut init) if !init.candidate.trim().is_empty() => {
+                // webrtc-rs emits sdpMid "" for local candidates; replace it
+                // with the remote offer's mid (browsers validate it).
+                let mid = self.remote_mid.lock().ok().and_then(|g| g.clone());
+                init.sdp_mid = match mid {
+                    Some(m) if !m.is_empty() => Some(m),
+                    _ => None,
+                };
+                // A candidate with neither sdpMid nor sdpMLineIndex is rejected
+                // by browsers (TypeError); the session has a single m-line.
+                if init.sdp_mline_index.is_none() {
+                    init.sdp_mline_index = Some(0);
+                }
                 let _ = self.events.send(P2pEvent::LocalCandidate(init));
             }
             _ => {}
@@ -265,6 +281,12 @@ impl HostP2p {
         let dc_slot: Arc<StdMutex<Option<Arc<dyn DataChannel>>>> = Arc::new(StdMutex::new(None));
         let dc_open = Arc::new(AtomicBool::new(false));
         let dc_frames = Arc::new(AtomicU64::new(0));
+        let remote_mid: Arc<StdMutex<Option<String>>> = Arc::new(StdMutex::new(
+            offer_sdp
+                .lines()
+                .find_map(|l| l.trim().strip_prefix("a=mid:"))
+                .map(|m| m.trim().to_string()),
+        ));
 
         let handler = Arc::new(HostHandler {
             events: self.events_tx.clone(),
@@ -273,6 +295,7 @@ impl HostP2p {
             dc_open: dc_open.clone(),
             dc_frames: dc_frames.clone(),
             failed: Arc::new(AtomicBool::new(false)),
+            remote_mid,
         });
 
         let ice_servers: Vec<RTCIceServer> = P2P_ICE_SERVERS

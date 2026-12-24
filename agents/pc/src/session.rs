@@ -793,16 +793,21 @@ where
                 let mut stepped = false;
                 let mut idle_tick = false;
                 let mut close_session: Option<String> = None;
+                // Extra spacing needed after this tick's frame so the average
+                // bitrate stays within `max_bitrate_kbps` (None = not paced).
+                let mut budget_next: Option<std::time::Duration> = None;
                 match captured {
                     Ok(FrameSource::Fresh { width, height, bgra }) => {
                         active.capture_failures = 0;
                         let spec = active.stream.spec();
                         let quality = spec.quality;
                         let max_jpeg = MAX_FRAME_BYTES.saturating_sub(FRAME_HEADER_LEN);
-                        // ---- encode, then enforce the bitrate budget ----
+                        // ---- encode, then respect the bitrate budget ----
                         // Over the 1.5× soft limit: one re-encode at a lower quality
-                        // (≥ 40). Still over the budget, or over MAX_FRAME_BYTES:
-                        // drop the frame (dropped+1) instead of sending it.
+                        // (≥ 40). If it is still over, the frame is sent anyway and
+                        // the next interval is stretched (budget_next) so the average
+                        // bitrate stays within the cap — never drop every frame.
+                        // Only MAX_FRAME_BYTES / encode failures drop a frame.
                         let mut jpeg_out: Option<Vec<u8>> = None;
                         let mut drop_reason: Option<String> = None;
                         match encode_jpeg_bgra(&bgra, width, height, quality) {
@@ -812,52 +817,24 @@ where
                                     spec.fps,
                                     quality,
                                     first.len(),
-                                    false,
                                 ) {
                                     BudgetVerdict::Accept => (Some(first), None),
+                                    BudgetVerdict::AcceptPaced => (Some(first), None),
                                     BudgetVerdict::Reencode { quality: q2 } => {
                                         match encode_jpeg_bgra(&bgra, width, height, q2) {
                                             Ok(second) => {
-                                                if judge_frame_size(
-                                                    spec.max_bitrate_kbps,
-                                                    spec.fps,
-                                                    q2,
+                                                debug!(
+                                                    "bitrate budget: {} → {} bytes at q{q2} (cap {} kbps @ {} fps)",
+                                                    first.len(),
                                                     second.len(),
-                                                    true,
-                                                ) == BudgetVerdict::Accept
-                                                {
-                                                    debug!(
-                                                        "bitrate budget: {} → {} bytes at q{q2} (cap {} kbps @ {} fps)",
-                                                        first.len(),
-                                                        second.len(),
-                                                        spec.max_bitrate_kbps,
-                                                        spec.fps
-                                                    );
-                                                    (Some(second), None)
-                                                } else {
-                                                    (
-                                                        None,
-                                                        Some(format!(
-                                                            "still over bitrate budget after re-encode: {} bytes at q{q2} (cap {} kbps @ {} fps)",
-                                                            second.len(),
-                                                            spec.max_bitrate_kbps,
-                                                            spec.fps
-                                                        )),
-                                                    )
-                                                }
+                                                    spec.max_bitrate_kbps,
+                                                    spec.fps
+                                                );
+                                                (Some(second), None)
                                             }
                                             Err(e) => (None, Some(format!("re-encode failed: {e}"))),
                                         }
                                     }
-                                    BudgetVerdict::Drop => (
-                                        None,
-                                        Some(format!(
-                                            "over bitrate budget: {} bytes (cap {} kbps @ {} fps)",
-                                            first.len(),
-                                            spec.max_bitrate_kbps,
-                                            spec.fps
-                                        )),
-                                    ),
                                 };
                                 match candidate {
                                     Some(j) if j.len() <= max_jpeg => jpeg_out = Some(j),
@@ -884,6 +861,9 @@ where
                                 let cost = started.elapsed();
                                 let now_std = Instant::now();
                                 active.stream.on_frame_sent(seq, cost, frame_len, now_std);
+                                // Pace the next frame so the average bitrate stays
+                                // within the cap (0 = unlimited / no pacing).
+                                budget_next = active.stream.pace_interval(frame_len);
                                 active.last_frame = Some((jpeg, width as u16, height as u16));
                                 active.last_sent_at = Some(now_std);
                                 engine.frames_sent_total += 1;
@@ -1019,6 +999,11 @@ where
                     if next < now_tok {
                         next = now_tok + period_tok;
                     }
+                } else if let Some(pace) = budget_next {
+                    // Bitrate pacing: stretch this frame's interval to the evidence
+                    // needed for its size. The frame was sent; nothing is dropped.
+                    let pace_tok = tokio::time::Duration::from_nanos(pace.as_nanos() as u64);
+                    next = now_tok + period_tok.max(pace_tok);
                 } else if now_tok > next + period_tok {
                     let missed = ((now_tok - next).as_micros() / period.as_micros().max(1)) as u64 + 1;
                     active.stream.note_dropped(missed);

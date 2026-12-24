@@ -14,12 +14,16 @@
 //! `stream.configure` resets it. `low` (or a custom spec) keeps lowering fps:
 //! halving above 16, then the historical 8 → 6 → 4 ladder.
 //!
-//! Bitrate control (host side, protocol v1.5): when `max_bitrate_kbps > 0`
-//! every frame gets a byte budget of `kbps * 1000 / 8 / fps` with a 1.5×
-//! burst allowance. A JPEG above the soft limit is re-encoded once at a
-//! proportionally lower quality (floor 40); if it is still over budget (or
-//! over the protocol frame limit) the frame is dropped. `actual_kbps` is the
-//! wire rate measured over the last 2 s of sent bytes.
+//! Bitrate control (host side, protocol v1.5, v1.8 pacing): when
+//! `max_bitrate_kbps > 0` every frame gets a byte budget of
+//! `kbps * 1000 / 8 / fps` with a 1.5× burst allowance. A JPEG above the soft
+//! limit is re-encoded once at a proportionally lower quality (floor 40).
+//! If it is still above the soft limit the frame is **still sent** (never
+//! dropped for the budget) and the next frame interval is stretched to
+//! `frame_bytes * 8 / (kbps * 1000)` so the average bitrate stays within the
+//! cap. Only protocol limits (`MAX_FRAME_BYTES`) or encode failures drop a
+//! frame. `actual_kbps` is the wire rate measured over the last 2 s of sent
+//! bytes.
 
 use std::collections::VecDeque;
 use std::time::{Duration, Instant};
@@ -96,19 +100,20 @@ pub enum BudgetVerdict {
     Accept,
     /// Too big: re-encode once at `quality` (lower, never below 40).
     Reencode { quality: u8 },
-    /// Drop the frame (still over budget after the re-encode, or the quality
-    /// is already at the floor).
-    Drop,
+    /// Still over the soft limit at the lowest allowed quality: send the frame
+    /// anyway and pace the next one (`frame_pace_interval`) so the average
+    /// bitrate stays within the cap. Dropping here would mean 0 fps on a busy
+    /// screen (the v1.5 bug behind "会话已建立但一直没有画面").
+    AcceptPaced,
 }
 
-/// Judge an encoded frame against the bitrate budget. `retried` is true when
-/// this is the result of the single allowed re-encode.
+/// Judge an encoded frame against the bitrate budget. Never drops for the
+/// budget: at worst the frame is sent and paced.
 pub fn judge_frame_size(
     max_bitrate_kbps: u32,
     fps: u8,
     quality: u8,
     jpeg_len: usize,
-    retried: bool,
 ) -> BudgetVerdict {
     let Some(soft) = frame_budget_soft(max_bitrate_kbps, fps) else {
         return BudgetVerdict::Accept;
@@ -116,17 +121,25 @@ pub fn judge_frame_size(
     if jpeg_len <= soft {
         return BudgetVerdict::Accept;
     }
-    if retried {
-        return BudgetVerdict::Drop;
-    }
     // Lower quality in proportion to the overshoot, floored at 40 and at
     // least one step below the current quality.
     let scaled = (quality as f64 * soft as f64 / jpeg_len as f64).floor();
     let next = (scaled.max(BUDGET_MIN_QUALITY as f64) as u8).min(quality.saturating_sub(1));
     if next < BUDGET_MIN_QUALITY || next >= quality {
-        return BudgetVerdict::Drop;
+        return BudgetVerdict::AcceptPaced;
     }
     BudgetVerdict::Reencode { quality: next }
+}
+
+/// Minimum spacing between frames so that `frame_bytes` keeps the average
+/// bitrate within `max_bitrate_kbps`: `frame_bytes * 8 / (kbps * 1000)` s.
+/// `None` when the bitrate is unlimited (`0`) or the frame is empty.
+pub fn frame_pace_interval(max_bitrate_kbps: u32, frame_bytes: usize) -> Option<Duration> {
+    if max_bitrate_kbps == 0 || frame_bytes == 0 {
+        return None;
+    }
+    let nanos = (frame_bytes as u128 * 8 * 1_000_000_000) / (max_bitrate_kbps as u128 * 1000);
+    Some(Duration::from_nanos(nanos.min(u64::MAX as u128) as u64))
 }
 
 fn round1(x: f64) -> f64 {
@@ -194,6 +207,12 @@ impl StreamController {
     /// Soft per-frame limit right now (1.5 × budget, `None` = unlimited).
     pub fn frame_budget_soft(&self) -> Option<usize> {
         frame_budget_soft(self.spec.max_bitrate_kbps, self.spec.fps)
+    }
+
+    /// Extra spacing needed after a `frame_bytes` frame so the average
+    /// bitrate stays within the cap (`None` = unlimited bitrate).
+    pub fn pace_interval(&self, frame_bytes: usize) -> Option<Duration> {
+        frame_pace_interval(self.spec.max_bitrate_kbps, frame_bytes)
     }
 
     /// Apply a `stream.configure`. Returns `Ok(true)` when parameters changed.
@@ -600,31 +619,49 @@ mod tests {
     #[test]
     fn budget_verdict_accepts_within_burst() {
         // 12000 kbps @60 → 25000 B budget, 37500 B soft limit
-        assert_eq!(judge_frame_size(12000, 60, 60, 20_000, false), BudgetVerdict::Accept);
-        assert_eq!(judge_frame_size(12000, 60, 60, 37_500, false), BudgetVerdict::Accept);
+        assert_eq!(judge_frame_size(12000, 60, 60, 20_000), BudgetVerdict::Accept);
+        assert_eq!(judge_frame_size(12000, 60, 60, 37_500), BudgetVerdict::Accept);
         // one byte over the soft limit: proportional quality = floor(60 × 37500 / 37501) = 59
-        assert_eq!(judge_frame_size(12000, 60, 60, 37_501, false), BudgetVerdict::Reencode { quality: 59 });
+        assert_eq!(judge_frame_size(12000, 60, 60, 37_501), BudgetVerdict::Reencode { quality: 59 });
         // unlimited never complains
-        assert_eq!(judge_frame_size(0, 60, 60, 5_000_000, false), BudgetVerdict::Accept);
+        assert_eq!(judge_frame_size(0, 60, 60, 5_000_000), BudgetVerdict::Accept);
     }
 
     #[test]
-    fn budget_verdict_reencodes_then_drops() {
+    fn budget_verdict_reencodes_then_paces_never_drops() {
         // 60 KB frame, soft 37.5 KB, quality 70 → floor(70 * 37500 / 60000) = 43
         assert_eq!(
-            judge_frame_size(12000, 60, 70, 60_000, false),
+            judge_frame_size(12000, 60, 70, 60_000),
             BudgetVerdict::Reencode { quality: 43 }
         );
         // proportional drop never goes below 40
         assert_eq!(
-            judge_frame_size(12000, 60, 70, 400_000, false),
+            judge_frame_size(12000, 60, 70, 400_000),
             BudgetVerdict::Reencode { quality: 40 }
         );
-        // already at the floor → drop
-        assert_eq!(judge_frame_size(12000, 60, 40, 60_000, false), BudgetVerdict::Drop);
-        // the single retry: still too big → drop; now small enough → accept
-        assert_eq!(judge_frame_size(12000, 60, 43, 45_000, true), BudgetVerdict::Drop);
-        assert_eq!(judge_frame_size(12000, 60, 43, 30_000, true), BudgetVerdict::Accept);
+        // already at the floor → send, and pace the next frame (0 fps bug fixed)
+        assert_eq!(judge_frame_size(12000, 60, 40, 60_000), BudgetVerdict::AcceptPaced);
+        // a frame still over the soft limit at quality 43 re-encodes down to the floor
+        assert_eq!(
+            judge_frame_size(12000, 60, 43, 45_000),
+            BudgetVerdict::Reencode { quality: 40 }
+        );
+        // a frame within budget after the re-encode is accepted normally
+        assert_eq!(judge_frame_size(12000, 60, 43, 30_000), BudgetVerdict::Accept);
+    }
+
+    #[test]
+    fn pace_interval_keeps_average_within_cap() {
+        // 47.8 KB frame at 12000 kbps → 47800*8/12e6 ≈ 31.9 ms (≈31 fps)
+        let d = frame_pace_interval(12000, 47_800).unwrap();
+        assert!(d > Duration::from_millis(31) && d < Duration::from_millis(33), "{d:?}");
+        // unlimited bitrate / empty frame → no pacing
+        assert_eq!(frame_pace_interval(0, 47_800), None);
+        assert_eq!(frame_pace_interval(12000, 0), None);
+        // a frame within the per-frame budget (25 KB @12 Mbps/60fps) needs < period
+        assert!(frame_pace_interval(12000, 20_000).unwrap() < Duration::from_micros(16_667));
+        let c = StreamController::new(StreamSpec { max_bitrate_kbps: 12000, ..balanced() });
+        assert_eq!(c.pace_interval(47_800), Some(d));
     }
 
     #[test]
