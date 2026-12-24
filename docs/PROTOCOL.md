@@ -687,7 +687,7 @@ RTT(ms) = 收到 `pong` 的本地时间 − `echo`。
 ### 10.1 H.264 视频轨道（v0.3.2，向后兼容）
 
 - controller 在 `p2p.offer` 中额外添加一个 `m=video` transceiver，方向 `recvonly`；不添加该 m-line 的旧 controller 仍走 §7 DataChannel JPEG 路径。
-- host 检测到 offer 含 `m=video` 时，在 answer 中协商 H.264（`profile-level-id=42e01f`、`packetization-mode=1`、`level-asymmetry-allowed=1`，默认 payload type 102，最终以协商结果为准）并发 `sendonly` 视频轨道，SSRC 随机生成。
+- host 检测到 offer 含 `m=video` 时，从 offer 中提取浏览器声明的 H.264 payload type 与 `a=fmtp`（优先 `packetization-mode=1`，如 `42001f` / `42e01f`），按**原样 fmtp + 相同 PT** 注册到 webrtc-rs MediaEngine，并在 `set_remote_description` **之前** `add_track`；answer 因此保留 `m=video` 并发送 `sendonly` 视频轨道，SSRC 随机生成。若 offer 未提供 H.264，则 answer 拒绝视频 m-line，仅保留 DataChannel/JPEG 回退。
 - 视频轨道建立且 PeerConnection 处于 `connected` 后，host 用 OpenH264 实时编码（ScreenContentRealTime，低延迟、按 `stream.configure` 的 fps 与 `max_bitrate_kbps` 控制）直接发送 Annex-B H.264 采样；**此时不再发送 §7 JPEG 帧**，控制/输入消息仍走 WS。
 - controller 收到 `ontrack` 后把轨道挂到 `#remoteVideo`，覆盖在 `#screen` 画布上仅负责显示；指针/键盘事件仍由画布捕获并按既有 `input` 消息发送，坐标仍按主机宽高归一化。
 - 回退：视频轨道未协商、未连接、编码失败或样本写入失败时，host 自动回到 §7 DataChannel JPEG（再失败回 WS 中继）；controller 隐藏视频层，继续用 `#screen` 画布显示。DPR/同队几何关系不变（§6）。

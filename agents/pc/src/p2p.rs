@@ -55,11 +55,6 @@ pub const P2P_ICE_SERVERS: [&str; 2] = [
 /// Label of the DataChannel created by the controller.
 pub const FRAMES_LABEL: &str = "frames";
 
-/// H.264 baseline packetization, matching the codec declared by the browser.
-pub const VIDEO_FMTP: &str =
-    "level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=42e01f";
-pub const VIDEO_PAYLOAD_TYPE: PayloadType = 102;
-
 /// Failure reasons carried in `p2p.failed` payloads.
 pub const REASON_OFFER_INVALID: &str = "offer_invalid";
 pub const REASON_ICE_FAILED: &str = "ice_failed";
@@ -78,6 +73,42 @@ pub enum P2pEvent {
     DcClosed,
     /// The PeerConnection failed; `reason` is a `p2p.failed` reason code.
     Failed(String),
+}
+
+/// Extract the H.264 payload types and fmtp lines from the remote offer.
+///
+/// Browsers advertise several H.264 profiles (e.g. 42001f / 42e01f) with
+/// dynamic payload types. webrtc-rs matches codecs by exact payload type and
+/// fmtp, so the host must register the codec *as offered* or the answer
+/// rejects the video m-line (`m=video 0 ... 0`).
+fn offered_h264_codecs(offer_sdp: &str) -> Vec<(PayloadType, String)> {
+    let mut out = Vec::new();
+    for line in offer_sdp.lines() {
+        let Some(rest) = line.trim().strip_prefix("a=rtpmap:") else {
+            continue;
+        };
+        let mut parts = rest.splitn(2, ' ');
+        let Some(pt) = parts.next().and_then(|p| p.parse::<u8>().ok()) else {
+            continue;
+        };
+        let Some(codec) = parts.next() else {
+            continue;
+        };
+        if !codec.eq_ignore_ascii_case("H264/90000") {
+            continue;
+        }
+        let prefix = format!("a=fmtp:{pt} ");
+        let fmtp = offer_sdp
+            .lines()
+            .find_map(|l| l.trim().strip_prefix(&prefix).map(str::to_string))
+            .unwrap_or_default();
+        if out.iter().all(|(p, _): &(PayloadType, String)| *p != pt) {
+            out.push((pt, fmtp));
+        }
+    }
+    // Prefer packetization-mode=1 (FU-A), which is what the encoder emits.
+    out.sort_by_key(|(_, fmtp)| !fmtp.contains("packetization-mode=1"));
+    out
 }
 
 /// Where the next binary frame is sent.
@@ -362,20 +393,27 @@ impl HostP2p {
             .build();
 
         let mut media_engine = MediaEngine::default();
-        let video_codec = RTCRtpCodecParameters {
-            rtp_codec: RTCRtpCodec {
-                mime_type: MIME_TYPE_H264.to_owned(),
-                clock_rate: 90_000,
-                channels: 0,
-                sdp_fmtp_line: VIDEO_FMTP.to_owned(),
-                rtcp_feedback: vec![],
-            },
-            payload_type: VIDEO_PAYLOAD_TYPE,
-            ..Default::default()
-        };
-        media_engine
-            .register_codec(video_codec.clone(), RtpCodecKind::Video)
-            .map_err(|_| REASON_BUILD_FAILED)?;
+        let mut video_codec: Option<RTCRtpCodecParameters> = None;
+        for (pt, fmtp) in offered_h264_codecs(offer_sdp) {
+            let codec = RTCRtpCodecParameters {
+                rtp_codec: RTCRtpCodec {
+                    mime_type: MIME_TYPE_H264.to_owned(),
+                    clock_rate: 90_000,
+                    channels: 0,
+                    sdp_fmtp_line: fmtp,
+                    rtcp_feedback: vec![],
+                },
+                payload_type: pt,
+                ..Default::default()
+            };
+            if media_engine
+                .register_codec(codec.clone(), RtpCodecKind::Video)
+                .is_ok()
+                && video_codec.is_none()
+            {
+                video_codec = Some(codec);
+            }
+        }
         let registry = register_default_interceptors(Registry::new(), &mut media_engine)
             .map_err(|_| REASON_BUILD_FAILED)?;
 
@@ -399,7 +437,8 @@ impl HostP2p {
         // offer is applied, so create_answer() can pair it with the remote
         // recvonly m-line (same order as the upstream play-from-disk example).
         let mut video_slot: Option<HostVideo> = None;
-        if offer_sdp.lines().any(|l| l.starts_with("m=video")) {
+        if offer_sdp.lines().any(|l| l.starts_with("m=video")) && video_codec.is_some() {
+            let video_codec = video_codec.as_ref().expect("checked above");
             let ssrc = random_ssrc();
             let track: Arc<TrackLocalStaticSample> = Arc::new(
                 TrackLocalStaticSample::new(
