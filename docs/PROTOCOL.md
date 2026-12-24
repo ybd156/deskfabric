@@ -632,7 +632,7 @@ RTT(ms) = 收到 `pong` 的本地时间 − `echo`。
 | `frame_seq` | 最近已发送帧的 `seq` |
 | `dropped` | host 侧因队列满而主动跳过的帧数（累计） |
 
-- **自适应降级（host 侧，自动）**：若最近 3 s 内 `actual_fps < 0.6×fps`，或最近 10 帧平均「采集+编码+发送」耗时 > `1.5 × (1000/fps) ms`，先降 `high→balanced`，`adaptive:"stepdown"` 并推送 `stream.state`。**`balanced` 是自动降级下限**：在软件 JPEG 路径下 `low` 的 4 Mbps 码率会让动态画面实际帧率低于 `balanced`（12 Mbps），所以自动逻辑不再从 `balanced` 降到 `low`；用户显式选择 `low` 时仍可继续下调 `fps`（15→8→6→4，不低于 4）。只降不自动升，controller 可显式 `stream.configure` 重置。静止画面（`note_idle`，无发送帧）不参与帧率/耗时判定，不会触发降档。
+- **自适应降级（host 侧，自动）**：若最近 3 s 内 `actual_fps < 0.6×fps`，或最近 10 帧平均「采集+编码+发送」耗时 > `1.5 × (1000/fps) ms`，先降 `high→balanced`，再降 `balanced→custom`（`long_edge=720`、`quality=50`，保留 `balanced` 的 12 Mbps / 60 fps 目标；软件 JPEG 的 960×600 管线实测约 41 ms/帧、约 24 fps，720×450 约 28 ms/帧、约 54 fps）。`adaptive:"stepdown"` 并推送 `stream.state`。`custom` 之后继续按 `fps` 折半（60→30→16→8→6→4，不低于 4）。**不再自动降到 `low`**：`low` 的 4 Mbps 码率会让动态画面实际帧率低于 `balanced`（12 Mbps）；用户显式选择 `low` 时仍可继续下调 `fps`。只降不自动升，controller 可显式 `stream.configure` 重置。静止画面（`note_idle`，无发送帧）不参与帧率/耗时判定，不会触发降档。
 - **暂停**：控制器切后台/断开后由心跳超时关闭会话并停止采集；MVP 不提供独立 `stream.pause`。
 
 ---
