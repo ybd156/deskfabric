@@ -79,6 +79,12 @@ $env:RELAY_STATIC_DIR="clients/web"   # 可选；未设置时自动在 ./clients
 | `RELAY_SESSION_QUEUE_FRAMES` | `8` | controller 出站帧队列长度；满时丢弃最旧帧（drop-oldest）并计 `dropped` |
 | `RELAY_REGISTER_PER_MIN` | `5` | 每 IP 每分钟注册次数（`RATE_LIMITED` 429） |
 | `RELAY_CLAIM_PER_MIN` | `10` | 每 IP 每分钟配对码领取次数（`RATE_LIMITED` 429） |
+| `RELAY_REQUIRE_ACCOUNT` | `1` | 为 `1` 时 host 注册与配对码领取都必须带账号会话 `Authorization: Bearer rdu_...`；`0` 时允许匿名（旧行为） |
+| `RELAY_ALLOW_REGISTRATION` | `1` | 为 `0` 时关闭账号自助注册（只能由已有账号登录） |
+| `RELAY_SIGNUP_CODE` | 空 | 非空时注册必须带同一邀请码（`signup_code` 字段，常量时间比较） |
+| `RELAY_SESSION_TTL_DAYS` | `30` | 账号会话有效期（天） |
+| `RELAY_MAX_HOSTS_PER_USER` | `20` | 单个账号可注册的 host 数上限（超出 `FORBIDDEN`） |
+| `RELAY_AUTH_PER_MIN` | `20` | 每 IP 每分钟的账号注册/登录尝试次数（`RATE_LIMITED` 429） |
 
 协议常量（不可通过环境变量放宽）：配对码 TTL 300 s、错误 5 次作废、同设备新码作废旧码、
 每设备 5 s 一条 / 每小时 10 条码、`hello` 10 s 超时、心跳 15 s / 超时 45 s、invite 30 s、
@@ -89,10 +95,14 @@ input 60/s burst 120 且连续超限 5 s → close `4004`、`stream.configure` 5
 | 方法与路径 | 说明 |
 |---|---|
 | `GET /healthz` | `200 {"status":"ok","proto":1,"time":<ms>,"devices_online":N}` |
-| `POST /api/v1/devices/register` | host 注册；`X-Enroll-Secret`（若配置）；201 返回 `device_id` + `device_token`（仅此一次明文） |
+| `POST /api/v1/auth/register` | 注册账号 `{username, password, signup_code?}`；201 返回 `user_id` + `user_token`（`rdu_...`，仅此一次明文） |
+| `POST /api/v1/auth/login` | 登录 `{username, password}`；200 返回与注册相同的会话字段 |
+| `GET /api/v1/auth/me` | 校验账号会话（Bearer `rdu_...`）→ 200 `{user_id, username, proto}`；缺失令牌 401 `AUTH_REQUIRED`，无效/过期 401 `AUTH_FAILED` |
+| `POST /api/v1/auth/logout` | 注销当前账号会话（Bearer）→ 200 `{"ok":true}` |
+| `POST /api/v1/devices/register` | host 注册；`X-Enroll-Secret`（若配置）；`Authorization: Bearer rdu_...`（`RELAY_REQUIRE_ACCOUNT=1` 默认必填，否则 401 `AUTH_REQUIRED`；超账号 host 配额 403 `FORBIDDEN`）；201 返回 `device_id` + `device_token`（仅此一次明文） |
 | `POST /api/v1/devices/token/rotate` | host token 轮换（Bearer）；旧 token 立即失效，旧 WS 收 `AUTH_FAILED` 并 close `4002` |
 | `POST /api/v1/pairing/codes` | host 生成 6 位配对码（Bearer；5 s/条、10 条/小时） |
-| `POST /api/v1/pairing/claim` | controller 领取配对码（Origin 校验 + IP 限流；错 5 次作废；成功返回 `controller_token` 与 host 信息） |
+| `POST /api/v1/pairing/claim` | controller 领取配对码（原点校验 + IP 限流；账号模式下须带 `Bearer rdu_...` 且只能领取本账号名下的 host；错 5 次作废；成功返回 `controller_token` 与 host 信息） |
 | `GET /api/v1/host/pairings` / `GET /api/v1/controller/pairings` | 列出配对（含 `online` 状态） |
 | `DELETE /api/v1/host/pairings/{controller_id}` / `DELETE /api/v1/controller/pairings/{device_id}` | 解除配对；立即关闭相关活跃会话（`session.closed{reason:"unpaired"}` 等） |
 | `GET /ws` | WebSocket（`hello` → `hello.ok` → 会话/帧/输入；Origin 非白名单在升级前 403） |
@@ -104,15 +114,16 @@ input 60/s burst 120 且连续超限 5 s → close `4004`、`stream.configure` 5
 
 ## 持久化（SQLite，WAL）
 
-`devices`（host 身份、`token_hash`、`revoked_at`）、`controllers`（`token_hash`）、
+`users`（账号：`user_id`、唯一 `username`、Argon2id `password_hash`、`disabled_at`）、`user_sessions`（账号会话 `token_hash`、`expires_at`）、
+`devices`（host 身份、`token_hash`、`revoked_at`、所属账号 `user_id`）、`controllers`（`token_hash`）、
 `pair_codes`（活跃码 + `attempts`、`used_at`、`expires_at`，不存明文码哈希以外的数据）、
 `pairings`（host↔controller 配对）、`audit_log`（`ts,event,actor_type,actor_id,peer_id,ip,detail`）。
-token 只存 `SHA-256(token)`；配对码以常量时间比较；审计 detail 不写 token、配对码明文、输入文本、帧内容
+token 只存 `SHA-256(token)`（账号会话令牌 `rdu_...` 同样）；密码只存 Argon2id 哈希；配对码以常量时间比较；审计 detail 不写 token、配对码明文、输入文本、帧内容
 （`text` 只记长度）。审计事件：`register`、`token_rotate`、`pair_code_create`、`pair_code_claim_ok`、
 `pair_code_claim_fail`、`unpair`、`ws_auth_ok`、`ws_auth_fail`、`session_open`、`session_close`、
 `rate_limit`、`invalid_frame`、`forbidden_route`、`shutdown`。
 
-## 测试（`tests/relay_api.rs`，25 项，全部真实 HTTP/WS）
+## 测试（`tests/relay_api.rs`，35 项，全部真实 HTTP/WS）
 
 - REST：`register_validation_secret_and_audit`、`register_rate_limited_per_ip`、`token_rotate_invalidates_old_token_and_kicks_ws`、
   `pairing_code_flow_lists_unpair_and_errors`、`pairing_code_expiry_attempt_budget_and_supersede`、

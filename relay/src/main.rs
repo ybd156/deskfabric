@@ -40,6 +40,23 @@ async fn main() {
             "RELAY_ENROLL_SECRET is not set: device registration is open to anyone who can reach this relay"
         );
     }
+    if cfg.require_account {
+        tracing::info!(
+            target: "relay",
+            "accounts required: host registration and pairing claims need a logged-in relay account"
+        );
+        if cfg.allow_registration && cfg.signup_code.is_none() {
+            tracing::warn!(
+                target: "relay",
+                "RELAY_SIGNUP_CODE is not set: anyone who can reach this relay can create an account; set RELAY_SIGNUP_CODE to require an invite code"
+            );
+        }
+    } else {
+        tracing::warn!(
+            target: "relay",
+            "RELAY_REQUIRE_ACCOUNT=0: accounts are optional; host registration is open to anyone who can reach this relay"
+        );
+    }
 
     let store = match Store::open(&cfg.db_path) {
         Ok(s) => s,

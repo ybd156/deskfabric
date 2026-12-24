@@ -181,13 +181,15 @@ pwsh -NoProfile -File scripts/verify.ps1          # 可加 -SkipE2E / -SkipPc / 
 | iOS 控制端 | 自行编译 `clients/ios`（Xcode，免费账号 7 天签名） | `https://relay.683868.xyz`（`Info.plist` `RelayPublicURL`） |
 | 浏览器 PWA | 直接打开 `https://relay.683868.xyz` | 同源 |
 
-步骤：host 装好 App → 点「注册」→ 授予录屏/无障碍权限 → 点「配对新设备」得到 6 位码（或二维码）→ 控制端 App 输入这 6 位码 → 选中主机 → 连接。
+步骤：**每个端都先登录同一个中继账号**（在 App 内注册/登录，用户名 + 密码；如果服务器设了邀请码就再填邀请码）→ host 装好 App → 授予录屏/无障碍权限 → 点「配对新设备」得到 6 位码（或二维码）→ 控制端 App 输入这 6 位码 → 选中主机 → 连接。
+中继账号（2026-12-24 起默认开启）：电脑/手机/电视注册到同一账号名下，配对码只能被该账号的其它设备领取；退出登录不影响已配对关系，但未登录不能注册设备或领取配对码。详见 [docs/PROTOCOL.md §4.7](docs/PROTOCOL.md)。
 自建/局域网调试：在 App 的「高级设置（自建中继）」里改地址即可（iOS/PC 高级区、Android 的 relay 输入框）。
 中继部署与运维（systemd + OpenResty 反代、证书、升级）见 [docs/DEPLOY.md §11](docs/DEPLOY.md)。
 
 ## 6. 安全要点（完整见 docs/SECURITY.md）
 
-- 6 位配对码：CSPRNG、TTL 300 s、单次使用、5 次错误作废、IP 限流；配对成功即形成持久配对，可随时撤销。
+- 中继账号：密码 Argon2id 哈希；会话令牌 `rdu_...` 只存 SHA-256、默认 30 天；注册/登录每 IP 20 次/分钟；建议公网部署设置 `RELAY_SIGNUP_CODE` 邀请码（或 `RELAY_ALLOW_REGISTRATION=0` 关闭自助注册）。
+- 6 位配对码：CSPRNG、TTL 300 s、单次使用、5 次错误作废、IP 限流；仅本账号名下 host 的码可被领取；配对成功即形成持久配对，可随时撤销。
 - token：256-bit 随机（`rdt_` 前缀），relay 只存 SHA-256；只经 HTTPS 响应与 WS `hello` 传输，不进 URL/日志。
 - 授权：relay 按配对关系 + 会话表强制路由；未配对 `FORBIDDEN`；controller 不能发帧、host 不能发输入。
 - 输入：协议级白名单（坐标 `[0,1]`、枚举键码、文本上限），relay 与 host 双重校验；root 后端无通用 shell。

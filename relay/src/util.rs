@@ -92,3 +92,8 @@ pub fn random_id(prefix: &str) -> String {
 pub fn random_token() -> String {
     format!("rdt_{}", base64url(&rand_bytes(32)))
 }
+
+/// `rdu_` + 32 CSPRNG bytes base64url (43 chars) — relay account session token.
+pub fn random_user_token() -> String {
+    format!("rdu_{}", base64url(&rand_bytes(32)))
+}

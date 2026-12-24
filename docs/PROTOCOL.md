@@ -81,6 +81,7 @@ WS 错误帧（文本帧，非致命时连接保持）：
 |---|---|---|---|
 | host | `device_id` | `device_token`（`register` 时颁发） | Windows PC（`windows`）、Android 手机（`android_phone`）、Android TV/Google TV（`android_tv`） |
 | controller | `controller_id` | `controller_token`（`pair/claim` 时颁发） | PWA/网页（`web`）/ iOS 原生（`ios`）/ Windows 原生（`windows`）/ Android 手机原生（`android`）/ Android TV 原生（`android_tv`） |
+| 账号（user） | `user_id`（`usr_` + 16 hex） | `user_token`（`rdu_...`，`/api/v1/auth/register` 或 `login` 颁发） | 中继账号；`RELAY_REQUIRE_ACCOUNT=1`（默认）时 host 注册与 `pair/claim` 须带 `Authorization: Bearer rdu_...`，host 归属该账号（§4.7） |
 | relay | — | — | 配对、鉴权、会话授权、消息/帧路由、静态托管；不解析 JPEG 内容 |
 
 `platform` 枚举：
@@ -100,7 +101,7 @@ WS 错误帧（文本帧，非致命时连接保持）：
 ```
 
 ### 4.2 `POST /api/v1/devices/register` — host 注册
-请求头：`X-Enroll-Secret: <RELAY_ENROLL_SECRET>`（仅当 relay 配置了该环境变量时必填）。
+请求头：`X-Enroll-Secret: <RELAY_ENROLL_SECRET>`（仅当 relay 配置了该环境变量时必填）；`Authorization: Bearer rdu_...`（仅当 relay 开启账号门控 `RELAY_REQUIRE_ACCOUNT=1`（默认）时必填；带了则 host 归属该账号，缺少/失效 → 401 `AUTH_REQUIRED`）。
 ```json
 {"name": "客厅电视", "platform": "android_tv", "client_version": "0.1.0"}
 ```
@@ -114,7 +115,7 @@ WS 错误帧（文本帧，非致命时连接保持）：
 ```json
 {"device_id": "dev_3f9a1c02b7d4e615", "device_token": "rdt_...", "proto": 1, "server_time": 1798000000000}
 ```
-错误：`INVALID_REQUEST`(400)、`FORBIDDEN`(403，enroll secret 错误/缺失)、`RATE_LIMITED`(429，默认 5 次/分钟/IP)。每次调用创建新设备；host 必须持久化 token 并在后续复用。
+错误：`INVALID_REQUEST`(400)、`AUTH_REQUIRED`(401，账号门控开启时缺少/失效的账号会话)、`FORBIDDEN`(403，enroll secret 错误/缺失，或该账号 host 数已达 `RELAY_MAX_HOSTS_PER_USER`)、`RATE_LIMITED`(429，默认 5 次/分钟/IP)。每次调用创建新设备；host 必须持久化 token 并在后续复用。
 
 ### 4.3 `POST /api/v1/devices/token/rotate` — 轮换 host token
 鉴权：host token。body `{}`。200：`{"device_id":"dev_...","device_token":"rdt_<新>"}`。
@@ -128,7 +129,7 @@ WS 错误帧（文本帧，非致命时连接保持）：
 规则：CSPRNG 均匀生成 `000000`–`999999`；TTL **300 s**；同一设备创建新码会立即作废该设备此前未使用的码；创建限速 1 次/5 s、10 次/小时/设备（超限 `RATE_LIMITED` 429）。同一配对码只允许 **5** 次错误尝试（第 6 次起 `PAIR_ATTEMPTS_EXCEEDED` 429，该码作废）。
 
 ### 4.5 `POST /api/v1/pairing/claim` — controller 用配对码领取 controller 凭据
-无需鉴权（持有配对码即证明）。
+鉴权：`RELAY_REQUIRE_ACCOUNT=1`（默认）时须带 `Authorization: Bearer rdu_...`（否则 401 `AUTH_REQUIRED`），且只能领取**本账号名下 host** 的配对码；`RELAY_REQUIRE_ACCOUNT=0` 时无需鉴权（持有配对码即证明）。
 ```json
 {"code": "042917", "controller": {"name": "iPhone 15", "platform": "ios"}}
 ```
@@ -147,7 +148,7 @@ WS 错误帧（文本帧，非致命时连接保持）：
   "proto": 1
 }
 ```
-错误：`PAIR_CODE_INVALID`(400)、`PAIR_CODE_EXPIRED`(410)、`PAIR_CODE_USED`(409)、`PAIR_ATTEMPTS_EXCEEDED`(429)、`RATE_LIMITED`(429，默认 10 次/分钟/IP)。
+错误：`PAIR_CODE_INVALID`(400，码错误/不存在，或该码属于其他账号的 host——同样消耗一次尝试)、`PAIR_CODE_EXPIRED`(410)、`PAIR_CODE_USED`(409)、`PAIR_ATTEMPTS_EXCEEDED`(429)、`AUTH_REQUIRED`(401)、`RATE_LIMITED`(429，默认 10 次/分钟/IP)。
 成功即消耗配对码（单次使用），写入 pairing（host ↔ controller）。重复领取同一码 → `PAIR_CODE_USED`。
 
 ### 4.6 配对管理
@@ -162,6 +163,23 @@ WS 错误帧（文本帧，非致命时连接保持）：
 - `online` 为 relay 当前 WS 在线状态（host 在线 / controller 在线）。
 - 撤销配对立即生效：该 controller 与该 host 的任何 PENDING/ACTIVE 会话被关闭（`session.closed{reason:"rejected", detail:"unpaired"}`），后续 `session.request` 返回 `FORBIDDEN`。
 - 不存在 → `NOT_FOUND`(404)。
+
+### 4.7 中继账号（`/api/v1/auth/*`，2026-12-24 新增）
+
+账号让「只装应用、其他都在应用内完成」成立：在客户端内注册/登录后，host 注册与配对码领取都以账号令牌（`Authorization: Bearer rdu_...`）鉴权；`user_token` 只在注册/登录响应里出现一次，relay 只存 `SHA-256(token)`。
+
+| 方法/路径 | 鉴权 | 请求体 | 成功响应 |
+|---|---|---|---|
+| `POST /api/v1/auth/register` | 无（Origin 校验 + IP 限流） | `{"username":"alice","password":"……","signup_code":"……"}`（`signup_code` 仅当 relay 设了 `RELAY_SIGNUP_CODE` 时必填） | 201 `{"user_id":"usr_…","username":"alice","user_token":"rdu_…","expires_at":<ms>,"proto":1}` |
+| `POST /api/v1/auth/login` | 无（Origin 校验 + IP 限流） | `{"username":"alice","password":"……"}` | 200，同上 |
+| `GET /api/v1/auth/me` | `Bearer rdu_...` | — | 200 `{"user_id":"usr_…","username":"alice","proto":1}` |
+| `POST /api/v1/auth/logout` | `Bearer rdu_...` | `{}` | 200 `{"ok":true}`（该会话立即吊销） |
+
+- `username`：3..32 字符，小写字母/数字/`_`/`.`/`-`，以字母或数字开头；`password`：8..128 字符、无控制字符。密码以 Argon2id 存储。
+- 错误：`INVALID_REQUEST`(400，用户名/密码格式不合规)、409 `INVALID_REQUEST` "username is already taken"、401 `AUTH_FAILED` "invalid username or password"（不区分用户不存在与密码错误）、403 `FORBIDDEN` "account is disabled" / "account registration is disabled on this relay" / "invalid or missing signup code"、429 `RATE_LIMITED`（每 IP 每分钟 `RELAY_AUTH_PER_MIN`=20 次，注册与登录分别计数）。
+- 会话有效期 `RELAY_SESSION_TTL_DAYS`（默认 30 天）；带**缺失**的 `Authorization` 头调用需登录的接口 → 401 `AUTH_REQUIRED`；带无效/过期/已登出的 `rdu_...` 令牌 → 401 `AUTH_FAILED`（`GET /auth/me`、`register`、`claim` 一致）。客户端对两种 401 都应清除本地账号令牌并提示重新登录。
+- 账号登录**不替代** `device_token` / `controller_token`：WS 握手仍按 §5.1 用设备/控制器令牌；账号只决定「谁能注册 host、谁能领取该 host 的配对码」。
+- `RELAY_REQUIRE_ACCOUNT=0` 时退回旧行为（匿名注册/领取），此时已登录账号仍会绑定 host 归属。
 
 ---
 
@@ -660,6 +678,7 @@ STREAMING --session.closed/断线--> IDLE 或 DISCONNECTED(自动重连退避)
 | `register` 每 IP | 5 次/分钟 | 可配 |
 | `pairing/codes` 每设备 | 1 次/5 s，10 次/小时 | 固定下限 |
 | `pairing/claim` 每 IP | 10 次/分钟 | 可配 |
+| `auth/register`、`auth/login` 每 IP | 20 次/分钟（分别计数） | 可配（`RELAY_AUTH_PER_MIN`） |
 | 每配对码错误尝试 | 5 次 | 固定 |
 | `input` 每会话 | 60 条/秒，突发 120 | 可配 |
 | `stream.configure` 每会话 | 5 条/秒 | 固定 |
@@ -694,3 +713,4 @@ STREAMING --session.closed/断线--> IDLE 或 DISCONNECTED(自动重连退避)
 | 2026-12-23 | v1.1（澄清，无线上格式变化，`proto` 仍为 1） | §11.3 明确「非 root 采集就绪」= `MediaProjection` 已授权；`AccessibilityService` 未启用时仍可 `active="nonroot"`（仅观看，`capabilities.input.*` 为空/`none`）。§6.2 映射表：TV/手机非 root 的 D-pad 按 API 31+ `GLOBAL_ACTION_DPAD_*` / API 28–30 节点启发式（不得声明 `Dpad*`）；`network_adb` 为预留枚举，MVP 不上报。同步 ARCHITECTURE §5.4/§5.5 与 §10 R5/R9。裁定人 architect（t3 + t5 反证）。 |
 | 2026-12-23 | v1.2（澄清，无线上格式变化，`proto` 仍为 1；QA t12 E2E 实测提出） | ① **AWAIT_HELLO 判定顺序**：首条帧先按信封解析——非文本/文本 > 64 KiB/信封合法但 `type != "hello"` → `4001`；信封非法（如 `{}` 缺 `type`）→ `4003`（§2.2、§5.1、§10.1、§11.1）。② **WS `error.ref` 可选**：仅当触发消息带 `id` 且 relay 解析出时回填；信封非法、控制消息超长、帧错误提示等可省略；`error` 顶层 `id` 可选（MVP relay 不发），客户端 MUST 容忍缺失（§2.4）。③ **转发语义**：relay 转发 JSON 消息时重新序列化并补 `ts`（relay 毫秒）与 `session_id`，`payload` 不变；转发后字节长度可不同于入站，接收方按解析后字段断言（§2.2、§2.4）。④ **> 1 MiB 帧**：relay 拒绝并关闭，该消息 MUST NOT 被转发/处理；客户端通常见 close `1009`，底层无法发 close 帧时表现为连接重置（`1006`），两者均合规（参考实现：WS 读上限 4 MiB + relay 自判 >1 MiB → 优雅 close `1009`、关闭前 drain ≤500 ms；恰好 1 MiB 仍为 `FRAME_TOO_LARGE`+`4009`）（§2.2、§7、§10.1）。⑤ 复核：`INVALID_FRAME` 的 `retryable` 在 §7 第 5 条与 §10.2 均为 `true`，无矛盾（QA 旧笔记误记，已撤销）。裁定人 architect，提出人 qa（t12）。 |
 | 2026-12-23 | v1.3（扩展枚举，向后兼容，`proto` 仍为 1；原生 TV 控制端需要） | controller `client.platform` / `pair/claim controller.platform` 增加 `android_tv`；host 侧不变（`windows`/`android_phone`/`android_tv`）。relay 的 REST 与 WS 校验同步接受 `android_tv`；旧 SQLite 库启动时重建 `controllers` 表以扩展 CHECK 约束并保留原数据。裁定人 lead，提出人用户（四端原生互相控制需求）。 |
+| 2026-12-24 | v1.4（新增接口，向后兼容，`proto` 仍为 1；用户要求「只装应用、应用内搞定」） | 新增 §4.7 账号接口 `/api/v1/auth/{register,login,me,logout}`；§4.2 `register` 与 §4.5 `claim` 在 `RELAY_REQUIRE_ACCOUNT=1`（默认）时须带 `Authorization: Bearer rdu_...`，host 归属账号、claim 仅限本账号 host；`RELAY_REQUIRE_ACCOUNT=0` 保留旧匿名行为；§12 增加 `auth` 限流。 |

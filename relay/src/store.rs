@@ -59,6 +59,23 @@ CREATE TABLE IF NOT EXISTS pairings (
 );
 CREATE INDEX IF NOT EXISTS idx_pairings_device ON pairings(device_id);
 
+CREATE TABLE IF NOT EXISTS users (
+  user_id       TEXT PRIMARY KEY,
+  username      TEXT NOT NULL UNIQUE,
+  password_hash TEXT NOT NULL,
+  created_at    INTEGER NOT NULL,
+  disabled_at   INTEGER
+);
+
+CREATE TABLE IF NOT EXISTS user_sessions (
+  token_hash   TEXT PRIMARY KEY,
+  user_id      TEXT NOT NULL,
+  created_at   INTEGER NOT NULL,
+  expires_at   INTEGER NOT NULL,
+  last_used_at INTEGER
+);
+CREATE INDEX IF NOT EXISTS idx_user_sessions_user ON user_sessions(user_id);
+
 CREATE TABLE IF NOT EXISTS audit_log (
   id         INTEGER PRIMARY KEY AUTOINCREMENT,
   ts         INTEGER NOT NULL,
@@ -85,6 +102,20 @@ pub struct Controller {
     pub controller_id: String,
     pub name: String,
     pub platform: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct User {
+    pub user_id: String,
+    pub username: String,
+    pub created_at: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CreateUserError {
+    /// Username already exists (UNIQUE constraint).
+    Taken,
+    Internal,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -252,6 +283,24 @@ impl Store {
                  PRAGMA foreign_keys=ON;",
             )?;
         }
+        // Account ownership columns: older databases have neither column.
+        // NULL = legacy / unowned host or controller.
+        for table in ["devices", "controllers"] {
+            let has_user: bool = {
+                let mut stmt = conn.prepare(&format!("PRAGMA table_info({table})"))?;
+                let cols: Vec<String> = stmt
+                    .query_map([], |r| r.get::<_, String>(1))?
+                    .collect::<Result<_, _>>()?;
+                cols.iter().any(|c| c == "user_id")
+            };
+            if !has_user {
+                conn.execute(&format!("ALTER TABLE {table} ADD COLUMN user_id TEXT"), [])?;
+            }
+        }
+        conn.execute_batch(
+            "CREATE INDEX IF NOT EXISTS idx_devices_user ON devices(user_id);
+             CREATE INDEX IF NOT EXISTS idx_controllers_user ON controllers(user_id);",
+        )?;
         Ok(Store {
             conn: Mutex::new(conn),
             clock,
@@ -262,6 +311,127 @@ impl Store {
         self.clock.clone()
     }
 
+    // ---- accounts ---------------------------------------------------------
+
+    /// Create an account. `username` must already be normalised and
+    /// `password_hash` an Argon2 PHC string.
+    pub fn create_user(&self, username: &str, password_hash: &str) -> Result<User, CreateUserError> {
+        let now = (self.clock)() as i64;
+        let user_id = util::random_id("usr_");
+        let conn = self.conn.lock().unwrap();
+        let res = conn.execute(
+            "INSERT INTO users (user_id, username, password_hash, created_at) \
+             VALUES (?1, ?2, ?3, ?4)",
+            params![user_id, username, password_hash, now],
+        );
+        match res {
+            Ok(_) => Ok(User {
+                user_id,
+                username: username.to_string(),
+                created_at: now as u64,
+            }),
+            Err(rusqlite::Error::SqliteFailure(e, _))
+                if e.code == rusqlite::ErrorCode::ConstraintViolation =>
+            {
+                Err(CreateUserError::Taken)
+            }
+            Err(_) => Err(CreateUserError::Internal),
+        }
+    }
+
+    /// `(user, password_hash, disabled)` for a normalised username.
+    pub fn get_user_credentials(&self, username: &str) -> Option<(User, String, bool)> {
+        let conn = self.conn.lock().unwrap();
+        conn.query_row(
+            "SELECT user_id, username, created_at, password_hash, disabled_at \
+             FROM users WHERE username = ?1",
+            params![username],
+            |r| {
+                let disabled_at: Option<i64> = r.get(4)?;
+                Ok((
+                    User {
+                        user_id: r.get(0)?,
+                        username: r.get(1)?,
+                        created_at: r.get::<_, i64>(2)? as u64,
+                    },
+                    r.get::<_, String>(3)?,
+                    disabled_at.is_some(),
+                ))
+            },
+        )
+        .optional()
+        .ok()
+        .flatten()
+    }
+
+    pub fn create_user_session(&self, user_id: &str, token_hash: &str, expires_at: u64) -> bool {
+        let now = (self.clock)() as i64;
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "INSERT INTO user_sessions (token_hash, user_id, created_at, expires_at) \
+             VALUES (?1, ?2, ?3, ?4)",
+            params![token_hash, user_id, now, expires_at as i64],
+        )
+        .map(|n| n == 1)
+        .unwrap_or(false)
+    }
+
+    /// Resolve an account session token (`rdu_...`) to its user. Expired
+    /// sessions and disabled accounts resolve to `None`.
+    pub fn resolve_user_session(&self, token: &str) -> Option<User> {
+        if token.is_empty() || token.len() > 512 {
+            return None;
+        }
+        let now = (self.clock)() as i64;
+        let hash = util::sha256_hex(token);
+        let conn = self.conn.lock().unwrap();
+        let user: Option<User> = conn
+            .query_row(
+                "SELECT u.user_id, u.username, u.created_at FROM user_sessions s \
+                 JOIN users u ON u.user_id = s.user_id \
+                 WHERE s.token_hash = ?1 AND s.expires_at > ?2 AND u.disabled_at IS NULL",
+                params![hash, now],
+                |r| {
+                    Ok(User {
+                        user_id: r.get(0)?,
+                        username: r.get(1)?,
+                        created_at: r.get::<_, i64>(2)? as u64,
+                    })
+                },
+            )
+            .optional()
+            .ok()
+            .flatten();
+        if user.is_some() {
+            let _ = conn.execute(
+                "UPDATE user_sessions SET last_used_at = ?1 WHERE token_hash = ?2",
+                params![now, hash],
+            );
+        }
+        user
+    }
+
+    pub fn delete_user_session(&self, token: &str) -> bool {
+        let hash = util::sha256_hex(token);
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "DELETE FROM user_sessions WHERE token_hash = ?1",
+            params![hash],
+        )
+        .map(|n| n > 0)
+        .unwrap_or(false)
+    }
+
+    pub fn count_hosts_for_user(&self, user_id: &str) -> i64 {
+        let conn = self.conn.lock().unwrap();
+        conn.query_row(
+            "SELECT COUNT(*) FROM devices WHERE user_id = ?1 AND revoked_at IS NULL",
+            params![user_id],
+            |r| r.get(0),
+        )
+        .unwrap_or(0)
+    }
+
     // ---- devices ---------------------------------------------------------
 
     pub fn register_host(
@@ -270,14 +440,25 @@ impl Store {
         platform: &str,
         client_version: &str,
     ) -> Result<(Host, String), ErrorCode> {
+        self.register_host_for_user(name, platform, client_version, None)
+    }
+
+    /// Register a host, optionally owned by a relay account.
+    pub fn register_host_for_user(
+        &self,
+        name: &str,
+        platform: &str,
+        client_version: &str,
+        user_id: Option<&str>,
+    ) -> Result<(Host, String), ErrorCode> {
         let now = (self.clock)() as i64;
         let device_id = util::random_id("dev_");
         let token = util::random_token();
         let conn = self.conn.lock().unwrap();
         conn.execute(
-            "INSERT INTO devices (device_id, name, platform, client_version, token_hash, created_at) \
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-            params![device_id, name, platform, client_version, util::sha256_hex(&token), now],
+            "INSERT INTO devices (device_id, name, platform, client_version, token_hash, created_at, user_id) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            params![device_id, name, platform, client_version, util::sha256_hex(&token), now, user_id],
         )
         .map_err(|_| ErrorCode::Internal)?;
         Ok((
@@ -437,6 +618,22 @@ impl Store {
         cplatform: &str,
         max_attempts: u32,
     ) -> Result<Claimed, ErrorCode> {
+        self.claim_pair_code_for_user(code, cname, cplatform, max_attempts, None)
+    }
+
+    /// Redeem a pairing code on behalf of account `user_id` (if any). A host
+    /// owned by an account can only be claimed by that same account: any other
+    /// caller (another account, or an anonymous one) is refused like a wrong
+    /// code (one attempt is consumed) so accounts cannot probe each other's
+    /// codes. Unowned (legacy) hosts may be claimed by anyone.
+    pub fn claim_pair_code_for_user(
+        &self,
+        code: &str,
+        cname: &str,
+        cplatform: &str,
+        max_attempts: u32,
+        user_id: Option<&str>,
+    ) -> Result<Claimed, ErrorCode> {
         let now = (self.clock)() as i64;
         let max_attempts = max_attempts.max(1) as i64;
         let mut guard = self.conn.lock().unwrap();
@@ -458,24 +655,51 @@ impl Store {
             if expires_at <= now {
                 return Err(ErrorCode::PairCodeExpired);
             }
-            let host: Option<Host> = tx
+            let host_row: Option<(Host, Option<String>)> = tx
                 .query_row(
-                    "SELECT device_id, name, platform, client_version FROM devices \
+                    "SELECT device_id, name, platform, client_version, user_id FROM devices \
                      WHERE device_id = ?1 AND revoked_at IS NULL",
                     params![device_id],
-                    row_host,
+                    |r| Ok((row_host(r)?, r.get::<_, Option<String>>(4)?)),
                 )
                 .optional()
                 .map_err(|_| ErrorCode::Internal)?;
-            let Some(host) = host else {
+            let Some((host, owner)) = host_row else {
                 return Err(ErrorCode::Internal);
             };
+            if owner.as_deref().is_some_and(|o| Some(o) != user_id) {
+                {
+                    let attempts: i64 = tx
+                        .query_row(
+                            "SELECT attempts FROM pair_codes WHERE code_id = ?1",
+                            params![code_id],
+                            |r| r.get(0),
+                        )
+                        .map_err(|_| ErrorCode::Internal)?;
+                    let next = attempts + 1;
+                    if next >= max_attempts {
+                        tx.execute(
+                            "UPDATE pair_codes SET attempts = ?1, invalidated_at = ?2 WHERE code_id = ?3",
+                            params![next, now, code_id],
+                        )
+                        .map_err(|_| ErrorCode::Internal)?;
+                    } else {
+                        tx.execute(
+                            "UPDATE pair_codes SET attempts = ?1 WHERE code_id = ?2",
+                            params![next, code_id],
+                        )
+                        .map_err(|_| ErrorCode::Internal)?;
+                    }
+                    tx.commit().map_err(|_| ErrorCode::Internal)?;
+                    return Err(ErrorCode::PairCodeInvalid);
+                }
+            }
             let controller_id = util::random_id("ctl_");
             let token = util::random_token();
             tx.execute(
-                "INSERT INTO controllers (controller_id, name, platform, token_hash, created_at) \
-                 VALUES (?1, ?2, ?3, ?4, ?5)",
-                params![controller_id, cname, cplatform, util::sha256_hex(&token), now],
+                "INSERT INTO controllers (controller_id, name, platform, token_hash, created_at, user_id) \
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                params![controller_id, cname, cplatform, util::sha256_hex(&token), now, user_id],
             )
             .map_err(|_| ErrorCode::Internal)?;
             let n = tx
@@ -725,7 +949,10 @@ impl Store {
                 params![now - 3_600_000],
             )
             .unwrap_or(0);
-        a + b
+        let c = conn
+            .execute("DELETE FROM user_sessions WHERE expires_at < ?1", params![now])
+            .unwrap_or(0);
+        a + b + c
     }
 }
 

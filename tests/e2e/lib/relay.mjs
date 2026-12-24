@@ -112,12 +112,19 @@ export async function startRelay({ explicitCmd, env = {}, readyTimeoutMs = 30000
     RELAY_PORT: String(port),
     RELAY_DB_PATH: dbPath,
     RELAY_LOG_LEVEL: process.env.RELAY_LOG_LEVEL || 'info',
+    // Legacy anonymous flow by default (the protocol suite predates accounts, 2026-12-24).
+    // Account-gated cases opt in explicitly via relayEnv: { RELAY_REQUIRE_ACCOUNT: '1', ... }.
+    RELAY_REQUIRE_ACCOUNT: '0',
     ...env,
   };
   // Never inherit an enroll secret / allowed origins from the outer shell unless requested.
   if (!('RELAY_ENROLL_SECRET' in env)) delete fullEnv.RELAY_ENROLL_SECRET;
   if (!('RELAY_ALLOWED_ORIGINS' in env)) delete fullEnv.RELAY_ALLOWED_ORIGINS;
   if (!('RELAY_TRUST_PROXY' in env)) delete fullEnv.RELAY_TRUST_PROXY;
+  // Account switches are likewise hermetic unless the case asks for them.
+  for (const k of ['RELAY_ALLOW_REGISTRATION', 'RELAY_SIGNUP_CODE', 'RELAY_SESSION_TTL_DAYS', 'RELAY_MAX_HOSTS_PER_USER', 'RELAY_AUTH_PER_MIN']) {
+    if (!(k in env)) delete fullEnv[k];
+  }
 
   const child = spawn(launch.cmd, launch.args, {
     cwd: launch.cwd,

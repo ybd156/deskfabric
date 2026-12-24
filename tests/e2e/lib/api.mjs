@@ -35,9 +35,10 @@ export class Api {
     return this.req('GET', '/healthz');
   }
 
-  register({ name, platform, client_version, enrollSecret, headers } = {}) {
+  register({ name, platform, client_version, enrollSecret, accountToken, headers } = {}) {
     const h = { ...(headers || {}) };
     if (enrollSecret) h['X-Enroll-Secret'] = enrollSecret;
+    if (accountToken) h.Authorization = `Bearer ${accountToken}`;
     return this.req('POST', '/api/v1/devices/register', {
       body: { name, platform, ...(client_version !== undefined ? { client_version } : {}) },
       headers: h,
@@ -52,8 +53,28 @@ export class Api {
     return this.req('POST', '/api/v1/pairing/codes', { token, body: {} });
   }
 
-  claim({ code, controller }) {
-    return this.req('POST', '/api/v1/pairing/claim', { body: { code, controller } });
+  claim({ code, controller, accountToken }) {
+    return this.req('POST', '/api/v1/pairing/claim', { body: { code, controller }, token: accountToken });
+  }
+
+  // --- relay accounts (PROTOCOL §4.7, 2026-12-24) ---
+  registerAccount({ username, password, signupCode, headers } = {}) {
+    return this.req('POST', '/api/v1/auth/register', {
+      body: { username, password, ...(signupCode !== undefined ? { signup_code: signupCode } : {}) },
+      headers: headers || {},
+    });
+  }
+
+  loginAccount({ username, password } = {}) {
+    return this.req('POST', '/api/v1/auth/login', { body: { username, password } });
+  }
+
+  meAccount(token) {
+    return this.req('GET', '/api/v1/auth/me', { token });
+  }
+
+  logoutAccount(token) {
+    return this.req('POST', '/api/v1/auth/logout', { token, body: {} });
   }
 
   hostPairings(token) {
@@ -85,8 +106,8 @@ export function uniq(prefix) {
 }
 
 /** Register a host; returns identity {device_id, token, name, platform}. */
-export async function registerHost(api, { name = uniq('host'), platform = 'windows', client_version = '0.1.0', enrollSecret } = {}) {
-  const res = await api.register({ name, platform, client_version, enrollSecret });
+export async function registerHost(api, { name = uniq('host'), platform = 'windows', client_version = '0.1.0', enrollSecret, accountToken } = {}) {
+  const res = await api.register({ name, platform, client_version, enrollSecret, accountToken });
   assert.equal(res.status, 201, `register failed: ${res.status} ${res.text}`);
   assert.match(res.json.device_id, /^dev_[0-9a-f]{16}$/);
   assert.match(res.json.device_token, /^rdt_[A-Za-z0-9_-]{43}$/);
@@ -95,11 +116,11 @@ export async function registerHost(api, { name = uniq('host'), platform = 'windo
 }
 
 /** Create a pairing code for `host` and claim it as a controller. */
-export async function pairController(api, host, { name = uniq('ctl'), platform = 'web' } = {}) {
+export async function pairController(api, host, { name = uniq('ctl'), platform = 'web', accountToken } = {}) {
   const c = await api.createCode(host.token);
   assert.equal(c.status, 201, `createCode failed: ${c.status} ${c.text}`);
   assert.match(c.json.code, /^[0-9]{6}$/);
-  const r = await api.claim({ code: c.json.code, controller: { name, platform } });
+  const r = await api.claim({ code: c.json.code, controller: { name, platform }, accountToken });
   assert.equal(r.status, 200, `claim failed: ${r.status} ${r.text}`);
   assert.match(r.json.controller_id, /^ctl_[0-9a-f]{16}$/);
   assert.match(r.json.controller_token, /^rdt_[A-Za-z0-9_-]{43}$/);
@@ -111,6 +132,16 @@ export async function pairController(api, host, { name = uniq('ctl'), platform =
     host: r.json.host,
     code: c.json.code,
   };
+}
+
+/** Register an account and return { user_id, username, token, expires_at }. */
+export async function registerAccount(api, { username = uniq('user').toLowerCase().replace(/[^a-z0-9_.-]/g, '-'), password = 'correct-horse-battery', signupCode } = {}) {
+  const res = await api.registerAccount({ username, password, signupCode });
+  assert.equal(res.status, 201, `account register failed: ${res.status} ${res.text}`);
+  assert.match(res.json.user_id, /^usr_[0-9a-f]{16}$/);
+  assert.match(res.json.user_token, /^rdu_[A-Za-z0-9_-]{43}$/);
+  assert.equal(res.json.proto, 1);
+  return { user_id: res.json.user_id, username: res.json.username, token: res.json.user_token, password, expires_at: res.json.expires_at };
 }
 
 export const DEFAULT_CAPS = {

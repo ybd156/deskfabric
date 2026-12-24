@@ -2123,3 +2123,478 @@ async fn android_tv_controller_platform_is_accepted_and_can_say_hello() {
     assert_eq!(err["payload"]["code"], "AUTH_FAILED");
     let _ = host_id;
 }
+
+// ---------------------------------------------------------------------------
+// Relay accounts: register / login / me / logout and gating
+// ---------------------------------------------------------------------------
+
+fn account_cfg() -> Config {
+    Config {
+        require_account: true,
+        ..Config::for_tests()
+    }
+}
+
+async fn account_register(s: &TestServer, username: &str, password: &str) -> HttpResp {
+    http(
+        s.addr,
+        "POST",
+        "/api/v1/auth/register",
+        &[("x-forwarded-for", "10.20.0.1")],
+        Some(&json!({"username": username, "password": password})),
+    )
+    .await
+}
+
+async fn account_login(s: &TestServer, username: &str, password: &str) -> HttpResp {
+    http(
+        s.addr,
+        "POST",
+        "/api/v1/auth/login",
+        &[("x-forwarded-for", "10.20.0.1")],
+        Some(&json!({"username": username, "password": password})),
+    )
+    .await
+}
+
+async fn new_account(s: &TestServer, username: &str) -> (String, String) {
+    let r = account_register(s, username, "correct-horse-9").await;
+    assert_eq!(r.status, 201, "register account failed: {}", r.body);
+    let j = r.json();
+    (
+        j["user_id"].as_str().unwrap().to_string(),
+        j["user_token"].as_str().unwrap().to_string(),
+    )
+}
+
+#[tokio::test]
+async fn account_register_login_me_logout_flow() {
+    let s = TestServer::start(account_cfg()).await;
+
+    let r = account_register(&s, "  Alice_01 ", "correct-horse-9").await;
+    assert_eq!(r.status, 201, "{}", r.body);
+    let j = r.json();
+    assert_eq!(j["username"], "alice_01", "username is normalized");
+    assert_eq!(j["proto"], 1);
+    let user_id = j["user_id"].as_str().unwrap().to_string();
+    let token = j["user_token"].as_str().unwrap().to_string();
+    assert!(user_id.starts_with("usr_"), "{user_id}");
+    assert!(token.starts_with("rdu_"), "{token}");
+    assert_eq!(
+        j["expires_at"].as_u64().unwrap(),
+        T0 + 30 * 86_400_000,
+        "default session TTL is 30 days"
+    );
+    assert_eq!(s.audit("user_register").len(), 1);
+    assert!(s.audit("user_register")[0].detail["username"] == "alice_01");
+
+    // Duplicate username (case-insensitive) → 409.
+    let dup = account_register(&s, "ALICE_01", "another-pass-1").await;
+    assert_eq!(dup.status, 409, "{}", dup.body);
+    assert_eq!(dup.json()["error"]["code"], "INVALID_REQUEST");
+
+    // Validation failures → 400, no account created.
+    for (u, p) in [
+        ("ab", "correct-horse-9"),
+        ("1_ok_name", "short"),
+        ("bad name", "correct-horse-9"),
+        ("bob", "has\ncontrol-char"),
+    ] {
+        let bad = account_register(&s, u, p).await;
+        assert_eq!(bad.status, 400, "username {u:?} password {p:?}: {}", bad.body);
+        assert_eq!(bad.json()["error"]["code"], "INVALID_REQUEST");
+    }
+
+    // me with the account session token.
+    let auth = format!("Bearer {token}");
+    let me = http(s.addr, "GET", "/api/v1/auth/me", &[("authorization", &auth)], None).await;
+    assert_eq!(me.status, 200, "{}", me.body);
+    assert_eq!(me.json()["user_id"], user_id);
+    assert_eq!(me.json()["username"], "alice_01");
+    // Device tokens are not account sessions.
+    let wrong_kind = http(
+        s.addr,
+        "GET",
+        "/api/v1/auth/me",
+        &[("authorization", "Bearer rdt_not_a_real_token")],
+        None,
+    )
+    .await;
+    assert_eq!(wrong_kind.status, 401);
+    assert_eq!(wrong_kind.json()["error"]["code"], "AUTH_FAILED");
+    let missing = http(s.addr, "GET", "/api/v1/auth/me", &[], None).await;
+    assert_eq!(missing.status, 401);
+    assert_eq!(missing.json()["error"]["code"], "AUTH_REQUIRED");
+
+    // Wrong password and unknown user both → 401 AUTH_FAILED with the same message.
+    let bad_pw = account_login(&s, "alice_01", "wrong-password").await;
+    assert_eq!(bad_pw.status, 401);
+    let unknown = account_login(&s, "nobody_here", "wrong-password").await;
+    assert_eq!(unknown.status, 401);
+    assert_eq!(
+        bad_pw.json()["error"]["message"], unknown.json()["error"]["message"],
+        "must not reveal whether the username exists"
+    );
+    assert_eq!(s.audit("login_fail").len(), 2);
+
+    // Login with the right password issues a fresh session.
+    let ok = account_login(&s, "ALICE_01", "correct-horse-9").await;
+    assert_eq!(ok.status, 200, "{}", ok.body);
+    let j = ok.json();
+    assert_eq!(j["user_id"], user_id);
+    let token2 = j["user_token"].as_str().unwrap().to_string();
+    assert!(token2.starts_with("rdu_") && token2 != token);
+    assert_eq!(s.audit("login").len(), 1);
+
+    // Logout revokes only the presented session.
+    let auth2 = format!("Bearer {token2}");
+    let out = http(s.addr, "POST", "/api/v1/auth/logout", &[("authorization", &auth2)], None).await;
+    assert_eq!(out.status, 200, "{}", out.body);
+    assert_eq!(out.json()["ok"], true);
+    let me2 = http(s.addr, "GET", "/api/v1/auth/me", &[("authorization", &auth2)], None).await;
+    assert_eq!(me2.status, 401);
+    assert_eq!(me2.json()["error"]["code"], "AUTH_FAILED");
+    let me1 = http(s.addr, "GET", "/api/v1/auth/me", &[("authorization", &auth)], None).await;
+    assert_eq!(me1.status, 200, "first session still valid");
+    assert_eq!(s.audit("logout").len(), 1);
+
+    // A token with no session behind it → 401.
+    let forged = http(
+        s.addr,
+        "GET",
+        "/api/v1/auth/me",
+        &[("authorization", "Bearer rdu_forged_token_value")],
+        None,
+    )
+    .await;
+    assert_eq!(forged.status, 401);
+}
+
+#[tokio::test]
+async fn account_required_gates_register_and_claim() {
+    let s = TestServer::start(account_cfg()).await;
+
+    // Registration requires an account session.
+    let anon = http(
+        s.addr,
+        "POST",
+        "/api/v1/devices/register",
+        &[("x-forwarded-for", "10.20.0.2")],
+        Some(&json!({"name": "Anon PC", "platform": "windows", "client_version": "0.1.0"})),
+    )
+    .await;
+    assert_eq!(anon.status, 401, "{}", anon.body);
+    assert_eq!(anon.json()["error"]["code"], "AUTH_REQUIRED");
+
+    let (user_a, token_a) = new_account(&s, "alice_01").await;
+    let (user_b, token_b) = new_account(&s, "bob_02").await;
+    let auth_a = format!("Bearer {token_a}");
+    let auth_b = format!("Bearer {token_b}");
+
+    // A device token is not an account session.
+    let legacy_auth = "Bearer rdt_device_token_not_an_account".to_string();
+    let r = http(
+        s.addr,
+        "POST",
+        "/api/v1/devices/register",
+        &[("authorization", &legacy_auth), ("x-forwarded-for", "10.20.0.3")],
+        Some(&json!({"name": "Confused PC", "platform": "windows", "client_version": "0.1.0"})),
+    )
+    .await;
+    assert_eq!(r.status, 401, "{}", r.body);
+    assert_eq!(r.json()["error"]["code"], "AUTH_FAILED");
+
+    // Registering with the account binds ownership and records it in the audit log.
+    let r = http(
+        s.addr,
+        "POST",
+        "/api/v1/devices/register",
+        &[("authorization", &auth_a), ("x-forwarded-for", "10.20.0.2")],
+        Some(&json!({"name": "Alice PC", "platform": "windows", "client_version": "0.1.0"})),
+    )
+    .await;
+    assert_eq!(r.status, 201, "{}", r.body);
+    let host_a_id = r.json()["device_id"].as_str().unwrap().to_string();
+    let host_token = r.json()["device_token"].as_str().unwrap().to_string();
+    let host_auth = format!("Bearer {host_token}");
+    assert!(s
+        .audit("register")
+        .iter()
+        .any(|e| e.detail["user_id"] == user_a.as_str()));
+
+    // Pairing code is created by the host as usual.
+    let r = http(
+        s.addr,
+        "POST",
+        "/api/v1/pairing/codes",
+        &[("authorization", &host_auth), ("x-forwarded-for", "10.20.0.2")],
+        None,
+    )
+    .await;
+    assert_eq!(r.status, 201, "{}", r.body);
+    let code = r.json()["code"].as_str().unwrap().to_string();
+
+    // Claim without an account → 401 AUTH_REQUIRED.
+    let r = http(
+        s.addr,
+        "POST",
+        "/api/v1/pairing/claim",
+        &[("x-forwarded-for", "10.20.0.4")],
+        Some(&json!({"code": code, "controller": {"name": "Anon Phone", "platform": "ios"}})),
+    )
+    .await;
+    assert_eq!(r.status, 401, "{}", r.body);
+    assert_eq!(r.json()["error"]["code"], "AUTH_REQUIRED");
+
+    // Another account cannot claim a host owned by someone else.
+    let r = http(
+        s.addr,
+        "POST",
+        "/api/v1/pairing/claim",
+        &[("authorization", &auth_b), ("x-forwarded-for", "10.20.0.4")],
+        Some(&json!({"code": code, "controller": {"name": "Bob Phone", "platform": "ios"}})),
+    )
+    .await;
+    assert_eq!(r.status, 400, "{}", r.body);
+    assert_eq!(r.json()["error"]["code"], "PAIR_CODE_INVALID");
+
+    // The owner can still claim it afterwards (attempts were not exhausted).
+    let r = http(
+        s.addr,
+        "POST",
+        "/api/v1/pairing/claim",
+        &[("authorization", &auth_a), ("x-forwarded-for", "10.20.0.4")],
+        Some(&json!({"code": code, "controller": {"name": "Alice Phone", "platform": "ios"}})),
+    )
+    .await;
+    assert_eq!(r.status, 200, "{}", r.body);
+    let j = r.json();
+    assert_eq!(j["host"]["device_id"], host_a_id);
+    let ctrl_token = j["controller_token"].as_str().unwrap().to_string();
+    let ctrl_auth = format!("Bearer {ctrl_token}");
+
+    // Pairings are listed for the owning account.
+    let r = http(
+        s.addr,
+        "GET",
+        "/api/v1/controller/pairings",
+        &[("authorization", &ctrl_auth)],
+        None,
+    )
+    .await;
+    assert_eq!(r.status, 200, "{}", r.body);
+    assert_eq!(r.json()["hosts"].as_array().unwrap().len(), 1);
+    assert!(s
+        .audit("pair_code_claim_ok")
+        .iter()
+        .any(|e| e.detail["user_id"] == user_a.as_str()));
+
+    let _ = user_b;
+}
+
+#[tokio::test]
+async fn account_signup_code_and_registration_toggle() {
+    let cfg = Config {
+        require_account: true,
+        signup_code: Some("LETMEIN-2026".to_string()),
+        ..Config::for_tests()
+    };
+    let s = TestServer::start(cfg).await;
+
+    let body = |code: Option<&str>| {
+        let mut v = json!({"username": "carol_03", "password": "correct-horse-9"});
+        if let Some(c) = code {
+            v["signup_code"] = json!(c);
+        }
+        v
+    };
+    let r = http(
+        s.addr,
+        "POST",
+        "/api/v1/auth/register",
+        &[("x-forwarded-for", "10.20.0.5")],
+        Some(&body(None)),
+    )
+    .await;
+    assert_eq!(r.status, 403, "{}", r.body);
+    assert_eq!(r.json()["error"]["code"], "FORBIDDEN");
+    let r = http(
+        s.addr,
+        "POST",
+        "/api/v1/auth/register",
+        &[("x-forwarded-for", "10.20.0.5")],
+        Some(&body(Some("wrong-code"))),
+    )
+    .await;
+    assert_eq!(r.status, 403, "{}", r.body);
+    assert_eq!(s.audit("user_register_fail").len(), 2);
+    let r = http(
+        s.addr,
+        "POST",
+        "/api/v1/auth/register",
+        &[("x-forwarded-for", "10.20.0.5")],
+        Some(&body(Some("LETMEIN-2026"))),
+    )
+    .await;
+    assert_eq!(r.status, 201, "{}", r.body);
+
+    // Registration can be switched off entirely.
+    let closed = TestServer::start(Config {
+        require_account: true,
+        allow_registration: false,
+        ..Config::for_tests()
+    })
+    .await;
+    let r = account_register(&closed, "dave_04", "correct-horse-9").await;
+    assert_eq!(r.status, 403, "{}", r.body);
+    assert!(r.json()["error"]["message"]
+        .as_str()
+        .unwrap()
+        .contains("registration is disabled"));
+}
+
+#[tokio::test]
+async fn account_host_limit_session_expiry_and_auth_rate_limit() {
+    let cfg = Config {
+        require_account: true,
+        max_hosts_per_user: 2,
+        session_ttl_days: 1,
+        auth_per_min: 4,
+        ..Config::for_tests()
+    };
+    let s = TestServer::start(cfg).await;
+    let (user_id, token) = new_account(&s, "erin_05").await;
+    let auth = format!("Bearer {token}");
+    let reg = |name: &'static str| {
+        let addr = s.addr;
+        let auth = auth.clone();
+        async move {
+            http(
+                addr,
+                "POST",
+                "/api/v1/devices/register",
+                &[("authorization", &auth), ("x-forwarded-for", "10.20.0.6")],
+                Some(&json!({"name": name, "platform": "windows", "client_version": "0.1.0"})),
+            )
+            .await
+        }
+    };
+    assert_eq!(reg("PC one").await.status, 201);
+    assert_eq!(reg("PC two").await.status, 201);
+    let third = reg("PC three").await;
+    assert_eq!(third.status, 403, "{}", third.body);
+    assert!(third.json()["error"]["message"]
+        .as_str()
+        .unwrap()
+        .contains("host limit reached"));
+    assert_eq!(
+        s.state.store.count_hosts_for_user(&user_id),
+        2,
+        "only the first two hosts are bound to the account"
+    );
+
+    // Sessions expire after session_ttl_days.
+    let me = http(s.addr, "GET", "/api/v1/auth/me", &[("authorization", &auth)], None).await;
+    assert_eq!(me.status, 200);
+    s.advance(86_400_000 + 1);
+    let me = http(s.addr, "GET", "/api/v1/auth/me", &[("authorization", &auth)], None).await;
+    assert_eq!(me.status, 401, "expired session: {}", me.body);
+    assert_eq!(me.json()["error"]["code"], "AUTH_FAILED");
+
+    // The per-IP auth limiter (auth_per_min = 4) is enforced.
+    let r = http(
+        s.addr,
+        "POST",
+        "/api/v1/auth/login",
+        &[("x-forwarded-for", "10.20.0.9")],
+        Some(&json!({"username": "erin_05", "password": "wrong-password"})),
+    )
+    .await;
+    assert_eq!(r.status, 401);
+    let r = http(
+        s.addr,
+        "POST",
+        "/api/v1/auth/login",
+        &[("x-forwarded-for", "10.20.0.9")],
+        Some(&json!({"username": "erin_05", "password": "wrong-password"})),
+    )
+    .await;
+    assert_eq!(r.status, 401);
+    let r = http(
+        s.addr,
+        "POST",
+        "/api/v1/auth/login",
+        &[("x-forwarded-for", "10.20.0.9")],
+        Some(&json!({"username": "erin_05", "password": "correct-horse-9"})),
+    )
+    .await;
+    assert_eq!(r.status, 200, "{}", r.body);
+    // auth_per_min = 4: this was the 3rd request; the 4th is still allowed.
+    let r = http(
+        s.addr,
+        "POST",
+        "/api/v1/auth/login",
+        &[("x-forwarded-for", "10.20.0.9")],
+        Some(&json!({"username": "erin_05", "password": "correct-horse-9"})),
+    )
+    .await;
+    assert_eq!(r.status, 200, "{}", r.body);
+    let r = http(
+        s.addr,
+        "POST",
+        "/api/v1/auth/login",
+        &[("x-forwarded-for", "10.20.0.9")],
+        Some(&json!({"username": "erin_05", "password": "correct-horse-9"})),
+    )
+    .await;
+    assert_eq!(r.status, 429, "{}", r.body);
+    assert_eq!(r.json()["error"]["code"], "RATE_LIMITED");
+}
+
+#[tokio::test]
+async fn optional_accounts_bind_ownership_when_presented() {
+    // require_account = false (default for_tests): anonymous flows still work,
+    // but a presented account session binds ownership and is enforced.
+    let s = TestServer::start(Config::for_tests()).await;
+    let (user_a, token_a) = new_account(&s, "frank_06").await;
+    let auth_a = format!("Bearer {token_a}");
+    let r = http(
+        s.addr,
+        "POST",
+        "/api/v1/devices/register",
+        &[("authorization", &auth_a), ("x-forwarded-for", "10.20.0.7")],
+        Some(&json!({"name": "Frank PC", "platform": "windows", "client_version": "0.1.0"})),
+    )
+    .await;
+    assert_eq!(r.status, 201, "{}", r.body);
+    let host_token = r.json()["device_token"].as_str().unwrap().to_string();
+    let r = http(
+        s.addr,
+        "POST",
+        "/api/v1/pairing/codes",
+        &[("authorization", &format!("Bearer {host_token}"))],
+        None,
+    )
+    .await;
+    assert_eq!(r.status, 201, "{}", r.body);
+    let code = r.json()["code"].as_str().unwrap().to_string();
+
+    // Anonymous claim of an owned host is refused; the owner can claim.
+    let r = claim(&s, &code, "10.20.0.8").await;
+    assert_eq!(r.status, 400, "{}", r.body);
+    assert_eq!(r.json()["error"]["code"], "PAIR_CODE_INVALID");
+    let r = http(
+        s.addr,
+        "POST",
+        "/api/v1/pairing/claim",
+        &[("authorization", &auth_a), ("x-forwarded-for", "10.20.0.8")],
+        Some(&json!({"code": code, "controller": {"name": "Frank Phone", "platform": "android"}})),
+    )
+    .await;
+    assert_eq!(r.status, 200, "{}", r.body);
+    assert_eq!(r.json()["host"]["name"], "Frank PC");
+    assert!(s
+        .audit("pair_code_claim_ok")
+        .iter()
+        .any(|e| e.detail["user_id"] == user_a.as_str()));
+}

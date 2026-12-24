@@ -64,12 +64,23 @@
 | `controller_token` | relay CSPRNG 同上 | 仅 `POST /pairing/claim` HTTPS 响应体 | **relay**：`controllers.token_hash`；**controller**：浏览器 `localStorage`（键 `rd.controller.token`）/ WKWebView 同一存储 | 撤销配对不清 token（token 可绑定多 host）；可在 PWA「解除本机全部配对」后清除本地 token |
 | 6 位配对码 | relay CSPRNG，均匀 `000000`–`999999` | 由 host 通过已鉴权的 `POST /pairing/codes` 取得并在 host 屏幕显示；用户手输（或二维码，可选） | **relay**：`pair_codes` 表（仅活跃码；**MVP 明文存储，残余风险见 §11**；比对用常量时间比较；过期/使用后 `used_at` 置位）；**host**：仅内存/屏幕显示，不落盘 | TTL 300 s；单次使用；错误 5 次作废；同设备新码作废旧码 |
 | 会话 `session_id` | relay CSPRNG 64 bit（16 hex） | WS 消息 | 仅内存 | 随会话 `CLOSED` 作废 |
+| 账号会话 `user_token` | relay CSPRNG 32 字节 → `rdu_` + base64url(43) | 仅 `POST /api/v1/auth/register` / `login` HTTPS 响应体；之后放在 `Authorization: Bearer` 头 | **relay**：`user_sessions.token_hash = SHA-256(token)`；**客户端**：PC `controller.json`、Android EncryptedSharedPreferences、iOS Keychain、PWA `localStorage`（键 `rd.account.token`） | 默认 30 天（`RELAY_SESSION_TTL_DAYS`）；`POST /api/v1/auth/logout` 立即吊销；缺少 Authorization → 401 `AUTH_REQUIRED`，令牌已过期/已吊销/无效 → 401 `AUTH_FAILED`（客户端两者都应按未登录处理） |
+| 账号密码 | 用户自选（8–128 字符，拒绝控制字符） | 仅注册/登录请求体（HTTPS） | **relay**：Argon2id 哈希（随机 16 字节盐），从不存明文、从不回显 | 无自助找回（MVP），由管理员改库；注册/登录每 IP 每分钟 20 次（`RELAY_AUTH_PER_MIN`） |
 
 **规则**
 - 任何凭据**不得**出现在 URL 查询串、日志、错误消息、崩溃报告、埋点中。
 - token 比较 MUST 为常量时间（或先 SHA-256 再比较哈希）。
 - 轮换/撤销立即生效：旧 token 的 WS 连接被 close `4002`；撤销配对立即关闭相关会话。
 - PWA 不把 token 写入 URL/hash；`localStorage` 仅本键；不提供“记住配对码”。
+
+### 3.1 中继账号（2026-12-24 新增）
+
+- **作用**：让「只要装个应用、其他都在应用内搞定」成立——用户在客户端内注册/登录中继账号，自己的电脑、手机、电视都归属同一账号；`RELAY_REQUIRE_ACCOUNT=1`（默认）时 `POST /devices/register` 与 `POST /pairing/claim` 都必须带 `Authorization: Bearer rdu_...`（否则 401 `AUTH_REQUIRED`），host 注册时记入所属 `user_id`，claim 只允许 host 所属账号（或该 host 无主时任意已登录账号）领取，跨账号领取返回 `PAIR_CODE_INVALID` 并消耗一次尝试。
+- **用户名规则**：3–32 位，`^[a-z0-9_.-]+$`，全库唯一（重名 400 `INVALID_REQUEST` "username is already taken"）。**密码**：8–128 字符，无控制字符；校验失败统一 401 `AUTH_FAILED` "invalid username or password"（不区分用户不存在与密码错误）；账号被禁用 → 403 `FORBIDDEN` "account is disabled"。
+- **注册开关**：`RELAY_ALLOW_REGISTRATION=0` 关闭自助注册；`RELAY_SIGNUP_CODE=<邀请码>` 时注册请求必须带同一 `signup_code`（常量时间比较，错误 403 `FORBIDDEN` "invalid signup code"）。**配额**：单账号最多 `RELAY_MAX_HOSTS_PER_USER`（默认 20）个 host，超出 403 `FORBIDDEN`。
+- **会话**：`user_sessions` 存 `token_hash` + `expires_at`；`GET /api/v1/auth/me` 用于客户端启动时校验本地令牌，401 即视为未登录。登出/过期后 host 注册与 claim 立即被拒；**已建立的 host/controller 身份（device_token / controller_token）与配对关系不因账号登出失效**（WS 鉴权仍按 §4.3 的 `hello` token）。
+- **审计**：`auth_register`、`auth_login`、`auth_login_fail`、`auth_logout`、`auth_rate_limit`，detail 只记 `user_id`/用户名，不记密码与令牌。
+- **向后兼容**：`RELAY_REQUIRE_ACCOUNT=0` 恢复旧行为（匿名注册与匿名 claim；已登录账号仍会绑定归属）。账号模式部署前已存在的 host（`user_id IS NULL`）仍可被任意已登录账号凭配对码领取，之后归属该账号。
 
 ---
 
@@ -95,7 +106,7 @@
 ### 4.4 浏览器跨源保护
 - relay 对浏览器发起的 WS 升级与 `POST /api/v1/pairing/claim` 校验 `Origin`：默认仅允许 `RELAY_PUBLIC_URL` 的源（同源 PWA 托管）；额外源必须在 `RELAY_ALLOWED_ORIGINS` 明确列白名单，未命中返回 403（WS 升级前拒绝）。
 - 非浏览器客户端（无 `Origin` 头，如 PC Agent / Android OkHttp）不受 Origin 限制，但必须持有效 token。
-- `POST /pairing/claim` 无鉴权但受 IP 限流 + 配对码尝试限制；响应体不含任何 host token。
+- `POST /pairing/claim` 在账号模式下要求 `Authorization: Bearer rdu_...`（`RELAY_REQUIRE_ACCOUNT=1`，默认），并受 IP 限流 + 配对码尝试限制；响应体不含任何 host token。
 - 不使用 Cookie 鉴权 → 天然免疫 CSRF；CORS：`/api/v1/*` 默认不返回 `Access-Control-Allow-Origin`（PWA 同源访问）。
 
 ### 4.5 公网接入：Cloudflare Tunnel（ADR-002）
@@ -256,7 +267,7 @@ relay 在每个入站消息上按 `(role, 连接身份, session 表中该 sessio
 | 6 位码 + 300 s TTL 仅适合受信网络 | 公网暴露面需额外接入控制（VPN/反代 IP 白名单/Cloudflare Access/WAF 限流） | DEPLOY §6；后续可加 relay 侧接入码/SSO |
 | quick tunnel（trycloudflare.com）无 SLA、URL 随机、可能 429 | 只适合演示与冒烟 | 正式演示用 named tunnel（DEPLOY §5.2） |
 | 浏览器 PWA token 在 `localStorage`（XSS 可窃取） | 依赖 CSP + 无第三方脚本 | 后续考虑 WebCrypto 包装/短时 token |
-| 无多租户/角色/配额体系 | 单操作者部署 | post-MVP |
+| 账号体系为单用户单角色（无邮箱验证、无密码找回、无 2FA、无角色/管理员面）；`RELAY_SIGNUP_CODE` 未设且 `RELAY_ALLOW_REGISTRATION=1` 时任何人都能注册 | 公网中继需设邀请码或关闭自助注册 | 部署时设 `RELAY_SIGNUP_CODE`；post-MVP 加找回/2FA/管理面 |
 | root 后端依赖设备已 root 与用户授权 | 安全边界靠白名单 + 用户同意 | 保持最小白名单；审计 |
 | PC UAC/锁屏/DRM、Android FLAG_SECURE | 功能边界，非漏洞 | 写入 README 与 UI 提示 |
 | 审计日志保留/轮转简单 | 磁盘增长 | 启动清理 + 大小上限（relay 配置） |

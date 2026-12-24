@@ -369,6 +369,8 @@ Environment=RELAY_STATIC_DIR=/opt/deskfabric-relay/web
 Environment=RELAY_LOG_LEVEL=info
 ```
 
+账号体系（2026-12-24 起 relay 默认开启）：`RELAY_REQUIRE_ACCOUNT=1`（默认）要求 host 注册与配对码领取都带账号会话 `Bearer rdu_...`；`RELAY_ALLOW_REGISTRATION=1`（默认）允许应用内自助注册；建议在 systemd 里加 `Environment=RELAY_SIGNUP_CODE=<邀请码>` 收紧注册，或设 `RELAY_ALLOW_REGISTRATION=0` 关闭自助注册。其余可选项：`RELAY_SESSION_TTL_DAYS=30`、`RELAY_MAX_HOSTS_PER_USER=20`、`RELAY_AUTH_PER_MIN=20`。旧版本客户端（无登录界面）在账号模式下无法注册/配对，升级客户端即可；已有 host/controller 身份与配对关系不受影响（`user_id` 为空的历史 host 仍可被任一已登录账号凭配对码领取）。
+
 OpenResty 反代（`proxy/root.conf`，必须保留 Upgrade/Connection 与长超时，`proxy_buffering off` 保证帧实时）：
 
 ```nginx
@@ -447,3 +449,4 @@ DNS 加好后经 Cloudflare（橙云）访问一直 403，页面是 1Panel 的�
 - relay 在 TLS 终止处之后看到明文帧（见 SECURITY §11，MVP 不做端到端加密）；请勿在共享主机上部署。
 - `RELAY_ENROLL_SECRET` 当前未设置 = 新设备注册开放（仍需 6 位配对码才能建立配对）；如需收紧，在 systemd 里加 `Environment=RELAY_ENROLL_SECRET=<随机串>` 并让 host 端在「enroll secret」填同一个值。
 - 限流默认：register 5/min、claim 10/min（`RELAY_REGISTER_PER_MIN` / `RELAY_CLAIM_PER_MIN` 可调）。
+- 账号：密码以 Argon2id 存储；账号会话 `rdu_...` 只存 `SHA-256`，默认 30 天过期；注册/登录 20 次/分钟/IP。用户只要装客户端应用，在应用内注册/登录即可完成全部流程（不需要 Tailscale 等额外软件）。

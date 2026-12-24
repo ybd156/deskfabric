@@ -21,11 +21,12 @@ use rd_protocol::envelope::rest_error_body;
 use rd_protocol::errors::{close_code, ErrorCode};
 use rd_protocol::PROTO_VERSION;
 
+use crate::auth;
 use crate::config::{origin_of, Config};
 use crate::hub::{self, notify_session_closed, Hub, Role};
 use crate::limits::RateLimiter;
-use crate::store::{Principal, Store};
-use crate::util::{ct_eq, sha256_hex, Clock};
+use crate::store::{CreateUserError, Principal, Store, User};
+use crate::util::{ct_eq, random_user_token, sha256_hex, Clock};
 use crate::ws;
 
 const CSP: &str = "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; \
@@ -210,6 +211,113 @@ fn authed(state: &AppState, headers: &HeaderMap, want_role: &str) -> Result<Prin
     Ok(principal)
 }
 
+/// Authenticate a relay account session (`Authorization: Bearer rdu_...`).
+fn user_authed(state: &AppState, headers: &HeaderMap) -> Result<User, Response> {
+    let token = bearer(headers).ok_or_else(|| {
+        err_response(
+            ErrorCode::AuthRequired,
+            "missing bearer token (relay account login required)",
+        )
+    })?;
+    if !token.starts_with("rdu_") {
+        return Err(err_response(
+            ErrorCode::AuthFailed,
+            "not an account session token",
+        ));
+    }
+    state.store.resolve_user_session(&token).ok_or_else(|| {
+        err_response(
+            ErrorCode::AuthFailed,
+            "invalid or expired account session; please log in again",
+        )
+    })
+}
+
+/// Account auth for endpoints that allow anonymous use when
+/// `RELAY_REQUIRE_ACCOUNT=0`: no `Authorization` header → `Ok(None)`, a present
+/// header must be a valid account session.
+fn optional_user(state: &AppState, headers: &HeaderMap) -> Result<Option<User>, Response> {
+    if headers.get(AUTHORIZATION).is_none() {
+        return Ok(None);
+    }
+    user_authed(state, headers).map(Some)
+}
+
+/// Browser-origin guard shared by the account endpoints (SECURITY.md §4.4).
+fn origin_guard(st: &AppState, headers: &HeaderMap, ip: &str, scope: &str) -> Option<Response> {
+    if origin_allowed(&st.config, headers) {
+        return None;
+    }
+    let origin = headers
+        .get(ORIGIN)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("-")
+        .to_string();
+    st.audit(
+        "forbidden_route",
+        "anonymous",
+        None,
+        None,
+        Some(ip),
+        json!({"scope": scope, "origin": origin}),
+    );
+    Some(err_response(ErrorCode::Forbidden, "origin not allowed"))
+}
+
+/// Per-IP rate limit for registration / login / account endpoints.
+fn auth_rate_limit(st: &AppState, ip: &str, scope: &str) -> Option<Response> {
+    if st
+        .limiter
+        .allow(&format!("{scope}:{ip}"), st.config.auth_per_min, 60_000)
+    {
+        return None;
+    }
+    st.audit(
+        "rate_limit",
+        "anonymous",
+        None,
+        None,
+        Some(ip),
+        json!({"scope": scope}),
+    );
+    Some(err_response(
+        ErrorCode::RateLimited,
+        "too many account requests from this IP; try again later",
+    ))
+}
+
+fn issue_user_session(st: &AppState, user: &User) -> Result<(String, u64), Response> {
+    let token = random_user_token();
+    let ttl_ms = st
+        .config
+        .session_ttl_days
+        .saturating_mul(86_400_000);
+    let expires_at = st.now_ms().saturating_add(ttl_ms);
+    if !st
+        .store
+        .create_user_session(&user.user_id, &sha256_hex(&token), expires_at)
+    {
+        return Err(err_response(
+            ErrorCode::Internal,
+            "failed to create account session",
+        ));
+    }
+    Ok((token, expires_at))
+}
+
+fn session_response(status: u16, user: &User, token: &str, expires_at: u64) -> Response {
+    json_resp(
+        status,
+        json!({
+            "user_id": user.user_id,
+            "username": user.username,
+            "user_token": token,
+            "expires_at": expires_at,
+            "proto": PROTO_VERSION,
+        }),
+    )
+}
+
 fn parse_body(body: Result<Json<Value>, JsonRejection>) -> Result<Value, Response> {
     match body {
         Ok(Json(v)) if v.is_object() => Ok(v),
@@ -259,6 +367,10 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/healthz", get(healthz))
         .route("/api/v1/devices/register", post(register))
         .route("/api/v1/devices/token/rotate", post(rotate_token))
+        .route("/api/v1/auth/register", post(auth_register))
+        .route("/api/v1/auth/login", post(auth_login))
+        .route("/api/v1/auth/me", get(auth_me))
+        .route("/api/v1/auth/logout", post(auth_logout))
         .route("/api/v1/pairing/codes", post(create_code))
         .route("/api/v1/pairing/claim", post(claim))
         .route("/api/v1/host/pairings", get(host_pairings))
@@ -379,6 +491,28 @@ async fn register(
         }
     }
 
+    // Relay accounts: when required, registration must carry an account session;
+    // otherwise a valid account session is optional and binds ownership.
+    let owner = if st.config.require_account {
+        match user_authed(&st, &headers) {
+            Ok(u) => Some(u),
+            Err(e) => return e,
+        }
+    } else {
+        match optional_user(&st, &headers) {
+            Ok(u) => u,
+            Err(e) => return e,
+        }
+    };
+    if let Some(u) = &owner {
+        if st.store.count_hosts_for_user(&u.user_id) >= st.config.max_hosts_per_user as i64 {
+            return err_response(
+                ErrorCode::Forbidden,
+                "host limit reached for this account",
+            );
+        }
+    }
+
     let body = match parse_body(body) {
         Ok(v) => v,
         Err(e) => return e,
@@ -417,7 +551,12 @@ async fn register(
         }
     };
 
-    match st.store.register_host(&name, &platform, &client_version) {
+    match st.store.register_host_for_user(
+        &name,
+        &platform,
+        &client_version,
+        owner.as_ref().map(|u| u.user_id.as_str()),
+    ) {
         Ok((host, token)) => {
             st.audit(
                 "register",
@@ -425,7 +564,11 @@ async fn register(
                 Some(&host.device_id),
                 None,
                 Some(&ip),
-                json!({"platform": host.platform, "client_version": host.client_version}),
+                json!({
+                    "platform": host.platform,
+                    "client_version": host.client_version,
+                    "user_id": owner.as_ref().map(|u| u.user_id.as_str()),
+                }),
             );
             json_resp(
                 201,
@@ -601,6 +744,20 @@ async fn claim(
         );
     }
 
+    // Relay accounts: when required, a claim must carry an account session and
+    // the target host must belong to that account (or be unowned / legacy).
+    let user = if st.config.require_account {
+        match user_authed(&st, &headers) {
+            Ok(u) => Some(u),
+            Err(e) => return e,
+        }
+    } else {
+        match optional_user(&st, &headers) {
+            Ok(u) => u,
+            Err(e) => return e,
+        }
+    };
+
     let body = match parse_body(body) {
         Ok(v) => v,
         Err(e) => return e,
@@ -640,7 +797,13 @@ async fn claim(
 
     match st
         .store
-        .claim_pair_code(&code, &name, &platform, st.config.pair_max_attempts)
+        .claim_pair_code_for_user(
+            &code,
+            &name,
+            &platform,
+            st.config.pair_max_attempts,
+            user.as_ref().map(|u| u.user_id.as_str()),
+        )
     {
         Ok(claimed) => {
             st.audit(
@@ -652,6 +815,7 @@ async fn claim(
                 json!({
                     "controller_platform": claimed.controller.platform,
                     "host_platform": claimed.host.platform,
+                    "user_id": user.as_ref().map(|u| u.user_id.as_str()),
                 }),
             );
             json_resp(
@@ -829,4 +993,203 @@ pub(crate) fn end_sessions_for(
             json!({"session_id": s.id, "reason": reason, "detail": detail}),
         );
     }
+}
+
+// ---------------------------------------------------------------------------
+// Relay accounts: register / login / me / logout
+// ---------------------------------------------------------------------------
+
+/// `POST /api/v1/auth/register` — create an account and return a session token.
+async fn auth_register(
+    State(st): State<Arc<AppState>>,
+    ClientIp(ip): ClientIp,
+    headers: HeaderMap,
+    body: Result<Json<Value>, JsonRejection>,
+) -> Response {
+    if let Some(r) = origin_guard(&st, &headers, &ip, "auth/register") {
+        return r;
+    }
+    if let Some(r) = auth_rate_limit(&st, &ip, "auth_register") {
+        return r;
+    }
+    if !st.config.allow_registration {
+        return err_response(
+            ErrorCode::Forbidden,
+            "account registration is disabled on this relay",
+        );
+    }
+    let body = match parse_body(body) {
+        Ok(v) => v,
+        Err(e) => return e,
+    };
+    let username = match body
+        .get("username")
+        .and_then(|v| v.as_str())
+        .and_then(auth::normalize_username)
+    {
+        Some(u) => u,
+        None => {
+            return err_response(
+                ErrorCode::InvalidRequest,
+                "username must be 3..32 chars of lowercase letters, digits, '_', '.', '-' and start with a letter or digit",
+            )
+        }
+    };
+    let password = match body.get("password").and_then(|v| v.as_str()) {
+        Some(p) if auth::valid_password(p) => p.to_string(),
+        _ => {
+            return err_response(
+                ErrorCode::InvalidRequest,
+                "password must be 8..128 characters without control characters",
+            )
+        }
+    };
+    if let Some(expected) = &st.config.signup_code {
+        let got = body
+            .get("signup_code")
+            .and_then(|v| v.as_str())
+            .unwrap_or("");
+        if !ct_eq(sha256_hex(got).as_bytes(), sha256_hex(expected).as_bytes()) {
+            st.audit(
+                "user_register_fail",
+                "anonymous",
+                None,
+                None,
+                Some(&ip),
+                json!({"reason": "signup_code"}),
+            );
+            return err_response(ErrorCode::Forbidden, "invalid or missing signup code");
+        }
+    }
+    let hash = match auth::hash_password(&password) {
+        Ok(h) => h,
+        Err(e) => return err_response(e, "failed to hash password"),
+    };
+    let user = match st.store.create_user(&username, &hash) {
+        Ok(u) => u,
+        Err(CreateUserError::Taken) => {
+            return json_resp(
+                409,
+                rest_error_body(ErrorCode::InvalidRequest, "username is already taken"),
+            )
+        }
+        Err(CreateUserError::Internal) => {
+            return err_response(ErrorCode::Internal, "failed to create account")
+        }
+    };
+    match issue_user_session(&st, &user) {
+        Ok((token, expires_at)) => {
+            st.audit(
+                "user_register",
+                "user",
+                Some(&user.user_id),
+                None,
+                Some(&ip),
+                json!({"username": user.username}),
+            );
+            session_response(201, &user, &token, expires_at)
+        }
+        Err(r) => r,
+    }
+}
+
+/// `POST /api/v1/auth/login` — exchange username + password for a session token.
+async fn auth_login(
+    State(st): State<Arc<AppState>>,
+    ClientIp(ip): ClientIp,
+    headers: HeaderMap,
+    body: Result<Json<Value>, JsonRejection>,
+) -> Response {
+    if let Some(r) = origin_guard(&st, &headers, &ip, "auth/login") {
+        return r;
+    }
+    if let Some(r) = auth_rate_limit(&st, &ip, "auth_login") {
+        return r;
+    }
+    let body = match parse_body(body) {
+        Ok(v) => v,
+        Err(e) => return e,
+    };
+    let username_raw = body.get("username").and_then(|v| v.as_str()).unwrap_or("");
+    let password = body.get("password").and_then(|v| v.as_str()).unwrap_or("");
+    let found = auth::normalize_username(username_raw)
+        .and_then(|u| st.store.get_user_credentials(&u));
+    let invalid = || err_response(ErrorCode::AuthFailed, "invalid username or password");
+    let Some((user, hash, disabled)) = found else {
+        st.audit(
+            "login_fail",
+            "anonymous",
+            None,
+            None,
+            Some(&ip),
+            json!({"reason": "unknown_user"}),
+        );
+        return invalid();
+    };
+    if disabled {
+        return err_response(ErrorCode::Forbidden, "account is disabled");
+    }
+    if !auth::verify_password(password, &hash) {
+        st.audit(
+            "login_fail",
+            "user",
+            Some(&user.user_id),
+            None,
+            Some(&ip),
+            json!({"reason": "bad_password"}),
+        );
+        return invalid();
+    }
+    match issue_user_session(&st, &user) {
+        Ok((token, expires_at)) => {
+            st.audit(
+                "login",
+                "user",
+                Some(&user.user_id),
+                None,
+                Some(&ip),
+                json!({"username": user.username}),
+            );
+            session_response(200, &user, &token, expires_at)
+        }
+        Err(r) => r,
+    }
+}
+
+/// `GET /api/v1/auth/me` — who is this account session?
+async fn auth_me(State(st): State<Arc<AppState>>, headers: HeaderMap) -> Response {
+    match user_authed(&st, &headers) {
+        Ok(u) => json_resp(
+            200,
+            json!({"user_id": u.user_id, "username": u.username, "proto": PROTO_VERSION}),
+        ),
+        Err(r) => r,
+    }
+}
+
+/// `POST /api/v1/auth/logout` — revoke the presented account session.
+async fn auth_logout(
+    State(st): State<Arc<AppState>>,
+    ClientIp(ip): ClientIp,
+    headers: HeaderMap,
+) -> Response {
+    if let Some(r) = origin_guard(&st, &headers, &ip, "auth/logout") {
+        return r;
+    }
+    let user = match user_authed(&st, &headers) {
+        Ok(u) => u,
+        Err(r) => return r,
+    };
+    if let Some(token) = bearer(&headers) {
+        st.store.delete_user_session(&token);
+    }
+    st.audit(
+        "logout",
+        "user",
+        Some(&user.user_id),
+        None,
+        Some(&ip),
+        json!({}),
+    );
+    json_resp(200, json!({"ok": true}))
 }

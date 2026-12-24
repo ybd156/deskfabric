@@ -19,6 +19,19 @@ pub struct Config {
     pub public_url: String,
     /// When set, `POST /api/v1/devices/register` requires `X-Enroll-Secret`.
     pub enroll_secret: Option<String>,
+    /// Require a logged-in relay account for host registration and pairing claims
+    /// (default `true`; `RELAY_REQUIRE_ACCOUNT=0` restores the legacy open mode).
+    pub require_account: bool,
+    /// Allow new account registrations (`RELAY_ALLOW_REGISTRATION`, default `true`).
+    pub allow_registration: bool,
+    /// Invite code required by `POST /api/v1/auth/register` when set.
+    pub signup_code: Option<String>,
+    /// Lifetime of a user session token in days (`RELAY_SESSION_TTL_DAYS`).
+    pub session_ttl_days: u64,
+    /// Maximum hosts one account may register (`RELAY_MAX_HOSTS_PER_USER`).
+    pub max_hosts_per_user: u32,
+    /// Account register/login requests allowed per IP per minute (`RELAY_AUTH_PER_MIN`).
+    pub auth_per_min: u32,
     /// Extra browser origins allowed for WS upgrades and `pairing/claim`.
     pub allowed_origins: Vec<String>,
     /// Trust `X-Forwarded-For` for client IP (enable only behind a reverse proxy).
@@ -59,6 +72,12 @@ impl Default for Config {
             db_path: "data/relay.db".into(),
             public_url: "http://localhost:27183".into(),
             enroll_secret: None,
+            require_account: true,
+            allow_registration: true,
+            signup_code: None,
+            session_ttl_days: 30,
+            max_hosts_per_user: 20,
+            auth_per_min: 20,
             allowed_origins: Vec::new(),
             trust_proxy: false,
             log_level: "info".into(),
@@ -93,6 +112,9 @@ impl Config {
         Config {
             trust_proxy: true,
             log_level: "warn".into(),
+            // Legacy tests exercise the pre-account protocol; account tests opt in
+            // with `Config { require_account: true, ..Config::for_tests() }`.
+            require_account: false,
             ..Config::default()
         }
     }
@@ -120,6 +142,12 @@ impl Config {
             cfg.public_url = v.trim().trim_end_matches('/').to_string();
         }
         cfg.enroll_secret = get("RELAY_ENROLL_SECRET").map(|v| v.trim().to_string());
+        cfg.require_account = parse_bool(&get, "RELAY_REQUIRE_ACCOUNT", true, &mut warnings);
+        cfg.allow_registration = parse_bool(&get, "RELAY_ALLOW_REGISTRATION", true, &mut warnings);
+        cfg.signup_code = get("RELAY_SIGNUP_CODE").map(|v| v.trim().to_string());
+        cfg.session_ttl_days = parse_num(&get, "RELAY_SESSION_TTL_DAYS", 30, 1, 365, &mut warnings);
+        cfg.max_hosts_per_user = parse_num(&get, "RELAY_MAX_HOSTS_PER_USER", 20, 1, 1000, &mut warnings) as u32;
+        cfg.auth_per_min = parse_num(&get, "RELAY_AUTH_PER_MIN", 20, 1, 1000, &mut warnings) as u32;
         if let Some(v) = get("RELAY_ALLOWED_ORIGINS") {
             cfg.allowed_origins = v
                 .split(',')
@@ -179,6 +207,25 @@ fn parse_num(
             }
             Err(_) => {
                 warnings.push(format!("{key}={raw:?} is not an integer; using {default}"));
+                default
+            }
+        },
+    }
+}
+
+fn parse_bool(
+    get: &impl Fn(&str) -> Option<String>,
+    key: &str,
+    default: bool,
+    warnings: &mut Vec<String>,
+) -> bool {
+    match get(key) {
+        None => default,
+        Some(raw) => match raw.trim().to_ascii_lowercase().as_str() {
+            "1" | "true" | "yes" | "on" => true,
+            "0" | "false" | "no" | "off" => false,
+            _ => {
+                warnings.push(format!("{key}={raw:?} is not a boolean; using {default}"));
                 default
             }
         },
