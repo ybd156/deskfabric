@@ -6,6 +6,7 @@
 //!
 //! 本文件只做参数解析与窗口启动；界面与逻辑在 `app` / `controller` / `host_view` 等模块。
 
+mod account;
 mod app;
 mod controller;
 mod host_child;

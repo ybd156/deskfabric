@@ -4,6 +4,7 @@ use std::path::PathBuf;
 
 use eframe::egui::{self, Align, Color32, CornerRadius, Layout, Margin, RichText, Stroke};
 
+use crate::account::load_slot;
 use crate::controller::Controller;
 use crate::host_view::HostView;
 use crate::theme;
@@ -26,8 +27,9 @@ impl ClientApp {
         // 字体尺寸以 point 为单位，egui 会按显示器 scale factor 自动缩放，无需手工设置 ppp。
         theme::install(&cc.egui_ctx, cc.egui_ctx.pixels_per_point());
 
-        let mut controller = Controller::new(data_dir.clone());
-        let host = HostView::new(data_dir.clone());
+        let account = load_slot(&data_dir);
+        let mut controller = Controller::new(data_dir.clone(), account.clone());
+        let host = HostView::new(data_dir.clone(), account);
         controller.bootstrap(&cc.egui_ctx);
         Self {
             tab: Tab::Controller,

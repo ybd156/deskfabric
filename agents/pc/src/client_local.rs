@@ -29,6 +29,13 @@ pub struct ClientProfile {
     pub controller_id: String,
     #[serde(default)]
     pub controller_token: String,
+    /// Relay account session token (`rdu_...`). Sent as the bearer on host
+    /// registration and pairing claims when the relay requires accounts.
+    #[serde(default)]
+    pub account_token: String,
+    /// Display name of the logged-in relay account.
+    #[serde(default)]
+    pub account_username: String,
 }
 
 impl ClientProfile {
@@ -36,6 +43,11 @@ impl ClientProfile {
     /// pairing list and the WebSocket `hello`.
     pub fn has_controller(&self) -> bool {
         !self.controller_id.is_empty() && !self.controller_token.is_empty()
+    }
+
+    /// True when an account session token is stored.
+    pub fn has_account(&self) -> bool {
+        !self.account_token.is_empty()
     }
 
     /// Store the identity returned by `POST /api/v1/pairing/claim`.

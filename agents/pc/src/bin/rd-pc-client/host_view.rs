@@ -9,6 +9,7 @@ use eframe::egui::{self, Align, Color32, CornerRadius, Layout, RichText, Stroke}
 use rd_pc_agent::client_local::normalize_relay_url;
 use rd_pc_agent::rest::PairingCode;
 
+use crate::account::{snapshot, AccountPanel, AccountSlot};
 use crate::host_child::{
     agent_exe_name, generate_pair_code, host_data_dir, resolve_agent_exe, AgentProcess, LOG_CAP,
 };
@@ -31,6 +32,8 @@ struct StatusMsg {
 }
 
 pub struct HostView {
+    account: AccountSlot,
+    account_panel: AccountPanel,
     host_data_dir: PathBuf,
     exe_override: String,
     relay_input: String,
@@ -49,7 +52,7 @@ pub struct HostView {
 }
 
 impl HostView {
-    pub fn new(client_data_dir: PathBuf) -> Self {
+    pub fn new(client_data_dir: PathBuf, account: AccountSlot) -> Self {
         let host_dir = host_data_dir(&client_data_dir);
         let exe = resolve_agent_exe("");
         let default_relay = std::env::var("RDPC_RELAY_URL")
@@ -63,6 +66,8 @@ impl HostView {
             .unwrap_or_else(|| "我的 Windows 电脑".to_string());
         let (code_tx, code_rx) = mpsc::channel();
         Self {
+            account,
+            account_panel: AccountPanel::new(client_data_dir.clone()),
             host_data_dir: host_dir.clone(),
             exe_override: String::new(),
             relay_input: default_relay,
@@ -174,7 +179,8 @@ impl HostView {
         self.agent.last_name = name.clone();
         self.pair_code = None;
         self.code_received_at = None;
-        match self.agent.start(&relay, &name) {
+        let account_token = snapshot(&self.account).token_opt().map(str::to_string);
+        match self.agent.start(&relay, &name, account_token.as_deref()) {
             Ok(()) => {
                 self.was_running = true;
                 self.set_status(
@@ -218,6 +224,7 @@ impl HostView {
 
     pub fn ui(&mut self, ctx: &egui::Context) {
         self.poll(ctx);
+        self.account_panel.poll(ctx, &self.account);
 
         let side = egui::SidePanel::left("host_side_panel")
             .resizable(false)
@@ -240,10 +247,27 @@ impl HostView {
                         .size(13.0),
                     );
                     ui.add_space(4.0);
-                    self.render_process_card(ui, ctx);
+                    {
+                        let relay = normalize_relay_url(&self.relay_input)
+                            .unwrap_or_else(|_| DEFAULT_RELAY.to_string());
+                        self.account_panel.show(ui, ctx, &relay, &self.account);
+                    }
                     ui.add_space(10.0);
-                    self.render_pair_card(ui, ctx);
-                    ui.add_space(8.0);
+                    if snapshot(&self.account).is_logged_in() {
+                        self.render_process_card(ui, ctx);
+                        ui.add_space(10.0);
+                        self.render_pair_card(ui, ctx);
+                        ui.add_space(8.0);
+                    } else {
+                        ui.label(
+                            RichText::new(
+                                "登录账号后即可启动本机被控、生成配对码；注册与登录都在应用内完成。",
+                            )
+                            .color(theme::MUTED)
+                            .size(12.5),
+                        );
+                        ui.add_space(8.0);
+                    }
                     ui.label(
                         RichText::new(format!(
                             "被控端数据目录：{}（config.json、token.dpapi）",
@@ -582,7 +606,9 @@ mod tests {
 
     #[test]
     fn negative_remaining_is_zero() {
-        let mut view = HostView::new(std::env::temp_dir().join("rd-pc-client-test-hostview"));
+        let dir = std::env::temp_dir().join("rd-pc-client-test-hostview");
+        let account = crate::account::load_slot(&dir);
+        let mut view = HostView::new(dir, account);
         assert!(view.pair_code_remaining().is_none());
         view.pair_code = Some(PairingCode {
             code: "123456".to_string(),

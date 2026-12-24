@@ -20,6 +20,7 @@ use rd_pc_agent::rest::{RestClient, RestError};
 use rd_pc_agent::ws_client::{WsEvent, WsHandle, WsOptions};
 use serde_json::Value;
 
+use crate::account::{clear_account, snapshot, AccountPanel, AccountSlot};
 use crate::theme;
 
 const DEFAULT_RELAY: &str = "https://relay.683868.xyz";
@@ -49,7 +50,7 @@ enum HttpMsg {
     Claimed {
         relay: String,
         controller_name: String,
-        result: Result<rd_pc_agent::rest::ControllerClaim, String>,
+        result: Result<rd_pc_agent::rest::ControllerClaim, RestError>,
     },
     Hosts {
         result: Result<Vec<HostEntry>, String>,
@@ -265,8 +266,12 @@ fn egui_modifiers(mods: &egui::Modifiers) -> Vec<String> {
 // ---------------------------------------------------------------------------
 
 pub struct Controller {
+    data_dir: std::path::PathBuf,
     profile_path: std::path::PathBuf,
     profile: ClientProfile,
+    account: AccountSlot,
+    account_panel: AccountPanel,
+    was_logged_in: bool,
 
     relay_input: String,
     controller_name: String,
@@ -309,7 +314,7 @@ pub struct Controller {
 }
 
 impl Controller {
-    pub fn new(data_dir: std::path::PathBuf) -> Self {
+    pub fn new(data_dir: std::path::PathBuf, account: AccountSlot) -> Self {
         let profile_path = default_profile_path(&data_dir);
         let (profile, load_err) = match load_profile(&profile_path) {
             Ok(Some(p)) => (p, None),
@@ -330,9 +335,15 @@ impl Controller {
             profile.controller_name.clone()
         };
         let (http_tx, http_rx) = mpsc::channel();
+        let account_panel = AccountPanel::new(data_dir.clone());
+        let was_logged_in = snapshot(&account).is_logged_in();
         let mut st = Self {
+            data_dir,
             profile_path,
             profile,
+            account,
+            account_panel,
+            was_logged_in,
             relay_input,
             controller_name,
             code_input: String::new(),
@@ -438,12 +449,12 @@ impl Controller {
         };
         self.pairing_busy = true;
         self.set_status("正在配对…", Tone::Info);
+        let account_token = snapshot(&self.account).token_opt().map(str::to_string);
         let tx = self.http_tx.clone();
         thread::spawn(move || {
             let client = RestClient::new(&relay);
             let result = client
-                .claim_pairing(&code, &name, "windows")
-                .map_err(|e| friendly_pair_error(&e));
+                .claim_pairing(account_token.as_deref(), &code, &name, "windows");
             let _ = tx.send(HttpMsg::Claimed {
                 relay,
                 controller_name: name,
@@ -525,6 +536,11 @@ impl Controller {
                             self.profile.relay_url = relay.clone();
                             self.profile.controller_name = controller_name.clone();
                             self.profile.apply_claim(&claim);
+                            // Keep the account session fields in the profile we are about to
+                            // write, otherwise saving the pairing identity would wipe them.
+                            let acct = snapshot(&self.account);
+                            self.profile.account_token = acct.token;
+                            self.profile.account_username = acct.username;
                             match save_profile(&self.profile_path, &self.profile) {
                                 Ok(()) => {
                                     self.relay_input = relay;
@@ -549,7 +565,19 @@ impl Controller {
                             }
                         }
                         Err(e) => {
-                            self.set_status(format!("配对失败：{e}"), Tone::Err);
+                            let code = e.code.as_str();
+                            if matches!(code, "AUTH_REQUIRED" | "AUTH_FAILED") {
+                                clear_account(&self.account, &self.data_dir);
+                                self.hosts.clear();
+                                self.hosts_loaded = false;
+                                self.selected_host = None;
+                                self.set_status(
+                                    "账号登录已失效，请在「中继账号」重新登录后再配对",
+                                    Tone::Err,
+                                );
+                            } else {
+                                self.set_status(format!("配对失败：{}", friendly_pair_error(&e)), Tone::Err);
+                            }
                         }
                     }
                 }
@@ -1063,6 +1091,12 @@ impl Controller {
     // ---------------------------- 界面绘制 ----------------------------
 
     pub fn ui(&mut self, ctx: &egui::Context) {
+        self.account_panel.poll(ctx, &self.account);
+        let logged = snapshot(&self.account).is_logged_in();
+        if logged && !self.was_logged_in && self.profile.has_controller() {
+            self.refresh_hosts(ctx);
+        }
+        self.was_logged_in = logged;
         self.poll_http(ctx);
         self.poll_ws(ctx);
         self.render_side_panel(ctx);
@@ -1091,10 +1125,23 @@ impl Controller {
                     );
                     ui.add_space(4.0);
 
-                    self.render_pairing_card(ui, ctx);
+                    self.render_account_card(ui, ctx);
                     ui.add_space(10.0);
-                    self.render_hosts_card(ui, ctx);
-                    ui.add_space(8.0);
+                    if snapshot(&self.account).is_logged_in() {
+                        self.render_pairing_card(ui, ctx);
+                        ui.add_space(10.0);
+                        self.render_hosts_card(ui, ctx);
+                        ui.add_space(8.0);
+                    } else {
+                        ui.label(
+                            RichText::new(
+                                "登录账号后即可输入 6 位配对码，并查看属于自己的已配对主机。",
+                            )
+                            .color(theme::MUTED)
+                            .size(12.5),
+                        );
+                        ui.add_space(8.0);
+                    }
 
                     ui.label(
                         RichText::new(format!(
@@ -1106,6 +1153,12 @@ impl Controller {
                     );
                 });
         });
+    }
+
+    fn render_account_card(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        let relay = normalize_relay_url(&self.relay_input)
+            .unwrap_or_else(|_| DEFAULT_RELAY.to_string());
+        self.account_panel.show(ui, ctx, &relay, &self.account);
     }
 
     fn render_pairing_card(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {

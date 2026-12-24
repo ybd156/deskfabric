@@ -95,6 +95,22 @@ pub struct ControllerClaim {
     pub proto: u64,
 }
 
+/// Relay account session returned by `POST /api/v1/auth/{register,login}`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct AccountSession {
+    pub user_id: String,
+    pub username: String,
+    pub user_token: String,
+    pub expires_at: u64,
+}
+
+/// `GET /api/v1/auth/me` result.
+#[derive(Debug, Clone, PartialEq)]
+pub struct AccountInfo {
+    pub user_id: String,
+    pub username: String,
+}
+
 /// Blocking relay REST client (ureq). Cheap to clone; the inner agent pools
 /// nothing and opens one TCP connection per request, which is fine for the
 /// low-rate host control plane.
@@ -185,9 +201,13 @@ impl RestClient {
     }
 
     /// `POST /api/v1/devices/register` — first-run host registration.
+    ///
+    /// When the relay requires accounts, `account_token` (`rdu_...`) is sent as
+    /// the bearer and binds the host to that account.
     pub fn register(
         &self,
         enroll_secret: Option<&str>,
+        account_token: Option<&str>,
         name: &str,
         platform: &str,
         client_version: &str,
@@ -198,7 +218,7 @@ impl RestClient {
             "client_version": client_version,
         });
         let (_, text) =
-            self.post_json("/api/v1/devices/register", None, enroll_secret, &body)?;
+            self.post_json("/api/v1/devices/register", account_token, enroll_secret, &body)?;
         parse_registration(&text, None)
     }
 
@@ -250,10 +270,12 @@ impl RestClient {
     /// `POST /api/v1/pairing/claim` — a controller claims a 6-digit pairing
     /// code and receives its `controller_id` / `controller_token` (§4.5).
     ///
-    /// No bearer token is sent: possession of the one-time pairing code is the
-    /// proof of authorization.
+    /// When the relay requires accounts, `account_token` (`rdu_...`) is sent as
+    /// the bearer; the relay only accepts claims by the account that owns the
+    /// host (or anonymous claims for unowned hosts when accounts are optional).
     pub fn claim_pairing(
         &self,
+        account_token: Option<&str>,
         code: &str,
         controller_name: &str,
         platform: &str,
@@ -265,8 +287,55 @@ impl RestClient {
                 "platform": platform,
             },
         });
-        let (_, text) = self.post_json("/api/v1/pairing/claim", None, None, &body)?;
+        let (_, text) = self.post_json("/api/v1/pairing/claim", account_token, None, &body)?;
         parse_controller_claim(&text)
+    }
+
+    /// `POST /api/v1/auth/register` — create a relay account.
+    pub fn account_register(
+        &self,
+        username: &str,
+        password: &str,
+        signup_code: Option<&str>,
+    ) -> Result<AccountSession, RestError> {
+        let mut body = json!({"username": username, "password": password});
+        if let Some(code) = signup_code.filter(|c| !c.trim().is_empty()) {
+            body["signup_code"] = json!(code.trim());
+        }
+        let (_, text) = self.post_json("/api/v1/auth/register", None, None, &body)?;
+        parse_account_session(&text)
+    }
+
+    /// `POST /api/v1/auth/login` — exchange username + password for a session.
+    pub fn account_login(&self, username: &str, password: &str) -> Result<AccountSession, RestError> {
+        let body = json!({"username": username, "password": password});
+        let (_, text) = self.post_json("/api/v1/auth/login", None, None, &body)?;
+        parse_account_session(&text)
+    }
+
+    /// `GET /api/v1/auth/me` — validate an account session token.
+    pub fn account_me(&self, user_token: &str) -> Result<AccountInfo, RestError> {
+        let (_, text) = self.get("/api/v1/auth/me", user_token)?;
+        let v: Value = serde_json::from_str(&text)
+            .map_err(|e| RestError::transport(format!("auth/me body: {e}")))?;
+        Ok(AccountInfo {
+            user_id: v
+                .get("user_id")
+                .and_then(|x| x.as_str())
+                .unwrap_or("")
+                .to_string(),
+            username: v
+                .get("username")
+                .and_then(|x| x.as_str())
+                .unwrap_or("")
+                .to_string(),
+        })
+    }
+
+    /// `POST /api/v1/auth/logout` — revoke the presented account session.
+    pub fn account_logout(&self, user_token: &str) -> Result<(), RestError> {
+        self.post_json("/api/v1/auth/logout", Some(user_token), None, &json!({}))?;
+        Ok(())
     }
 
     /// `GET /api/v1/controller/pairings` — hosts paired with this controller.
@@ -346,6 +415,24 @@ fn parse_controller_claim(text: &str) -> Result<ControllerClaim, RestError> {
         host_name,
         host_platform,
         proto,
+    })
+}
+
+fn parse_account_session(text: &str) -> Result<AccountSession, RestError> {
+    let v: Value = serde_json::from_str(text)
+        .map_err(|e| RestError::transport(format!("account session body: {e}")))?;
+    let field = |name: &str| -> Result<String, RestError> {
+        v.get(name)
+            .and_then(|x| x.as_str())
+            .filter(|s| !s.is_empty())
+            .map(|s| s.to_string())
+            .ok_or_else(|| RestError::transport(format!("account session missing `{name}`")))
+    };
+    Ok(AccountSession {
+        user_id: field("user_id")?,
+        username: field("username")?,
+        user_token: field("user_token")?,
+        expires_at: v.get("expires_at").and_then(|x| x.as_u64()).unwrap_or(0),
     })
 }
 
@@ -465,7 +552,7 @@ mod tests {
         let (base, handle) = spawn_stub(vec![(201, body.to_string())]).await;
         let client = RestClient::new(&base);
         let reg = client
-            .register(Some("s3cret"), "我的 PC", "windows", "0.1.0")
+            .register(Some("s3cret"), None, "我的 PC", "windows", "0.1.0")
             .unwrap();
         assert_eq!(reg.device_id, "dev_abc");
         assert_eq!(reg.device_token, "rdt_secret");
@@ -554,7 +641,9 @@ mod tests {
         let body = r#"{"controller_id":"ctl_8b2d4e6f0a1c3e57","controller_token":"rdt_ctl_secret","host":{"device_id":"dev_3f9a1c02b7d4e615","name":"客厅电视","platform":"android_tv"},"proto":1}"#;
         let (base, handle) = spawn_stub(vec![(200, body.to_string())]).await;
         let client = RestClient::new(&base);
-        let claim = client.claim_pairing("042917", "我的 Windows", "windows").unwrap();
+        let claim = client
+            .claim_pairing(None, "042917", "我的 Windows", "windows")
+            .unwrap();
         assert_eq!(claim.controller_id, "ctl_8b2d4e6f0a1c3e57");
         assert_eq!(claim.controller_token, "rdt_ctl_secret");
         assert_eq!(claim.host_device_id, "dev_3f9a1c02b7d4e615");
@@ -568,6 +657,82 @@ mod tests {
         assert!(req.contains("\"code\": \"042917\""), "{req}");
         assert!(req.contains("\"platform\": \"windows\""), "{req}");
         assert!(req.contains("\"name\": \"我的 Windows\""), "{req}");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn register_and_claim_send_account_bearer_when_logged_in() {
+        let reg_body =
+            r#"{"device_id":"dev_abc","device_token":"rdt_secret","proto":1,"server_time":1798000000000}"#;
+        let claim_body = r#"{"controller_id":"ctl_1","controller_token":"rdt_ctl","host":{"device_id":"dev_abc","name":"PC","platform":"windows"},"proto":1}"#;
+        let (base, handle) = spawn_stub(vec![
+            (201, reg_body.to_string()),
+            (200, claim_body.to_string()),
+        ])
+        .await;
+        let client = RestClient::new(&base);
+        client
+            .register(None, Some("rdu_account_token"), "我的 PC", "windows", "0.1.0")
+            .unwrap();
+        client
+            .claim_pairing(Some("rdu_account_token"), "042917", "我的 Windows", "windows")
+            .unwrap();
+        let seen = handle.await.unwrap();
+        for (idx, path) in [
+            (0, "POST /api/v1/devices/register HTTP/1.1"),
+            (1, "POST /api/v1/pairing/claim HTTP/1.1"),
+        ] {
+            let req = &seen[idx];
+            assert!(req.starts_with(path), "{req}");
+            assert!(
+                req.to_ascii_lowercase()
+                    .contains("authorization: bearer rdu_account_token"),
+                "{req}"
+            );
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn account_register_login_me_logout_roundtrip() {
+        let session = r#"{"user_id":"usr_0123456789abcdef","username":"alice","user_token":"rdu_tok","expires_at":1798000000000,"proto":1}"#;
+        let me = r#"{"user_id":"usr_0123456789abcdef","username":"alice","created_at":1,"expires_at":1798000000000,"proto":1}"#;
+        let (base, handle) = spawn_stub(vec![
+            (201, session.to_string()),
+            (200, session.to_string()),
+            (200, me.to_string()),
+            (204, String::new()),
+        ])
+        .await;
+        let client = RestClient::new(&base);
+        let created = client
+            .account_register("alice", "correct-horse-9", Some("INVITE42"))
+            .unwrap();
+        assert_eq!(created.username, "alice");
+        assert_eq!(created.user_token, "rdu_tok");
+        assert_eq!(created.expires_at, 1798000000000);
+
+        let logged_in = client.account_login("alice", "correct-horse-9").unwrap();
+        assert_eq!(logged_in.user_id, created.user_id);
+
+        let info = client.account_me("rdu_tok").unwrap();
+        assert_eq!(info.username, "alice");
+        assert_eq!(info.user_id, created.user_id);
+
+        client.account_logout("rdu_tok").unwrap();
+
+        let seen = handle.await.unwrap();
+        assert!(seen[0].starts_with("POST /api/v1/auth/register HTTP/1.1"));
+        assert!(!seen[0].to_ascii_lowercase().contains("authorization:"));
+        assert!(seen[0].contains("\"signup_code\": \"INVITE42\""), "{}", seen[0]);
+        assert!(seen[1].starts_with("POST /api/v1/auth/login HTTP/1.1"));
+        assert!(seen[1].contains("\"password\": \"correct-horse-9\""), "{}", seen[1]);
+        assert!(seen[2].starts_with("GET /api/v1/auth/me HTTP/1.1"));
+        assert!(seen[2]
+            .to_ascii_lowercase()
+            .contains("authorization: bearer rdu_tok"));
+        assert!(seen[3].starts_with("POST /api/v1/auth/logout HTTP/1.1"));
+        assert!(seen[3]
+            .to_ascii_lowercase()
+            .contains("authorization: bearer rdu_tok"));
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

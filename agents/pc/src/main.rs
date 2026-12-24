@@ -252,6 +252,13 @@ fn enroll_secret(cli: &Cli) -> Option<String> {
         .or_else(|| env_nonempty("RDPC_AGENT_ENROLL_SECRET"))
 }
 
+/// Relay account session token (`rdu_...`) used to bind host registration to a
+/// logged-in account when the relay requires accounts. Passed by the GUI client
+/// through the environment, or set manually for CLI use.
+fn account_token() -> Option<String> {
+    env_nonempty("RDPC_ACCOUNT_TOKEN")
+}
+
 fn init_logger(cfg: &Config) {
     let level = Level::parse(&cfg.log_level).unwrap_or(Level::Info);
     let file = if cfg.log_file {
@@ -273,8 +280,15 @@ fn print_rest_error(action: &str, e: &RestError) {
 /// `run` when no token/device_id is stored yet.
 fn do_register(cfg: &mut Config, config_path: &std::path::Path, secret: Option<String>) -> Result<(), String> {
     let rest = RestClient::new(cfg.http_base());
+    let account = account_token();
     let reg = rest
-        .register(secret.as_deref(), &cfg.name, &cfg.platform, &cfg.client_version)
+        .register(
+            secret.as_deref(),
+            account.as_deref(),
+            &cfg.name,
+            &cfg.platform,
+            &cfg.client_version,
+        )
         .map_err(|e| e.to_string())?;
     cfg.device_id = reg.device_id.clone();
     config::save(config_path, cfg)?;

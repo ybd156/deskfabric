@@ -107,7 +107,11 @@ impl AgentProcess {
     }
 
     /// Launch `rd-pc-agent run --relay <relay> --name <name> --data-dir <dir>`.
-    pub fn start(&mut self, relay: &str, name: &str) -> Result<(), String> {
+    ///
+    /// `account_token` (relay account session, `rdu_...`) is passed to the
+    /// child through `RDPC_ACCOUNT_TOKEN` so its device registration is bound
+    /// to the logged-in account.
+    pub fn start(&mut self, relay: &str, name: &str, account_token: Option<&str>) -> Result<(), String> {
         self.poll();
         if self.child.is_some() {
             return Err("本机被控已在运行".to_string());
@@ -135,6 +139,9 @@ impl AgentProcess {
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
+        if let Some(token) = account_token.map(str::trim).filter(|t| !t.is_empty()) {
+            cmd.env("RDPC_ACCOUNT_TOKEN", token);
+        }
         #[cfg(windows)]
         {
             use std::os::windows::process::CommandExt;
@@ -268,7 +275,7 @@ mod tests {
     fn start_with_missing_exe_reports_clear_error() {
         let dir = std::env::temp_dir().join(format!("rd-pc-client-hosttest-{}", std::process::id()));
         let mut proc = AgentProcess::new(PathBuf::from(r"Z:\definitely\missing\rd-pc-agent.exe"), dir.clone());
-        let err = proc.start("http://127.0.0.1:1", "test").unwrap_err();
+        let err = proc.start("http://127.0.0.1:1", "test", None).unwrap_err();
         assert!(err.contains("找不到被控程序"), "{err}");
         assert!(err.contains("rd-pc-agent"));
         assert!(!proc.is_running());
