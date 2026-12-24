@@ -1,6 +1,6 @@
 # RD 控制端 PWA（`clients/web/`，t7）
 
-零构建、零依赖（无 npm 包、无打包器、无转译）的响应式控制端：iOS Safari / 主屏 PWA / WKWebView 壳，以及任何现代桌面浏览器都能直接打开。负责配对、主机列表、发起会话、渲染远端 JPEG 帧、触摸/鼠标/键盘/方向键输入映射、`mode.set` 模式切换、流参数预设、统计与自动重连。
+零构建、零依赖（无 npm 包、无打包器、无转译）的响应式控制端：iOS Safari / 主屏 PWA / WKWebView 壳，以及任何现代桌面浏览器都能直接打开。负责中继账号登录/注册、配对、主机列表、发起会话、渲染远端 JPEG 帧、触摸/鼠标/键盘/方向键输入映射、`mode.set` 模式切换、流参数预设、统计与自动重连。
 
 协议见 [docs/PROTOCOL.md](../../docs/PROTOCOL.md)（v1），安全要求见 [docs/SECURITY.md](../../docs/SECURITY.md) §9.1，设计背景与 iOS 能力矩阵见 [docs/spikes/ios.md](../../docs/spikes/ios.md)。
 
@@ -34,7 +34,7 @@ X-Frame-Options: DENY
 
 ```
 clients/web/
-  index.html                 单页（三个视图：配对 / 主机列表 / 会话 + 底部控制面板 sheet）
+  index.html                 单页（四个视图：账号登录/注册 / 配对 / 主机列表 / 会话 + 底部控制面板 sheet）
   app.js                     视图胶水：状态机订阅、WS/帧/输入/统计/模式/全屏/生命周期
   styles.css                 响应式样式（安全区 env()、横竖屏、sheet、D-pad、文本栏）
   manifest.webmanifest       standalone、theme #0b1220、图标 180/192/512
@@ -48,7 +48,7 @@ clients/web/
     state.js                 配对/连接/会话 UI 状态机（reducer，纯函数）
     reconnect.js             指数退避 + 抖动（纯函数，与 PROTOCOL §5.3 一致）
     features.js              运行时能力探测（安全区、软键盘视口、全屏、Wake Lock、SW…）
-    api.js                   REST 客户端（/api/pairing/*、/api/hosts、/api/healthz）
+    api.js                   REST 客户端（/api/v1/auth/*、/api/v1/pairing/*、/api/v1/controller/*、/api/healthz）
     ws.js                    文本 WS 封装：hello 握手、ping/pong RTT、自动重连
   scripts/
     make-icons.mjs           生成 180/192/512 图标（纯 Node）
@@ -59,6 +59,7 @@ clients/web/
     frame-input.test.mjs     坐标归一化（含信箱）、滚动档位、文本分片、键码、合并发送
     state.test.mjs           状态机（配对/连接/会话/断线/关闭码/重连/重放）
     static.test.mjs          静态守卫：无 HTML sink、CSP、manifest、SW 清单、localStorage 键、URL 白名单
+    api-account.test.mjs     账号 API：注册/登录/me/登出、401 错误透传、claim 携带账号 Bearer
   screenshots/               smoke-browser.mjs 产出的截图
 ```
 
@@ -66,7 +67,7 @@ clients/web/
 
 ```powershell
 cd clients\web
-npm test                                        # node --test "tests/*.test.mjs" → 49/49
+npm test                                        # node --test "tests/*.test.mjs" → 56/56
 node scripts\smoke-browser.mjs                  # 真实中继 + 无头 Chrome → 22/22，截图到 screenshots/
 node scripts\smoke-browser.mjs --keep-open      # 失败时保留页面/进程便于观察
 ```
@@ -96,6 +97,13 @@ node scripts\smoke-browser.mjs --keep-open      # 失败时保留页面/进程�
 真机（iOS Safari / 主屏 PWA / WKWebView）未验证 —— 见 [docs/spikes/ios.md](../../docs/spikes/ios.md) §10.2–§10.3。
 
 ## 实现要点
+
+### 中继账号（登录 / 注册 / 退出）
+
+- 启动时若 `localStorage['rd.account.token']` 存在，先用 `GET /api/v1/auth/me` 校验；缺失或被中继以 `401 AUTH_FAILED` / `AUTH_REQUIRED` 拒绝时显示 `#viewAuth` 登录/注册视图（两个 tab：登录 / 注册，注册 tab 带可折叠的「邀请码（可选）」输入；Enter 提交，内联错误直接显示中继返回的 `error.message`）。
+- 登录 / 注册成功（`POST /api/v1/auth/login` / `POST /api/v1/auth/register`）后把 `user_token` 存入 `rd.account.token`、用户名存入 `rd.account.username`，然后继续原有配对流程；账号保存在中继服务器上（`relay/src/auth.rs` / `relay/src/http.rs`）。
+- `POST /api/v1/pairing/claim` 携带 `Authorization: Bearer <账号 token>`；控制器 token 流程（`/api/v1/controller/*` 列表、WS `hello`）不变，账号 token 绝不发往 WS 或控制器 token 端点。claim 返回 `401 AUTH_REQUIRED` / `AUTH_FAILED` 时丢弃本机账号 token 并回到登录视图。
+- 顶栏显示已登录用户名与「退出登录」按钮：先尽力发 `session.close` 并断开 WS/关闭会话，清除账号 token 与用户名并回到登录视图，再尽力调用 `POST /api/v1/auth/logout`（网络错误忽略）。
 
 ### 协议（v1）
 
@@ -130,7 +138,7 @@ node scripts\smoke-browser.mjs --keep-open      # 失败时保留页面/进程�
 ### 安全（SECURITY §9.1）
 
 - 仅 `textContent` / `createElement`，全仓无 `innerHTML` / `outerHTML` / `insertAdjacentHTML` / `document.write`（`tests/static.test.mjs` 断言）。
-- `localStorage` 只允许：`rd.controller.token`、`rd.controller.id`、`rd.controller.platform`、`rd.controller.name`、`rd.relay.url`、`rd.ui.preset`、`rd.ui.mode`。
+- `localStorage` 只允许：`rd.account.token`、`rd.account.username`、`rd.controller.token`、`rd.controller.id`、`rd.controller.platform`、`rd.controller.name`、`rd.relay.url`、`rd.ui.preset`、`rd.ui.mode`。
 - 中继地址只接受 `http(s)://` / `ws(s)://`；用户输入的查询参数不拼接进 DOM。
 - 帧只在内存中解码，不落盘、不进缓存；SW 只缓存静态壳，跳过 `/api/`、`/ws`、`/healthz` 与所有非 GET 请求。
 - 有原生壳桥（`window.webkit.messageHandlers.rd`）时：`wake` 走 `isIdleTimerDisabled`、配对/清除时 `token.set` 镜像进 Keychain（壳在文档开始前回填 `localStorage`）；无桥时完全走 Web API。

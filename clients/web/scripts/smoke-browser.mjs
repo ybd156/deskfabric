@@ -25,7 +25,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 import { startRelay } from '../../../tests/e2e/lib/relay.mjs';
-import { Api, registerHost, connectHost, DEFAULT_CAPS, DEFAULT_STREAM, sleep } from '../../../tests/e2e/lib/api.mjs';
+import { Api, registerAccount, registerHost, connectHost, DEFAULT_CAPS, DEFAULT_STREAM, sleep } from '../../../tests/e2e/lib/api.mjs';
 import { buildFrame } from '../../../tests/e2e/lib/frames.mjs';
 import { jsonType } from '../../../tests/e2e/lib/wsraw.mjs';
 
@@ -287,12 +287,15 @@ async function main() {
   const exe = CHROME_CANDIDATES.find((p) => existsSync(p));
   if (!exe) throw new Error('no Chrome/Edge found; set CHROME_PATH');
 
-  const relay = await startRelay();
+  // Account mode is the relay default (PROTOCOL §4.7); the smoke drives the real register/login UI.
+  const relay = await startRelay({ env: { RELAY_REQUIRE_ACCOUNT: '1' } });
   const origin = relay.base;
   console.log(`relay: ${origin}`);
 
   const api = new Api(origin);
-  const host = await registerHost(api, { name: 'Smoke-PC', platform: 'windows' });
+  const smokeUser = { username: 'smokeuser', password: 'smoke-password-1' };
+  const acct = await registerAccount(api, smokeUser);
+  const host = await registerHost(api, { name: 'Smoke-PC', platform: 'windows', accountToken: acct.token });
   const hostWs = await connectHost(origin, host);
   const sim = new SimHost(hostWs, host, api);
 
@@ -403,11 +406,24 @@ async function main() {
     check('relay sends CSP header (default-src self, frame-ancestors none)', /default-src 'self'/.test(csp) && /frame-ancestors 'none'/.test(csp), csp.slice(0, 90));
 
     await page.send('Page.navigate', { url: origin + '/index.html' });
-    await waitFor(() => page.eval(`document.readyState === 'complete' && document.body && document.body.dataset.view === 'pair'`), {
+    await waitFor(() => page.eval(`document.readyState === 'complete' && document.body && document.body.dataset.view === 'auth'`), {
       timeout: 15000,
-      label: 'pairing view',
+      label: 'auth view (no account token yet)',
     });
-    check('boot: pairing view shown on first load', true);
+    check('boot: account login/register view shown on first load', true);
+
+    // ------------------------------------------------------------ account login (real UI)
+    await page.click('#tabLogin');
+    await page.setInput('#authUsername', smokeUser.username);
+    await page.setInput('#authPassword', smokeUser.password);
+    await page.click('#btnAuthSubmit');
+    await waitFor(() => page.eval(`document.body.dataset.view === 'pair'`), { timeout: 15000, label: 'pairing view after account login' });
+    const acctStored = JSON.parse(
+      await page.eval(`JSON.stringify({ token: localStorage.getItem('rd.account.token'), user: localStorage.getItem('rd.account.username') })`),
+    );
+    check('account: login via UI stores account token (rdu_)', /^rdu_/.test(acctStored.token || '') && acctStored.user === smokeUser.username, `user=${acctStored.user}`);
+    check('account: account token not in URL', !/rdu_/.test(await page.eval('location.href')), await page.eval('location.href'));
+    check('boot: pairing view shown after account login', true);
 
     // ------------------------------------------------------------ pair
     const codeRes = await api.createCode(host.token);

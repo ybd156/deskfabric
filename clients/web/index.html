@@ -36,6 +36,10 @@
         <span id="connDot" class="dot" data-state="offline" aria-hidden="true"></span>
         <span id="connText">未配对</span>
       </div>
+      <div id="accountBox" class="account" hidden>
+        <span id="accountName" class="account-name" title="已登录的中继账号">—</span>
+        <button id="btnLogout" class="btn btn-ghost account-logout" type="button" title="退出登录并关闭当前会话">退出登录</button>
+      </div>
       <div class="top-actions">
         <button id="btnFullscreen" class="icon-btn" type="button" aria-label="全屏" aria-pressed="false" title="全屏">
           <svg viewBox="0 0 24 24" width="20" height="20" aria-hidden="true">
@@ -52,6 +56,41 @@
         </button>
       </div>
     </header>
+
+    <!-- ============================ view: account =========================== -->
+    <main id="viewAuth" class="view view-auth" hidden>
+      <section class="panel hero">
+        <div class="hero-mark" aria-hidden="true">
+          <svg viewBox="0 0 24 24" width="34" height="34">
+            <circle cx="12" cy="8" r="3.6" fill="none" stroke="currentColor" stroke-width="1.5"/>
+            <path d="M4.5 20c0-3.6 3.4-6 7.5-6s7.5 2.4 7.5 6" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/>
+          </svg>
+        </div>
+        <h1 id="authTitle">登录中继账号</h1>
+        <p class="hint">账号保存在中继服务器上，配对主机时需要先登录。</p>
+        <div id="authTabs" class="seg auth-tabs" role="tablist" aria-label="登录或注册">
+          <button id="tabLogin" type="button" role="tab" aria-selected="true" class="active">登录</button>
+          <button id="tabRegister" type="button" role="tab" aria-selected="false">注册</button>
+        </div>
+        <form id="authForm" class="form" novalidate>
+          <label class="field" for="authUsername">用户名
+            <input id="authUsername" name="username" type="text" maxlength="32" autocomplete="username" autocapitalize="off" autocorrect="off" spellcheck="false" placeholder="3–32 位小写字母、数字或 . _ -">
+          </label>
+          <label class="field" for="authPassword">密码
+            <input id="authPassword" name="password" type="password" maxlength="128" autocomplete="current-password" placeholder="8–128 位">
+          </label>
+          <details id="authInvite" class="auth-invite" hidden>
+            <summary>邀请码（可选）</summary>
+            <label class="field" for="authSignupCode">邀请码
+              <input id="authSignupCode" name="signup_code" type="text" maxlength="128" autocomplete="off" spellcheck="false" placeholder="留空表示不使用邀请码">
+            </label>
+          </details>
+          <button id="btnAuthSubmit" class="btn btn-primary btn-lg" type="submit">登录</button>
+        </form>
+        <p id="authMsg" class="hint pair-msg" role="status" aria-live="polite"></p>
+        <p class="hint">登录凭据仅保存在本浏览器（localStorage）；退出登录会清除本机账号凭据并关闭当前会话。</p>
+      </section>
+    </main>
 
     <!-- ============================ view: pairing ============================ -->
     <main id="viewPair" class="view view-pair" hidden>

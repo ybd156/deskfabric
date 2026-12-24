@@ -1,12 +1,14 @@
 // Remote Desktop — web controller (PWA). Zero-build, zero third-party code.
 //
-// Flow: pairing (REST claim) → hosts (REST list + WS hello) → session
-// (session.request → session.opened → frames + input) → hosts.
+// Flow: account login/register → pairing (REST claim) → hosts (REST list +
+// WS hello) → session (session.request → session.opened → frames + input) →
+// hosts.
 // Pure logic lives in ./src/*; this file only wires DOM, transport and time.
 //
 // Security (SECURITY.md §9.1): all dynamic text goes through textContent /
 // createElement — never innerHTML. No third-party origins are contacted.
-// localStorage holds only the controller credential + UI preferences.
+// localStorage holds only the relay account session, the controller credential
+// and UI preferences.
 
 import {
   CLIENT_VERSION,
@@ -73,10 +75,15 @@ const LS = {
   relay: 'rd.relay.url',
   preset: 'rd.ui.preset',
   mode: 'rd.ui.mode',
+  accountToken: 'rd.account.token',
+  accountUsername: 'rd.account.username',
 };
 
 const UI_IDS = [
   'connDot', 'connText', 'btnFullscreen', 'btnSheet',
+  'accountBox', 'accountName', 'btnLogout',
+  'viewAuth', 'authTitle', 'authTabs', 'tabLogin', 'tabRegister', 'authForm',
+  'authUsername', 'authPassword', 'authInvite', 'authSignupCode', 'btnAuthSubmit', 'authMsg',
   'viewPair', 'pairForm', 'pairCode', 'ctlName', 'btnPair', 'pairMsg', 'btnPairBack',
   'viewHosts', 'hostsSub', 'btnRefresh', 'lastClosedNote', 'hostList', 'hostsEmpty', 'btnPairNew', 'btnAddHost',
   'viewSession', 'btnBack', 'sessHostName', 'sessState', 'btnEndSession',
@@ -144,6 +151,14 @@ let pendingModeTimer = null;
 let wakeLock = null;
 let pairBusy = false;
 let pairOverride = false; // "add host" while already paired
+let accountToken = '';
+let accountUsername = '';
+let accountReady = false; // boot: stored account session resolved (or absent)
+let accountChecking = false; // boot: GET /auth/me validation in flight
+let authTab = 'login'; // login | register
+let authBusy = false;
+let authNotice = null; // {kind, text}
+let loggingOut = false;
 let sheetOpen = false;
 let sheetNotice = null; // {kind, text}
 let sheetStatsTimer = null;
@@ -276,8 +291,10 @@ function dispatch(ev) {
 function render() {
   planRef = selectInputPlan(state);
   const phase = state.phase;
-  const view = pairOverride && state.token && phase === 'hosts' ? 'pair' : phase === 'pairing' ? 'pair' : phase === 'hosts' ? 'hosts' : 'session';
+  const needAuth = !accountReady || !accountToken;
+  const view = needAuth ? 'auth' : pairOverride && state.token && phase === 'hosts' ? 'pair' : phase === 'pairing' ? 'pair' : phase === 'hosts' ? 'hosts' : 'session';
   document.body.dataset.view = view;
+  ui.viewAuth.hidden = view !== 'auth';
   ui.viewPair.hidden = view !== 'pair';
   ui.viewHosts.hidden = view !== 'hosts';
   ui.viewSession.hidden = view !== 'session';
@@ -286,10 +303,43 @@ function render() {
   ui.connDot.dataset.state = conn;
   ui.connText.textContent = selectLinkLabel(state);
 
+  renderAuth();
   renderPair();
   renderHosts();
   renderSession();
   renderSheet();
+}
+
+function renderAuth() {
+  if (!ui.viewAuth) return;
+  const register = authTab === 'register';
+  const busy = authBusy || accountChecking;
+  ui.tabLogin.classList.toggle('active', !register);
+  ui.tabLogin.setAttribute('aria-selected', !register ? 'true' : 'false');
+  ui.tabRegister.classList.toggle('active', register);
+  ui.tabRegister.setAttribute('aria-selected', register ? 'true' : 'false');
+  ui.authTitle.textContent = register ? '注册中继账号' : '登录中继账号';
+  ui.btnAuthSubmit.textContent = authBusy ? (register ? '注册中…' : '登录中…') : register ? '注册' : '登录';
+  ui.btnAuthSubmit.disabled = busy;
+  ui.authUsername.disabled = busy;
+  ui.authPassword.disabled = busy;
+  ui.authSignupCode.disabled = busy;
+  ui.authInvite.hidden = !register;
+  ui.authPassword.autocomplete = register ? 'new-password' : 'current-password';
+  let kind = 'info';
+  let text = '';
+  if (authNotice) {
+    kind = authNotice.kind || 'info';
+    text = authNotice.text || '';
+  } else if (accountChecking) {
+    text = '正在验证登录状态…';
+  }
+  ui.authMsg.textContent = text;
+  ui.authMsg.dataset.kind = kind;
+  const showAccount = !!(accountToken && accountUsername);
+  ui.accountBox.hidden = !showAccount;
+  ui.accountName.textContent = showAccount ? accountUsername : '';
+  ui.btnLogout.disabled = loggingOut;
 }
 
 function renderPair() {
@@ -570,6 +620,180 @@ async function renderCapabilities() {
 }
 
 // ---------------------------------------------------------------------------
+// Relay account session (login / register / logout)
+// ---------------------------------------------------------------------------
+
+function setAuthNotice(kind, text) {
+  authNotice = text ? { kind: kind || 'info', text } : null;
+  renderAuth();
+}
+
+function setAuthTab(next) {
+  if (authBusy || accountChecking) return;
+  authTab = next === 'register' ? 'register' : 'login';
+  authNotice = null;
+  renderAuth();
+  if (ui.authUsername && document.body.dataset.view === 'auth') ui.authUsername.focus();
+}
+
+function accountErrorText(err) {
+  if (err instanceof ApiError) return err.detail || err.message;
+  return err && err.message ? err.message : String(err);
+}
+
+function isAccountAuthError(err) {
+  return err instanceof ApiError && err.status === 401 && (err.code === 'AUTH_REQUIRED' || err.code === 'AUTH_FAILED');
+}
+
+function clearAccountStorage() {
+  accountToken = '';
+  accountUsername = '';
+  lsDel(LS.accountToken);
+  lsDel(LS.accountUsername);
+}
+
+function applyAccountSession(res, fallbackUsername = '') {
+  accountToken = res.user_token;
+  accountUsername = typeof res.username === 'string' && res.username ? res.username : fallbackUsername;
+  lsSet(LS.accountToken, accountToken);
+  lsSet(LS.accountUsername, accountUsername);
+  accountReady = true;
+  accountChecking = false;
+  authBusy = false;
+  authNotice = null;
+}
+
+async function onAuthSubmit(ev) {
+  ev.preventDefault();
+  if (authBusy || accountChecking) return;
+  const username = ui.authUsername.value.trim();
+  const password = ui.authPassword.value;
+  if (!username) {
+    setAuthNotice('error', '请输入用户名');
+    ui.authUsername.focus();
+    return;
+  }
+  if (!password) {
+    setAuthNotice('error', '请输入密码');
+    ui.authPassword.focus();
+    return;
+  }
+  const register = authTab === 'register';
+  const signupCode = ui.authSignupCode.value.trim();
+  authBusy = true;
+  authNotice = { kind: 'info', text: register ? '正在注册…' : '正在登录…' };
+  renderAuth();
+  try {
+    const res = register ? await api.register(username, password, signupCode) : await api.login(username, password);
+    applyAccountSession(res, username);
+    ui.authPassword.value = '';
+    ui.authSignupCode.value = '';
+    ui.authInvite.open = false;
+    log(`${register ? '注册并登录' : '登录'}成功：${accountUsername}`);
+    showToast(register ? '注册成功，已登录' : '登录成功', 'info', 1800);
+    render();
+    if (state.token) {
+      startSocket();
+      refreshHosts();
+    }
+  } catch (err) {
+    authBusy = false;
+    const msg = accountErrorText(err);
+    authNotice = { kind: 'error', text: msg };
+    log(`${register ? '注册' : '登录'}失败：${msg}`);
+    renderAuth();
+  }
+}
+
+function handleAccountAuthLost(text) {
+  clearAccountStorage();
+  accountReady = true;
+  accountChecking = false;
+  authBusy = false;
+  authTab = 'login';
+  setPairMsg('', '');
+  authNotice = { kind: 'error', text: text || '登录已失效，请重新登录' };
+  render();
+  log('账号登录已失效：' + (text || '请重新登录'));
+}
+
+async function resolveAccountAtBoot() {
+  const storedToken = lsGet(LS.accountToken) || '';
+  const storedUsername = lsGet(LS.accountUsername) || '';
+  if (!storedToken) {
+    accountReady = true;
+    return;
+  }
+  accountChecking = true;
+  try {
+    const me = await api.me(storedToken);
+    accountToken = storedToken;
+    accountUsername = typeof me.username === 'string' && me.username ? me.username : storedUsername;
+    if (accountUsername && accountUsername !== storedUsername) lsSet(LS.accountUsername, accountUsername);
+    accountReady = true;
+  } catch (err) {
+    if (isAccountAuthError(err)) {
+      clearAccountStorage();
+      accountReady = true;
+      authTab = 'login';
+      authNotice = { kind: 'error', text: '登录已失效，请重新登录' };
+      log('存储的账号登录已失效，请重新登录');
+    } else {
+      // Relay unreachable: keep the stored session so the app still opens;
+      // the claim / API calls will surface the network error if it persists.
+      accountToken = storedToken;
+      accountUsername = storedUsername;
+      accountReady = true;
+      log('无法验证账号登录状态（' + accountErrorText(err) + '），继续使用本机保存的凭据');
+    }
+  } finally {
+    accountChecking = false;
+  }
+}
+
+async function onLogout() {
+  if (loggingOut) return;
+  loggingOut = true;
+  ui.btnLogout.disabled = true;
+  const token = accountToken;
+  if (state.phase === 'streaming' && state.sessionId && ws && ws.ready) {
+    try {
+      ws.send(sessionCloseEnvelope(state.sessionId, 'user_closed', `c${++msgSeq}`));
+    } catch {
+      /* best effort */
+    }
+  }
+  reconnect.cancel();
+  stopPing();
+  if (ws) {
+    ws.destroy();
+    ws = null;
+  }
+  stopSessionLocal();
+  dispatch({ type: 'suspend' });
+  dispatch({ type: 'session.cancel' });
+  closeSheet();
+  clearAccountStorage();
+  accountReady = true;
+  accountChecking = false;
+  authBusy = false;
+  authTab = 'login';
+  authNotice = null;
+  ui.authPassword.value = '';
+  ui.authSignupCode.value = '';
+  loggingOut = false;
+  log('已退出登录');
+  render();
+  if (token) {
+    try {
+      await api.logout(token);
+    } catch {
+      /* network errors are ignored: local credentials are already cleared */
+    }
+  }
+}
+
+// ---------------------------------------------------------------------------
 // Pairing & hosts
 // ---------------------------------------------------------------------------
 
@@ -609,7 +833,7 @@ async function onPairSubmit(ev) {
   ui.btnPair.disabled = true;
   setPairMsg('info', '正在配对…');
   try {
-    const res = await api.claim(code, { name, platform });
+    const res = await api.claim(code, { name, platform }, accountToken);
     lsSet(LS.token, res.controller_token);
     postNative({ op: 'token.set', value: res.controller_token });
     lsSet(LS.id, res.controller_id);
@@ -628,6 +852,10 @@ async function onPairSubmit(ev) {
   } catch (err) {
     pairBusy = false;
     ui.btnPair.disabled = false;
+    if (isAccountAuthError(err)) {
+      handleAccountAuthLost('登录已失效，请重新登录');
+      return;
+    }
     const msg = err instanceof ApiError ? err.message : '配对失败：' + (err && err.message ? err.message : String(err));
     setPairMsg('error', msg);
     log('配对失败：' + msg);
@@ -1958,8 +2186,10 @@ function onApplyRelay() {
     ws.destroy();
     ws = null;
   }
-  if (state.token) startSocket();
-  refreshHosts();
+  if (state.token && accountToken) {
+    startSocket();
+    refreshHosts();
+  }
   setSheetNotice('info', '已保存中继地址并重新连接：' + relayBase + '（页面需与中继同源，或中继允许当前来源）');
   log('中继地址已更新：' + relayBase);
 }
@@ -1975,8 +2205,10 @@ function onResetRelay() {
     ws.destroy();
     ws = null;
   }
-  if (state.token) startSocket();
-  refreshHosts();
+  if (state.token && accountToken) {
+    startSocket();
+    refreshHosts();
+  }
   setSheetNotice('info', '已恢复同源中继地址：' + relayBase);
   log('中继地址已恢复同源：' + relayBase);
 }
@@ -2086,7 +2318,7 @@ function registerSw() {
 
 function onVisibility() {
   if (document.visibilityState !== 'visible') return;
-  if (!state.token) return;
+  if (!state.token || !accountToken) return;
   if (!ws) {
     reconnect.cancel();
     startSocket();
@@ -2124,6 +2356,12 @@ function onPageHide() {
 // ---------------------------------------------------------------------------
 
 function bindUI() {
+  // Account (relay login / register / logout)
+  ui.authForm.addEventListener('submit', onAuthSubmit);
+  ui.tabLogin.addEventListener('click', () => setAuthTab('login'));
+  ui.tabRegister.addEventListener('click', () => setAuthTab('register'));
+  ui.btnLogout.addEventListener('click', onLogout);
+
   // Pairing
   ui.pairForm.addEventListener('submit', onPairSubmit);
   ui.pairCode.addEventListener('input', () => {
@@ -2300,6 +2538,8 @@ async function boot() {
     relayBase = resolved.base;
   }
   api = createApi(relayBase);
+  accountReady = false;
+  accountChecking = !!lsGet(LS.accountToken);
 
   const token = lsGet(LS.token) || '';
   const id = lsGet(LS.id) || '';
@@ -2327,7 +2567,11 @@ async function boot() {
   registerSw();
   postNative({ op: 'ready', platform: state.platform, version: CLIENT_VERSION });
 
-  if (state.token) {
+  await resolveAccountAtBoot();
+  render();
+  if (accountToken) log(`中继账号：${accountUsername}`);
+
+  if (state.token && accountToken) {
     startSocket();
     refreshHosts();
   }

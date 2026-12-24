@@ -13,6 +13,10 @@ export const REST = Object.freeze({
   healthz: '/healthz',
   claim: '/api/v1/pairing/claim',
   controllerPairings: '/api/v1/controller/pairings',
+  register: '/api/v1/auth/register',
+  login: '/api/v1/auth/login',
+  me: '/api/v1/auth/me',
+  logout: '/api/v1/auth/logout',
 });
 
 /** DELETE target for one pairing (device_id is opaque; path-escaped). */

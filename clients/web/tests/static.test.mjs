@@ -114,10 +114,12 @@ test('static: service worker caches only the same-origin static shell and never 
   assert.ok(!/cache\.put|caches\.open|addAll/.test(stripComments(fetchPart)), 'fetch handler must not write to cache');
 });
 
-test('static: localStorage keys are limited to token, relay URL and UI prefs', () => {
+test('static: localStorage keys are limited to account session, controller token, relay URL and UI prefs', () => {
   const app = read('app.js');
-  const keys = [...app.matchAll(/(?:token|id|platform|name|relay|preset|mode):\s*'(rd\.[\w.]+)'/g)].map((m) => m[1]);
+  const keys = [...app.matchAll(/(?:accountToken|accountUsername|token|id|platform|name|relay|preset|mode):\s*'(rd\.[\w.]+)'/g)].map((m) => m[1]);
   assert.deepEqual(new Set(keys), new Set([
+    'rd.account.token',
+    'rd.account.username',
     'rd.controller.token',
     'rd.controller.id',
     'rd.controller.platform',
@@ -127,6 +129,7 @@ test('static: localStorage keys are limited to token, relay URL and UI prefs', (
     'rd.ui.mode',
   ]));
   assert.ok(keys.includes('rd.controller.token'));
+  assert.ok(keys.includes('rd.account.token'));
   for (const k of keys) {
     assert.ok(!/code|frame|session|password/i.test(k), `forbidden storage key ${k}`);
   }

@@ -2,7 +2,7 @@
 // Never caches /api/, /ws, /healthz, non-GET requests, cross-origin requests,
 // or anything carrying screen frames. Frames live in memory only.
 
-const CACHE = 'rd-shell-v1';
+const CACHE = 'rd-shell-v2';
 
 // Static shell files only (same-origin, relative to the SW scope).
 const SHELL = [
