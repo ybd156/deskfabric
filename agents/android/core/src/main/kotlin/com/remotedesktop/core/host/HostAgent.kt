@@ -199,6 +199,9 @@ class HostAgent(
             if (b != null) {
                 try {
                     b.start(streamSpec)
+                    // The active backend may have changed (root → nonroot fallback, mode.set):
+                    // its capture.max_fps cap differs, so reschedule the loop at the new cadence.
+                    restartCaptureLoopLocked()
                 } catch (e: BackendError) {
                     outcome = backend.onBackendError(e)
                     outcome?.let { applyOutcomeLocked(it, effects) }

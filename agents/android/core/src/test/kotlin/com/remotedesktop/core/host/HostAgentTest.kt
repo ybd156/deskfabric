@@ -1355,7 +1355,7 @@ class HostAgentTest {
 
         // re-encode returns nothing usable → the 7-byte frame is dropped, one retry per frame at quality 45
         h.nonRoot.reencodeResult = null
-        h.sched.advance(1_000)
+        h.sched.advance(1_016)
         assertEquals(0, h.transport.sentBinary.size)
         assertTrue(h.nonRoot.reencodeCalls.isNotEmpty())
         assertTrue(h.nonRoot.reencodeCalls.all { it == (45 to JPEG.size) })
@@ -1379,7 +1379,8 @@ class HostAgentTest {
         h.send(inviteEnvelope())
         h.send(openedEnvelope())
         // balanced: 12000 kbps @ 60 fps → 25000 bytes per frame; the 7-byte fake frame is never trimmed
-        h.sched.advance(1_000)
+        // 1 016 ms: one tick past the 1 s stream.state push interval (ticks land at 16 ms cadence)
+        h.sched.advance(1_016)
         assertTrue(h.nonRoot.reencodeCalls.isEmpty())
         assertTrue(h.transport.sentBinary.size >= 60)
         val ss = h.transport.lastOf(MessageType.STREAM_STATE)

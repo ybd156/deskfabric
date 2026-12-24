@@ -68,17 +68,19 @@ data class StreamSpec(
             quality: Long?,
             maxBitrateKbps: Long? = null,
         ): StreamSpec {
-            val base = (preset ?: Preset.BALANCED).spec
+            // No preset → the balanced preset is the base (and keeps its name when untouched).
+            val effective = preset ?: Preset.BALANCED
+            val base = effective.spec
             val (f, le, q) = clamp(
                 fps ?: base.fps.toLong(),
                 longEdge ?: base.longEdge.toLong(),
                 quality ?: base.quality.toLong(),
             )
             val b = clampBitrate(maxBitrateKbps ?: base.maxBitrateKbps.toLong())
-            val presetName = if (preset != null && preset.spec.fps == f && preset.spec.longEdge == le &&
-                preset.spec.quality == q && preset.spec.maxBitrateKbps == b
+            val presetName = if (effective.spec.fps == f && effective.spec.longEdge == le &&
+                effective.spec.quality == q && effective.spec.maxBitrateKbps == b
             ) {
-                preset.wire
+                effective.wire
             } else {
                 "custom"
             }
