@@ -2789,3 +2789,1078 @@ async fn stream_state_and_configure_keep_bitrate_fields() {
     assert_eq!(st["payload"]["max_bitrate_kbps"], 25_000);
     assert_eq!(st["payload"]["fps"], 60);
 }
+
+// ---------------------------------------------------------------------------
+// Accounts v1.7: roles, controller/session, account devices, admin, WS trust
+// ---------------------------------------------------------------------------
+
+async fn account_register_with_ip(
+    s: &TestServer,
+    username: &str,
+    password: &str,
+    ip: &str,
+) -> HttpResp {
+    http(
+        s.addr,
+        "POST",
+        "/api/v1/auth/register",
+        &[("x-forwarded-for", ip)],
+        Some(&json!({"username": username, "password": password})),
+    )
+    .await
+}
+
+async fn register_as(
+    s: &TestServer,
+    auth: &str,
+    name: &str,
+    platform: &str,
+    ip: &str,
+) -> (String, String) {
+    let r = http(
+        s.addr,
+        "POST",
+        "/api/v1/devices/register",
+        &[("authorization", auth), ("x-forwarded-for", ip)],
+        Some(&json!({"name": name, "platform": platform, "client_version": "0.2.0"})),
+    )
+    .await;
+    assert_eq!(r.status, 201, "register_as failed: {}", r.body);
+    let j = r.json();
+    (
+        j["device_id"].as_str().unwrap().to_string(),
+        j["device_token"].as_str().unwrap().to_string(),
+    )
+}
+
+async fn controller_session_req(
+    s: &TestServer,
+    auth: &str,
+    body: Value,
+    ip: &str,
+) -> HttpResp {
+    http(
+        s.addr,
+        "POST",
+        "/api/v1/controller/session",
+        &[("authorization", auth), ("x-forwarded-for", ip)],
+        Some(&body),
+    )
+    .await
+}
+
+async fn create_controller_session(
+    s: &TestServer,
+    auth: &str,
+    name: &str,
+    platform: &str,
+    ip: &str,
+) -> (String, String) {
+    let r = controller_session_req(
+        s,
+        auth,
+        json!({"name": name, "platform": platform}),
+        ip,
+    )
+    .await;
+    assert_eq!(r.status, 201, "controller/session failed: {}", r.body);
+    let j = r.json();
+    (
+        j["controller_id"].as_str().unwrap().to_string(),
+        j["controller_token"].as_str().unwrap().to_string(),
+    )
+}
+
+#[tokio::test]
+async fn first_user_is_admin_and_controller_session_reuses_same_name_platform() {
+    let s = TestServer::start(account_cfg()).await;
+
+    let r = account_register(&s, "alice_01", "correct-horse-9").await;
+    assert_eq!(r.status, 201, "{}", r.body);
+    let j = r.json();
+    assert_eq!(j["role"], "admin", "first user becomes admin: {}", r.body);
+    let alice_id = j["user_id"].as_str().unwrap().to_string();
+    let alice_token = j["user_token"].as_str().unwrap().to_string();
+    let alice_auth = format!("Bearer {alice_token}");
+
+    let me = http(
+        s.addr,
+        "GET",
+        "/api/v1/auth/me",
+        &[("authorization", &alice_auth)],
+        None,
+    )
+    .await;
+    assert_eq!(me.status, 200, "{}", me.body);
+    assert_eq!(me.json()["role"], "admin");
+    assert_eq!(me.json()["user_id"], alice_id);
+    assert_eq!(me.json()["username"], "alice_01");
+
+    let r = account_register(&s, "bob_02", "correct-horse-9").await;
+    assert_eq!(r.status, 201, "{}", r.body);
+    let j = r.json();
+    assert_eq!(j["role"], "user", "subsequent users are plain users");
+    let bob_token = j["user_token"].as_str().unwrap().to_string();
+    let bob_auth = format!("Bearer {bob_token}");
+    let login = account_login(&s, "bob_02", "correct-horse-9").await;
+    assert_eq!(login.status, 200, "{}", login.body);
+    assert_eq!(login.json()["role"], "user");
+    let me = http(
+        s.addr,
+        "GET",
+        "/api/v1/auth/me",
+        &[("authorization", &bob_auth)],
+        None,
+    )
+    .await;
+    assert_eq!(me.status, 200, "{}", me.body);
+    assert_eq!(me.json()["role"], "user");
+
+    // Default platform + name → fresh controller with a generated ctl_ id.
+    let c1 = controller_session_req(&s, &bob_auth, json!({"platform": "web"}), "10.30.0.1").await;
+    assert_eq!(c1.status, 201, "{}", c1.body);
+    let c1j = c1.json();
+    assert_eq!(c1j["proto"], 1);
+    let ctrl_id = c1j["controller_id"].as_str().unwrap().to_string();
+    let tok1 = c1j["controller_token"].as_str().unwrap().to_string();
+    assert!(tok1.starts_with("rdt_"), "{tok1}");
+
+    // Same name + platform without a controller_id creates a separate row:
+    // controller identity is the generated id, never the display name.
+    let c2 = controller_session_req(
+        &s,
+        &bob_auth,
+        json!({"name": "Controller", "platform": "web"}),
+        "10.30.0.2",
+    )
+    .await;
+    assert_eq!(c2.status, 201, "{}", c2.body);
+    let c2j = c2.json();
+    let ctrl2_id = c2j["controller_id"].as_str().unwrap().to_string();
+    assert_ne!(
+        ctrl2_id, ctrl_id,
+        "same name+platform without controller_id must not merge rows"
+    );
+    let tok2 = c2j["controller_token"].as_str().unwrap().to_string();
+    assert!(tok2.starts_with("rdt_"), "{tok2}");
+    assert_ne!(tok2, tok1);
+
+    // Presenting the generated controller_id rotates *that* controller's token
+    // (the client may also have renamed its display name in the meantime).
+    let c2b = controller_session_req(
+        &s,
+        &bob_auth,
+        json!({"name": "Bob Web Renamed", "platform": "web", "controller_id": ctrl_id}),
+        "10.30.0.2",
+    )
+    .await;
+    assert_eq!(c2b.status, 201, "{}", c2b.body);
+    let c2bj = c2b.json();
+    assert_eq!(c2bj["controller_id"], ctrl_id, "controller_id selects the row");
+    let tok1b = c2bj["controller_token"].as_str().unwrap().to_string();
+    assert_ne!(tok1b, tok1, "token is rotated");
+    assert_ne!(tok1b, tok2, "other controllers keep their tokens");
+
+    // Old token no longer authenticates; new one does.
+    let old_auth = format!("Bearer {tok1}");
+    let old = http(
+        s.addr,
+        "GET",
+        "/api/v1/controller/pairings",
+        &[("authorization", &old_auth)],
+        None,
+    )
+    .await;
+    assert_eq!(old.status, 401, "{}", old.body);
+    let new_auth = format!("Bearer {tok1b}");
+    let new = http(
+        s.addr,
+        "GET",
+        "/api/v1/controller/pairings",
+        &[("authorization", &new_auth)],
+        None,
+    )
+    .await;
+    assert_eq!(new.status, 200, "{}", new.body);
+    assert_eq!(new.json()["hosts"].as_array().unwrap().len(), 0);
+    // The second controller's token was not affected by rotating the first.
+    let second_auth = format!("Bearer {tok2}");
+    let second = http(
+        s.addr,
+        "GET",
+        "/api/v1/controller/pairings",
+        &[("authorization", &second_auth)],
+        None,
+    )
+    .await;
+    assert_eq!(second.status, 200, "{}", second.body);
+
+    // A controller_id owned by another account cannot be rotated: the relay
+    // ignores it and creates a fresh controller for the caller.
+    let c_alice = controller_session_req(
+        &s,
+        &alice_auth,
+        json!({"name": "Controller", "platform": "web", "controller_id": ctrl_id}),
+        "10.30.0.2",
+    )
+    .await;
+    assert_eq!(c_alice.status, 201, "{}", c_alice.body);
+    assert_ne!(
+        c_alice.json()["controller_id"],
+        ctrl_id,
+        "foreign controller_id must not rotate another account's controller"
+    );
+    // Bob's rotated token still works after Alice's attempt.
+    let new = http(
+        s.addr,
+        "GET",
+        "/api/v1/controller/pairings",
+        &[("authorization", &new_auth)],
+        None,
+    )
+    .await;
+    assert_eq!(new.status, 200, "{}", new.body);
+
+    // Different name creates a new controller row.
+    let c3 = controller_session_req(
+        &s,
+        &bob_auth,
+        json!({"name": "Bob Phone", "platform": "web"}),
+        "10.30.0.3",
+    )
+    .await;
+    assert_eq!(c3.status, 201, "{}", c3.body);
+    assert_ne!(c3.json()["controller_id"], ctrl_id);
+    assert_ne!(c3.json()["controller_id"], ctrl2_id);
+
+    // Validation and auth.
+    for bad in [
+        json!({"platform": "linux"}),
+        json!({"platform": "web", "name": ""}),
+        json!({"platform": "web", "name": "x".repeat(65)}),
+        json!({"platform": "web", "controller_id": 7}),
+        json!({"platform": "web", "controller_id": "not-a-ctl-id"}),
+    ] {
+        let r = controller_session_req(&s, &bob_auth, bad.clone(), "10.30.0.4").await;
+        assert_eq!(r.status, 400, "body {bad}: {}", r.body);
+        assert_eq!(r.json()["error"]["code"], "INVALID_REQUEST");
+    }
+    let r = controller_session_req(&s, &bob_auth, json!({}), "10.30.0.5").await;
+    assert_eq!(r.status, 400, "{}", r.body);
+    let no_auth = http(
+        s.addr,
+        "POST",
+        "/api/v1/controller/session",
+        &[("x-forwarded-for", "10.30.0.6")],
+        Some(&json!({"platform": "web"})),
+    )
+    .await;
+    assert_eq!(no_auth.status, 401, "{}", no_auth.body);
+    assert_eq!(no_auth.json()["error"]["code"], "AUTH_REQUIRED");
+    // Device tokens are not account sessions.
+    let r = register_as(&s, &bob_auth, "Bob PC", "windows", "10.30.0.6").await;
+    let dev_auth = format!("Bearer {}", r.1);
+    let r = controller_session_req(&s, &dev_auth, json!({"platform": "web"}), "10.30.0.7").await;
+    assert_eq!(r.status, 401, "{}", r.body);
+    assert_eq!(r.json()["error"]["code"], "AUTH_FAILED");
+
+    assert_eq!(s.audit("controller_session").len(), 5);
+}
+
+#[tokio::test]
+async fn admin_username_env_promotes_matching_account() {
+    let cfg = Config {
+        require_account: true,
+        admin_username: Some("boss".to_string()),
+        ..Config::for_tests()
+    };
+    let s = TestServer::start(cfg).await;
+    let r = account_register_with_ip(&s, "alice_01", "correct-horse-9", "10.31.0.1").await;
+    assert_eq!(r.json()["role"], "admin", "first user is admin");
+    let r = account_register_with_ip(&s, "carol_03", "correct-horse-9", "10.31.0.2").await;
+    assert_eq!(r.json()["role"], "user");
+    let r = account_register_with_ip(&s, " BOSS ", "correct-horse-9", "10.31.0.3").await;
+    assert_eq!(r.status, 201, "{}", r.body);
+    assert_eq!(r.json()["role"], "admin", "RELAY_ADMIN_USERNAME elevates");
+    assert_eq!(r.json()["username"], "boss");
+}
+
+#[tokio::test]
+async fn controller_pairings_merge_account_hosts_and_dedupe_with_source() {
+    let s = TestServer::start(account_cfg()).await;
+    let (_, alice_tok) = new_account(&s, "alice_01").await;
+    let (_, bob_tok) = new_account(&s, "bob_02").await;
+    let alice_auth = format!("Bearer {alice_tok}");
+    let bob_auth = format!("Bearer {bob_tok}");
+
+    let (h1_id, h1_tok) = register_as(&s, &alice_auth, "Alpha PC", "windows", "10.32.0.1").await;
+    let (h2_id, h2_tok) = register_as(&s, &alice_auth, "Zeta PC", "windows", "10.32.0.2").await;
+    let (h3_id, _) = register_as(&s, &bob_auth, "Bob PC", "windows", "10.32.0.3").await;
+
+    // Explicitly pair the controller claimed with Alice's account to h1.
+    let h1_auth = format!("Bearer {h1_tok}");
+    let r = http(
+        s.addr,
+        "POST",
+        "/api/v1/pairing/codes",
+        &[("authorization", &h1_auth), ("x-forwarded-for", "10.32.0.4")],
+        None,
+    )
+    .await;
+    let code = r.json()["code"].as_str().unwrap().to_string();
+    let r = http(
+        s.addr,
+        "POST",
+        "/api/v1/pairing/claim",
+        &[("authorization", &alice_auth), ("x-forwarded-for", "10.32.0.5")],
+        Some(&json!({"code": code, "controller": {"name": "Alice Web", "platform": "web"}})),
+    )
+    .await;
+    assert_eq!(r.status, 200, "{}", r.body);
+    let j = r.json();
+    let pair_ctrl_id = j["controller_id"].as_str().unwrap().to_string();
+    let pair_ctrl_tok = j["controller_token"].as_str().unwrap().to_string();
+    let pair_ctrl_auth = format!("Bearer {pair_ctrl_tok}");
+
+    // h1 must come from the explicit pairing (not duplicated by account merge).
+    let r = http(
+        s.addr,
+        "GET",
+        "/api/v1/controller/pairings",
+        &[("authorization", &pair_ctrl_auth)],
+        None,
+    )
+    .await;
+    assert_eq!(r.status, 200, "{}", r.body);
+    let hosts = r.json()["hosts"].clone();
+    let hosts = hosts.as_array().unwrap();
+    assert_eq!(hosts.len(), 2, "deduped: {hosts:?}");
+    assert_eq!(hosts[0]["device_id"], h1_id);
+    assert_eq!(hosts[0]["name"], "Alpha PC");
+    assert_eq!(hosts[0]["platform"], "windows");
+    assert_eq!(hosts[0]["source"], "pairing");
+    assert!(hosts[0]["paired_at"].as_u64().is_some(), "paired_at is a number");
+    assert_eq!(hosts[0]["online"], false);
+    assert_eq!(hosts[1]["device_id"], h2_id);
+    assert_eq!(hosts[1]["name"], "Zeta PC");
+    assert_eq!(hosts[1]["source"], "account");
+    assert!(hosts[1]["paired_at"].is_null(), "account hosts have null paired_at");
+    assert!(!hosts.iter().any(|h| h["device_id"] == h3_id.as_str()));
+
+    // Bring h2 online: online hosts sort first regardless of name.
+    {
+        let mut ws = Ws::connect(s.addr, &[]).await.unwrap();
+        ws.send_json(&hello_host(&h2_id, &h2_tok, "windows", "Zeta PC"))
+            .await;
+        let ok = ws.expect("hello.ok").await;
+        assert_eq!(ok["payload"]["role"], "host");
+        let r = http(
+            s.addr,
+            "GET",
+            "/api/v1/controller/pairings",
+            &[("authorization", &pair_ctrl_auth)],
+            None,
+        )
+        .await;
+        let j = r.json();
+        let hosts = j["hosts"].as_array().unwrap();
+        assert_eq!(hosts[0]["device_id"], h2_id);
+        assert_eq!(hosts[0]["online"], true);
+        assert_eq!(hosts[0]["source"], "account");
+        assert_eq!(hosts[1]["device_id"], h1_id);
+        assert_eq!(hosts[1]["online"], false);
+    }
+
+    // A controller created via controller/session sees all of Alice's active hosts
+    // with source=account and paired_at=null.
+    let (sess_ctrl_id, sess_ctrl_tok) =
+        create_controller_session(&s, &alice_auth, "Alice Desktop", "windows", "10.32.0.6").await;
+    assert_ne!(sess_ctrl_id, pair_ctrl_id);
+    let sess_auth = format!("Bearer {sess_ctrl_tok}");
+    let r = http(
+        s.addr,
+        "GET",
+        "/api/v1/controller/pairings",
+        &[("authorization", &sess_auth)],
+        None,
+    )
+    .await;
+    assert_eq!(r.status, 200, "{}", r.body);
+    let j = r.json();
+    let hosts = j["hosts"].as_array().unwrap();
+    assert_eq!(hosts.len(), 2);
+    for h in hosts {
+        assert_eq!(h["source"], "account");
+        assert!(h["paired_at"].is_null());
+    }
+    assert!(!hosts.iter().any(|h| h["device_id"] == h3_id.as_str()));
+}
+
+#[tokio::test]
+async fn account_devices_list_and_delete_revokes_token_and_pairings() {
+    let s = TestServer::start(account_cfg()).await;
+    let (_, alice_tok) = new_account(&s, "alice_01").await;
+    let (_, bob_tok) = new_account(&s, "bob_02").await;
+    let alice_auth = format!("Bearer {alice_tok}");
+    let bob_auth = format!("Bearer {bob_tok}");
+
+    let (h1_id, h1_tok) = register_as(&s, &alice_auth, "Alpha PC", "windows", "10.33.0.1").await;
+    let (h2_id, _) = register_as(&s, &alice_auth, "Zeta PC", "windows", "10.33.0.2").await;
+    let (h3_id, _) = register_as(&s, &bob_auth, "Bob PC", "windows", "10.33.0.3").await;
+
+    // Pair h1 with a controller (claimed by Alice) and open a WS session.
+    let h1_auth = format!("Bearer {h1_tok}");
+    let r = http(
+        s.addr,
+        "POST",
+        "/api/v1/pairing/codes",
+        &[("authorization", &h1_auth), ("x-forwarded-for", "10.33.0.4")],
+        None,
+    )
+    .await;
+    let code = r.json()["code"].as_str().unwrap().to_string();
+    let r = http(
+        s.addr,
+        "POST",
+        "/api/v1/pairing/claim",
+        &[("authorization", &alice_auth), ("x-forwarded-for", "10.33.0.5")],
+        Some(&json!({"code": code, "controller": {"name": "Test Controller", "platform": "web"}})),
+    )
+    .await;
+    assert_eq!(r.status, 200, "{}", r.body);
+    let j = r.json();
+    let p = Paired {
+        host_id: h1_id.clone(),
+        host_token: h1_tok.clone(),
+        ctrl_id: j["controller_id"].as_str().unwrap().to_string(),
+        ctrl_token: j["controller_token"].as_str().unwrap().to_string(),
+    };
+    let ctrl_auth = format!("Bearer {}", p.ctrl_token);
+    let mut host_ws = ws_host(&s, &p).await;
+    let mut ctrl_ws = ws_ctrl(&s, &p).await;
+    let _sid = open_session(&s, &p, &mut host_ws, &mut ctrl_ws).await;
+
+    // List devices for Alice: online first, fields present, paired count for h1.
+    let r = http(
+        s.addr,
+        "GET",
+        "/api/v1/account/devices",
+        &[("authorization", &alice_auth)],
+        None,
+    )
+    .await;
+    assert_eq!(r.status, 200, "{}", r.body);
+    let j = r.json();
+    let devices = j["devices"].as_array().unwrap();
+    assert_eq!(devices.len(), 2, "only Alice's active devices: {devices:?}");
+    assert_eq!(devices[0]["device_id"], h1_id, "online device first");
+    assert_eq!(devices[0]["online"], true);
+    assert_eq!(devices[0]["name"], "Alpha PC");
+    assert_eq!(devices[0]["platform"], "windows");
+    assert_eq!(devices[0]["client_version"], "0.2.0");
+    assert_eq!(devices[0]["paired_controllers"], 1);
+    assert!(
+        devices[0].get("last_seen_at").is_some(),
+        "last_seen_at field is present (nullable)"
+    );
+    assert!(devices[0]["created_at"].as_u64().is_some());
+    assert_eq!(devices[1]["device_id"], h2_id);
+    assert_eq!(devices[1]["online"], false);
+    assert_eq!(devices[1]["paired_controllers"], 0);
+    assert!(!devices.iter().any(|d| d["device_id"] == h3_id.as_str()));
+
+    // Another account's delete → 404 NOT_FOUND (no existence leak).
+    let r = http(
+        s.addr,
+        "DELETE",
+        &format!("/api/v1/account/devices/{h1_id}"),
+        &[("authorization", &bob_auth)],
+        None,
+    )
+    .await;
+    assert_eq!(r.status, 404, "{}", r.body);
+    assert_eq!(r.json()["error"]["code"], "NOT_FOUND");
+    let r = http(
+        s.addr,
+        "DELETE",
+        "/api/v1/account/devices/dev_does_not_exist",
+        &[("authorization", &alice_auth)],
+        None,
+    )
+    .await;
+    assert_eq!(r.status, 404, "{}", r.body);
+
+    // Owner delete → 204.
+    let r = http(
+        s.addr,
+        "DELETE",
+        &format!("/api/v1/account/devices/{h1_id}"),
+        &[("authorization", &alice_auth)],
+        None,
+    )
+    .await;
+    assert_eq!(r.status, 204, "{}", r.body);
+    assert!(r.body.is_empty());
+
+    // Old device token is no longer accepted.
+    let r = http(
+        s.addr,
+        "POST",
+        "/api/v1/pairing/codes",
+        &[("authorization", &h1_auth), ("x-forwarded-for", "10.33.0.6")],
+        None,
+    )
+    .await;
+    assert_eq!(r.status, 401, "{}", r.body);
+    assert_eq!(r.json()["error"]["code"], "AUTH_FAILED");
+
+    // Device list drops h1.
+    let r = http(
+        s.addr,
+        "GET",
+        "/api/v1/account/devices",
+        &[("authorization", &alice_auth)],
+        None,
+    )
+    .await;
+    let j = r.json();
+    let devices = j["devices"].as_array().unwrap();
+    assert_eq!(devices.len(), 1);
+    assert_eq!(devices[0]["device_id"], h2_id);
+
+    // Pairings for the controller drop h1 (pairing deleted; account merge excludes revoked).
+    let r = http(
+        s.addr,
+        "GET",
+        "/api/v1/controller/pairings",
+        &[("authorization", &ctrl_auth)],
+        None,
+    )
+    .await;
+    let j = r.json();
+    let hosts = j["hosts"].as_array().unwrap();
+    assert_eq!(hosts.len(), 1, "{hosts:?}");
+    assert_eq!(hosts[0]["device_id"], h2_id);
+    assert_eq!(hosts[0]["source"], "account");
+
+    // The host's WS connection is kicked with AUTH_FAILED close code.
+    let mut closed = false;
+    for _ in 0..6 {
+        match host_ws.recv(1000).await {
+            Inbound::Closed(Some((code, _))) => {
+                assert_eq!(code, 4002);
+                closed = true;
+                break;
+            }
+            Inbound::Closed(None) | Inbound::Timeout => break,
+            _ => continue,
+        }
+    }
+    assert!(closed, "host WS should be closed with 4002 after device delete");
+
+    assert_eq!(s.audit("account_device_delete").len(), 1);
+}
+
+#[tokio::test]
+async fn ws_session_request_allows_same_account_unpaired_and_denies_others() {
+    let s = TestServer::start(account_cfg()).await;
+    let (_, alice_tok) = new_account(&s, "alice_01").await;
+    let (_, bob_tok) = new_account(&s, "bob_02").await;
+    let alice_auth = format!("Bearer {alice_tok}");
+    let bob_auth = format!("Bearer {bob_tok}");
+
+    let (h_id, h_tok) = register_as(&s, &alice_auth, "Alice PC", "windows", "10.34.0.1").await;
+    let (c_id, c_tok) =
+        create_controller_session(&s, &alice_auth, "Alice Web", "web", "10.34.0.2").await;
+
+    let mut host_ws = Ws::connect(s.addr, &[]).await.unwrap();
+    host_ws
+        .send_json(&hello_host(&h_id, &h_tok, "windows", "Alice PC"))
+        .await;
+    assert_eq!(host_ws.expect("hello.ok").await["payload"]["role"], "host");
+    let mut ctrl_ws = Ws::connect(s.addr, &[]).await.unwrap();
+    ctrl_ws
+        .send_json(&hello_ctrl(&c_id, &c_tok, "web", "Alice Web"))
+        .await;
+    assert_eq!(ctrl_ws.expect("hello.ok").await["payload"]["role"], "controller");
+
+    // Same account, no explicit pairing → session.request is allowed.
+    ctrl_ws
+        .send_json(&json!({
+            "type": "session.request", "id": "sr-1",
+            "payload": {"host_device_id": h_id, "stream": {"preset": "balanced"}}
+        }))
+        .await;
+    let invite = host_ws.expect("session.invite").await;
+    let sid = invite["session_id"].as_str().unwrap().to_string();
+    assert_eq!(invite["payload"]["controller"]["name"], "Alice Web");
+    host_ws.send_json(&accept_msg(&sid, true)).await;
+    let opened_c = ctrl_ws.expect("session.opened").await;
+    let opened_h = host_ws.expect("session.opened").await;
+    assert_eq!(opened_c["session_id"], sid);
+    assert_eq!(opened_h["payload"]["host"]["device_id"], h_id);
+
+    // Different account, no pairing → FORBIDDEN with the original message.
+    let (cb_id, cb_tok) =
+        create_controller_session(&s, &bob_auth, "Bob Web", "web", "10.34.0.3").await;
+    let mut bob_ws = Ws::connect(s.addr, &[]).await.unwrap();
+    bob_ws
+        .send_json(&hello_ctrl(&cb_id, &cb_tok, "web", "Bob Web"))
+        .await;
+    assert_eq!(bob_ws.expect("hello.ok").await["payload"]["role"], "controller");
+    bob_ws
+        .send_json(&json!({
+            "type": "session.request", "id": "sr-2",
+            "payload": {"host_device_id": h_id, "stream": {"preset": "balanced"}}
+        }))
+        .await;
+    let err = bob_ws.expect_error("FORBIDDEN").await;
+    assert_eq!(err["payload"]["message"], "controller is not paired with host");
+}
+
+#[tokio::test]
+async fn disabled_user_sessions_invalidate_and_admin_gating() {
+    let s = TestServer::start(account_cfg()).await;
+    let (alice_id, alice_tok) = new_account(&s, "alice_01").await;
+    let (bob_id, bob_tok) = new_account(&s, "bob_02").await;
+    let (_, carol_tok) = new_account(&s, "carol_03").await;
+    let alice_auth = format!("Bearer {alice_tok}");
+    let bob_auth = format!("Bearer {bob_tok}");
+    let carol_auth = format!("Bearer {carol_tok}");
+
+    // Bob has a second session, a host and a controller.
+    let r = account_login(&s, "bob_02", "correct-horse-9").await;
+    assert_eq!(r.status, 200, "{}", r.body);
+    let bob_tok2 = r.json()["user_token"].as_str().unwrap().to_string();
+    let bob_auth2 = format!("Bearer {bob_tok2}");
+    let (bob_dev, _) = register_as(&s, &bob_auth, "Bob PC", "windows", "10.35.0.1").await;
+    let (_bob_ctrl, _) =
+        create_controller_session(&s, &bob_auth, "Bob Web", "web", "10.35.0.2").await;
+    let (carol_dev, carol_dev_tok) =
+        register_as(&s, &carol_auth, "Carol PC", "windows", "10.35.0.3").await;
+
+    // Non-admin → 403; missing/bad token → 401.
+    let r = http(
+        s.addr,
+        "GET",
+        "/api/v1/admin/overview",
+        &[("authorization", &bob_auth)],
+        None,
+    )
+    .await;
+    assert_eq!(r.status, 403, "{}", r.body);
+    assert_eq!(r.json()["error"]["code"], "FORBIDDEN");
+    assert_eq!(r.json()["error"]["message"], "admin role required");
+    let r = http(s.addr, "GET", "/api/v1/admin/overview", &[], None).await;
+    assert_eq!(r.status, 401, "{}", r.body);
+    assert_eq!(r.json()["error"]["code"], "AUTH_REQUIRED");
+    let r = http(
+        s.addr,
+        "GET",
+        "/api/v1/admin/users",
+        &[("authorization", "Bearer rdu_not_a_session")],
+        None,
+    )
+    .await;
+    assert_eq!(r.status, 401, "{}", r.body);
+
+    // Overview.
+    let r = http(
+        s.addr,
+        "GET",
+        "/api/v1/admin/overview",
+        &[("authorization", &alice_auth)],
+        None,
+    )
+    .await;
+    assert_eq!(r.status, 200, "{}", r.body);
+    let j = r.json();
+    assert_eq!(j["users"], 3, "{j}");
+    assert_eq!(j["devices"], 2, "{j}");
+    assert_eq!(j["online_devices"], 0, "{j}");
+    assert_eq!(j["controllers"], 1, "{j}");
+    assert_eq!(j["active_sessions"], 0, "{j}");
+
+    // Users list.
+    let r = http(
+        s.addr,
+        "GET",
+        "/api/v1/admin/users",
+        &[("authorization", &alice_auth)],
+        None,
+    )
+    .await;
+    assert_eq!(r.status, 200, "{}", r.body);
+    let j = r.json();
+    let users = j["users"].as_array().unwrap();
+    assert_eq!(users.len(), 3);
+    let alice = users.iter().find(|u| u["user_id"] == alice_id.as_str()).unwrap();
+    assert_eq!(alice["username"], "alice_01");
+    assert_eq!(alice["role"], "admin");
+    assert_eq!(alice["disabled"], false);
+    assert_eq!(alice["devices"], 0);
+    assert_eq!(alice["controllers"], 0);
+    assert!(alice["created_at"].as_u64().is_some());
+    let bob = users.iter().find(|u| u["user_id"] == bob_id.as_str()).unwrap();
+    assert_eq!(bob["role"], "user");
+    assert_eq!(bob["devices"], 1);
+    assert_eq!(bob["controllers"], 1);
+
+    // Can't disable/delete self.
+    let r = http(
+        s.addr,
+        "PATCH",
+        &format!("/api/v1/admin/users/{alice_id}"),
+        &[("authorization", &alice_auth)],
+        Some(&json!({"disabled": true})),
+    )
+    .await;
+    assert_eq!(r.status, 400, "{}", r.body);
+    assert_eq!(r.json()["error"]["code"], "INVALID_REQUEST");
+    let r = http(
+        s.addr,
+        "DELETE",
+        &format!("/api/v1/admin/users/{alice_id}"),
+        &[("authorization", &alice_auth)],
+        None,
+    )
+    .await;
+    assert_eq!(r.status, 400, "{}", r.body);
+    assert_eq!(r.json()["error"]["code"], "INVALID_REQUEST");
+
+    // Unknown user → 404.
+    let r = http(
+        s.addr,
+        "PATCH",
+        "/api/v1/admin/users/usr_does_not_exist",
+        &[("authorization", &alice_auth)],
+        Some(&json!({"disabled": true})),
+    )
+    .await;
+    assert_eq!(r.status, 404, "{}", r.body);
+    assert_eq!(r.json()["error"]["code"], "NOT_FOUND");
+    let r = http(
+        s.addr,
+        "DELETE",
+        "/api/v1/admin/users/usr_does_not_exist",
+        &[("authorization", &alice_auth)],
+        None,
+    )
+    .await;
+    assert_eq!(r.status, 404, "{}", r.body);
+
+    // Disable Bob → both existing sessions die, login is refused.
+    let r = http(
+        s.addr,
+        "PATCH",
+        &format!("/api/v1/admin/users/{bob_id}"),
+        &[("authorization", &alice_auth)],
+        Some(&json!({"disabled": true})),
+    )
+    .await;
+    assert_eq!(r.status, 200, "{}", r.body);
+    assert_eq!(r.json(), json!({"user_id": bob_id, "disabled": true}));
+    for auth in [&bob_auth, &bob_auth2] {
+        let me = http(
+            s.addr,
+            "GET",
+            "/api/v1/auth/me",
+            &[("authorization", auth)],
+            None,
+        )
+        .await;
+        assert_eq!(me.status, 401, "disabled user's session must be invalid: {}", me.body);
+    }
+    let login = account_login(&s, "bob_02", "correct-horse-9").await;
+    assert_eq!(login.status, 403, "disabled account login is rejected: {}", login.body);
+    assert_eq!(login.json()["error"]["code"], "FORBIDDEN");
+    assert_eq!(login.json()["error"]["message"], "account is disabled");
+    let r = http(
+        s.addr,
+        "GET",
+        "/api/v1/admin/users",
+        &[("authorization", &alice_auth)],
+        None,
+    )
+    .await;
+    let j = r.json();
+    let bob = j["users"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|u| u["user_id"] == bob_id.as_str())
+        .unwrap()
+        .clone();
+    assert_eq!(bob["disabled"], true);
+    assert_eq!(s.audit("admin_user_disable").len(), 1, "self-attempt is rejected before audit; only successful disable audited");
+
+    // Re-enable Bob → login works again.
+    let r = http(
+        s.addr,
+        "PATCH",
+        &format!("/api/v1/admin/users/{bob_id}"),
+        &[("authorization", &alice_auth)],
+        Some(&json!({"disabled": false})),
+    )
+    .await;
+    assert_eq!(r.status, 200, "{}", r.body);
+    assert_eq!(r.json()["disabled"], false);
+    let login = account_login(&s, "bob_02", "correct-horse-9").await;
+    assert_eq!(login.status, 200, "{}", login.body);
+    assert_eq!(s.audit("admin_user_enable").len(), 1);
+
+    // Admin devices list shows ownership.
+    let r = http(
+        s.addr,
+        "GET",
+        "/api/v1/admin/devices",
+        &[("authorization", &alice_auth)],
+        None,
+    )
+    .await;
+    assert_eq!(r.status, 200, "{}", r.body);
+    let j = r.json();
+    let devices = j["devices"].as_array().unwrap();
+    assert_eq!(devices.len(), 2);
+    let bob_dev_row = devices
+        .iter()
+        .find(|d| d["device_id"] == bob_dev.as_str())
+        .unwrap();
+    assert_eq!(bob_dev_row["name"], "Bob PC");
+    assert_eq!(bob_dev_row["platform"], "windows");
+    assert_eq!(bob_dev_row["client_version"], "0.2.0");
+    assert_eq!(bob_dev_row["online"], false);
+    assert_eq!(bob_dev_row["owner_user_id"], bob_id);
+    assert_eq!(bob_dev_row["owner_username"], "bob_02");
+    let carol_dev_row = devices
+        .iter()
+        .find(|d| d["device_id"] == carol_dev.as_str())
+        .unwrap();
+    assert_eq!(carol_dev_row["owner_username"], "carol_03");
+    assert!(carol_dev_row["created_at"].as_u64().is_some());
+
+    // Admin deletes Carol's device (no ownership check; token revoked).
+    let r = http(
+        s.addr,
+        "DELETE",
+        &format!("/api/v1/admin/devices/{carol_dev}"),
+        &[("authorization", &alice_auth)],
+        None,
+    )
+    .await;
+    assert_eq!(r.status, 204, "{}", r.body);
+    let carol_dev_auth = format!("Bearer {carol_dev_tok}");
+    let r = http(
+        s.addr,
+        "POST",
+        "/api/v1/pairing/codes",
+        &[("authorization", &carol_dev_auth), ("x-forwarded-for", "10.35.0.4")],
+        None,
+    )
+    .await;
+    assert_eq!(r.status, 401, "{}", r.body);
+    let r = http(
+        s.addr,
+        "DELETE",
+        &format!("/api/v1/admin/devices/{carol_dev}"),
+        &[("authorization", &alice_auth)],
+        None,
+    )
+    .await;
+    assert_eq!(r.status, 404, "already revoked: {}", r.body);
+
+    // Admin deletes Bob as a user → Bob's sessions, controllers, devices & pairings go away.
+    let r = http(
+        s.addr,
+        "DELETE",
+        &format!("/api/v1/admin/users/{bob_id}"),
+        &[("authorization", &alice_auth)],
+        None,
+    )
+    .await;
+    assert_eq!(r.status, 204, "{}", r.body);
+    let r = http(
+        s.addr,
+        "GET",
+        "/api/v1/auth/me",
+        &[("authorization", &bob_auth)],
+        None,
+    )
+    .await;
+    assert_eq!(r.status, 401, "{}", r.body);
+    let r = http(
+        s.addr,
+        "GET",
+        "/api/v1/admin/users",
+        &[("authorization", &alice_auth)],
+        None,
+    )
+    .await;
+    let j = r.json();
+    let users = j["users"].as_array().unwrap();
+    assert_eq!(users.len(), 2, "{users:?}");
+    assert!(!users.iter().any(|u| u["user_id"] == bob_id.as_str()));
+    let r = http(
+        s.addr,
+        "GET",
+        "/api/v1/admin/devices",
+        &[("authorization", &alice_auth)],
+        None,
+    )
+    .await;
+    let j = r.json();
+    let devices = j["devices"].as_array().unwrap();
+    assert!(!devices.iter().any(|d| d["device_id"] == bob_dev.as_str()));
+    assert!(s.audit("admin_device_delete").len() == 1);
+    assert!(s.audit("admin_user_delete").len() == 1);
+    let del = &s.audit("admin_user_delete")[0];
+    assert_eq!(del.actor_type, "account");
+    assert_eq!(del.actor_id.as_deref(), Some(alice_id.as_str()));
+    assert_eq!(del.peer_id.as_deref(), Some(bob_id.as_str()));
+}
+
+#[tokio::test]
+async fn optional_account_mode_keeps_anonymous_hosts_and_denies_unpaired_ws() {
+    // RELAY_REQUIRE_ACCOUNT=0: accounts still exist (first user is admin), hosts
+    // can register without an owner; anonymous controllers stay unpaired-only.
+    let s = TestServer::start(Config::for_tests()).await;
+    let (_, alice_tok) = new_account(&s, "alice_01").await;
+    let alice_auth = format!("Bearer {alice_tok}");
+    let (alice_dev, _) = register_as(&s, &alice_auth, "Alice PC", "windows", "10.36.0.1").await;
+    let (legacy_id, legacy_tok) = register(&s, "Legacy PC", "windows", "10.36.0.2").await;
+
+    let r = http(
+        s.addr,
+        "GET",
+        "/api/v1/admin/devices",
+        &[("authorization", &alice_auth)],
+        None,
+    )
+    .await;
+    assert_eq!(r.status, 200, "{}", r.body);
+    let j = r.json();
+    let devices = j["devices"].as_array().unwrap();
+    assert_eq!(devices.len(), 2, "{devices:?}");
+    let legacy = devices
+        .iter()
+        .find(|d| d["device_id"] == legacy_id.as_str())
+        .unwrap();
+    assert!(legacy["owner_user_id"].is_null(), "{legacy}");
+    assert!(legacy["owner_username"].is_null(), "{legacy}");
+    let owned = devices
+        .iter()
+        .find(|d| d["device_id"] == alice_dev.as_str())
+        .unwrap();
+    assert_eq!(owned["owner_username"], "alice_01");
+
+    // Account-bound controller only sees Alice's own host as source=account.
+    let (c_id, c_tok) =
+        create_controller_session(&s, &alice_auth, "Alice Web", "web", "10.36.0.3").await;
+    let ctrl_auth = format!("Bearer {c_tok}");
+    let r = http(
+        s.addr,
+        "GET",
+        "/api/v1/controller/pairings",
+        &[("authorization", &ctrl_auth)],
+        None,
+    )
+    .await;
+    let j = r.json();
+    let hosts = j["hosts"].as_array().unwrap();
+    assert_eq!(hosts.len(), 1, "{hosts:?}");
+    assert_eq!(hosts[0]["device_id"], alice_dev);
+    assert_eq!(hosts[0]["source"], "account");
+
+    // Anonymous pairing claim of the unowned legacy host works; its controller
+    // has no user_id, so it cannot open a session without a pairing.
+    let legacy_auth = format!("Bearer {legacy_tok}");
+    let r = http(
+        s.addr,
+        "POST",
+        "/api/v1/pairing/codes",
+        &[("authorization", &legacy_auth), ("x-forwarded-for", "10.36.0.4")],
+        None,
+    )
+    .await;
+    let code = r.json()["code"].as_str().unwrap().to_string();
+    let r = claim(&s, &code, "10.36.0.5").await;
+    assert_eq!(r.status, 200, "{}", r.body);
+    let j = r.json();
+    let anon_ctrl_id = j["controller_id"].as_str().unwrap().to_string();
+    let anon_ctrl_tok = j["controller_token"].as_str().unwrap().to_string();
+    let anon_ctrl_auth = format!("Bearer {anon_ctrl_tok}");
+    let r = http(
+        s.addr,
+        "GET",
+        "/api/v1/controller/pairings",
+        &[("authorization", &anon_ctrl_auth)],
+        None,
+    )
+    .await;
+    let j = r.json();
+    let hosts = j["hosts"].as_array().unwrap();
+    assert_eq!(hosts.len(), 1);
+    assert_eq!(hosts[0]["device_id"], legacy_id);
+    assert_eq!(hosts[0]["source"], "pairing");
+    assert!(hosts[0]["paired_at"].as_u64().is_some());
+
+    // An anonymous (unpaired) controller cannot request Alice's host.
+    let mut ctrl_ws = Ws::connect(s.addr, &[]).await.unwrap();
+    ctrl_ws
+        .send_json(&hello_ctrl(&anon_ctrl_id, &anon_ctrl_tok, "web", "Test Controller"))
+        .await;
+    assert_eq!(ctrl_ws.expect("hello.ok").await["payload"]["role"], "controller");
+    ctrl_ws
+        .send_json(&json!({
+            "type": "session.request", "id": "sr-x",
+            "payload": {"host_device_id": alice_dev, "stream": {"preset": "balanced"}}
+        }))
+        .await;
+    let err = ctrl_ws.expect_error("FORBIDDEN").await;
+    assert_eq!(err["payload"]["message"], "controller is not paired with host");
+    let _ = c_id;
+}
+
+#[tokio::test]
+async fn legacy_database_migration_adds_role_and_promotes_earliest_user() {
+    let path = std::env::temp_dir().join(format!(
+        "relay-legacy-role-{}-{}.db",
+        std::process::id(),
+        T0
+    ));
+    let _ = std::fs::remove_file(&path);
+    {
+        let conn = rusqlite::Connection::open(&path).expect("open legacy db");
+        conn.execute_batch(
+            "CREATE TABLE users (
+               user_id TEXT PRIMARY KEY,
+               username TEXT NOT NULL UNIQUE,
+               password_hash TEXT NOT NULL,
+               created_at INTEGER NOT NULL,
+               disabled_at INTEGER
+             );
+             INSERT INTO users (user_id, username, password_hash, created_at, disabled_at)
+               VALUES ('usr_late', 'late_user', 'x', 2000, NULL),
+                      ('usr_early', 'early_user', 'x', 1000, NULL);",
+        )
+        .unwrap();
+    }
+    let clock: Clock = Arc::new(|| T0);
+    let path_str = path.to_string_lossy().to_string();
+    let store = Store::open_with_clock(&path_str, clock.clone()).expect("migrate legacy db");
+    let users = store.list_admin_users();
+    let early = users.iter().find(|u| u.user_id == "usr_early").unwrap();
+    let late = users.iter().find(|u| u.user_id == "usr_late").unwrap();
+    assert_eq!(early.role, "admin", "earliest user is promoted to admin");
+    assert_eq!(late.role, "user");
+    drop(store);
+
+    // Re-opening keeps the promoted admin and does not re-run destructive changes.
+    let store = Store::open_with_clock(&path_str, clock).expect("reopen migrated db");
+    let users = store.list_admin_users();
+    assert_eq!(
+        users.iter().find(|u| u.user_id == "usr_early").unwrap().role,
+        "admin"
+    );
+    let _ = std::fs::remove_file(&path);
+}

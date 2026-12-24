@@ -27,6 +27,7 @@ final class ControllerAppModel: ObservableObject {
     private let store = KeychainControllerCredentialStore()
     private let accountStore: AccountSessionStoring = KeychainAccountSessionStore()
     private var client: ControllerClient?
+    private var refreshingHosts = false
 
     private static let relayKey = "rd.controller.relay"
     private static let nameKey = "rd.controller.name"
@@ -44,12 +45,10 @@ final class ControllerAppModel: ObservableObject {
         accountToken = storedAccount?.token
         accountUsername = storedAccount?.username ?? ""
         if storedAccount != nil {
-            if credentials != nil {
-                statusText = "已配对，正在加载主机…"
-            }
+            statusText = "已登录账号，正在加载设备…"
             Task { await validateAccount() }
         } else if credentials != nil {
-            statusText = "已配对，正在加载主机…"
+            statusText = "已配对，正在加载设备…"
             Task { await refreshHosts() }
         }
     }
@@ -121,10 +120,8 @@ final class ControllerAppModel: ObservableObject {
                 accountUsername = profile.username
                 _ = accountStore.save(token: token, username: profile.username)
             }
-            if credentials != nil {
-                statusText = "已配对，正在加载主机…"
-                await refreshHosts()
-            }
+            statusText = "已登录账号，正在加载设备…"
+            await refreshHosts()
         } catch let api as ControllerApiError {
             guard accountToken == token else { return }
             if api.isAccountAuthRejection {
@@ -200,12 +197,8 @@ final class ControllerAppModel: ObservableObject {
         accountErrorText = nil
         accountBusy = false
         errorText = saved ? nil : "账号已登录（凭据仅保存在内存）"
-        if credentials != nil {
-            statusText = "已配对，正在加载主机…"
-            Task { await refreshHosts() }
-        } else {
-            statusText = "已登录：\(session.username)，请配对主机"
-        }
+        statusText = "已登录：\(session.username)，正在加载设备…"
+        Task { await refreshHosts() }
     }
 
     /// 退出登录：清除本机账号会话 + 控制器凭据并回到账号界面，再尽力调用 `/auth/logout` 吊销服务端会话。
@@ -244,21 +237,78 @@ final class ControllerAppModel: ObservableObject {
     }
 
     func refreshHosts() async {
-        guard let creds = credentials, let url = relayURL else { return }
-        let rest = ControllerRestClient(baseURL: url)
+        guard !refreshingHosts else { return }
+        guard let token = accountToken, let url = relayURL else { return }
+        refreshingHosts = true
+        defer { refreshingHosts = false }
         do {
-            let list = try await rest.listPairings(credentials: creds)
-            hosts = list
-            statusText = list.isEmpty ? "暂无已配对主机" : "已配对 \(list.count) 台主机"
-        } catch {
-            errorText = Self.describe(error)
-            if case ControllerApiError.http(let status, _, _) = error, status == 401 || status == 403 {
-                statusText = "凭据已失效，请重新配对"
+            let rest = ControllerRestClient(baseURL: url)
+            let resolved = try await resolveHosts(rest: rest, accountToken: token)
+            guard accountToken == token else { return }
+            credentials = resolved.credentials
+            hosts = resolved.hosts
+            let online = resolved.hosts.filter { $0.online }.count
+            statusText = resolved.hosts.isEmpty
+                ? "暂无设备：登录同一账号的主机会自动出现在这里"
+                : "我的设备 \(resolved.hosts.count) 台（在线 \(online) 台）"
+            errorText = nil
+        } catch let api as ControllerApiError {
+            guard accountToken == token else { return }
+            if api.isAccountAuthRejection {
+                clearAccountSession(message: Self.describe(api))
+            } else {
+                errorText = Self.describe(api)
+                statusText = "刷新设备失败"
             }
+        } catch {
+            guard accountToken == token else { return }
+            errorText = error.localizedDescription
         }
     }
 
+    /// Account-scoped controller token resolution (API v1.7):
+    /// 1. reuse a locally persisted controller token and try `GET /controller/pairings`;
+    /// 2. when missing or rejected with 401/403, call `POST /controller/session` (rotates the
+    ///    account controller token), persist it, then list again.
+    private func resolveHosts(
+        rest: ControllerRestClient,
+        accountToken: String
+    ) async throws -> (credentials: ControllerCredentials, hosts: [HostInfo]) {
+        let name = controllerSessionName()
+        if let existing = credentials, existing.isValid {
+            do {
+                let list = try await rest.listPairings(credentials: existing)
+                return (existing, list)
+            } catch let api as ControllerApiError where Self.isControllerAuthRejection(api) {
+                // Token missing/rotated on the relay: recreate below.
+            }
+        }
+        let fresh = try await rest.createControllerSession(
+            accountToken: accountToken,
+            name: name,
+            platform: "ios",
+            controllerId: credentials?.controllerId
+        )
+        _ = store.save(fresh)
+        let list = try await rest.listPairings(credentials: fresh)
+        return (fresh, list)
+    }
+
+    private func controllerSessionName() -> String {
+        let name = controllerName.trimmingCharacters(in: .whitespacesAndNewlines)
+        return name.isEmpty ? "iPhone 控制端" : String(name.prefix(64))
+    }
+
+    /// `pairings` rejected the controller token (401/403): rebuild via account session.
+    nonisolated static func isControllerAuthRejection(_ error: ControllerApiError) -> Bool {
+        if case .http(let status, _, _) = error {
+            return status == 401 || status == 403
+        }
+        return false
+    }
+
     func unpair(_ host: HostInfo) {
+        guard host.source == HostSource.pairing else { return }
         guard !busy, let creds = credentials, let url = relayURL else { return }
         busy = true
         Task {
@@ -282,15 +332,20 @@ final class ControllerAppModel: ObservableObject {
         hosts = []
         frameImage = nil
         snapshot = ControllerSnapshot()
-        statusText = "已忘记配对"
+        statusText = "已清除控制端凭据，刷新后将按账号重新绑定"
         errorText = nil
     }
 
     // MARK: - Session
 
     func connect(_ host: HostInfo, preset: StreamPreset = .balanced) {
+        guard host.online else {
+            errorText = "\(host.name.isEmpty ? host.deviceId : host.name) 当前离线，无法连接"
+            return
+        }
         guard let creds = credentials, let url = relayURL else {
-            errorText = "中继地址无效或尚未配对"
+            errorText = "中继地址无效或尚未绑定控制端，请刷新我的设备"
+            Task { await refreshHosts() }
             return
         }
         client?.disconnect()

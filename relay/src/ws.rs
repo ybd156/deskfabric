@@ -183,6 +183,7 @@ struct AuthedHello {
     role: Role,
     name: String,
     platform: String,
+    user_id: Option<String>,
 }
 
 async fn hello_fail(
@@ -369,9 +370,9 @@ async fn authenticate_hello(
         )
         .await;
     }
-    let stored_platform = match state.store.verify_identity(role.as_str(), id_value, token) {
-        Some(Principal::Host(h)) if role == Role::Host => h.platform,
-        Some(Principal::Controller(c)) if role == Role::Controller => c.platform,
+    let (stored_platform, controller_user_id) = match state.store.verify_identity(role.as_str(), id_value, token) {
+        Some(Principal::Host(h)) if role == Role::Host => (h.platform, None),
+        Some(Principal::Controller(c)) if role == Role::Controller => (c.platform, c.user_id),
         _ => {
             return hello_fail(
                 sink,
@@ -404,6 +405,7 @@ async fn authenticate_hello(
         role,
         name: client_name,
         platform: client_platform,
+        user_id: controller_user_id,
     })
 }
 
@@ -517,6 +519,7 @@ async fn handle_socket(socket: WebSocket, state: Arc<AppState>, ip: String) {
         role: hello.role,
         name: hello.name.clone(),
         platform: hello.platform.clone(),
+        user_id: hello.user_id.clone(),
         ip: ip.clone(),
         outbox: outbox.clone(),
     });
@@ -943,7 +946,10 @@ fn handle_text(
                     return None;
                 }
             };
-            if !store.is_paired(&host_id, &conn.identity) {
+            let same_account = conn.user_id.as_deref().is_some_and(|uid| {
+                store.device_owner_user_id(&host_id).as_deref() == Some(uid)
+            });
+            if !store.is_paired(&host_id, &conn.identity) && !same_account {
                 audit_forbidden(state, conn, "session.request", json!({"reason": "not_paired"}));
                 hub::send_error(conn, ErrorCode::Forbidden, "controller is not paired with host", ref_id);
                 return None;

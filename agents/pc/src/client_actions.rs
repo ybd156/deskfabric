@@ -338,7 +338,8 @@ mod tests {
         let k = key_action("ArrowLeft", "press", &mods).unwrap();
         assert_eq!(k["modifiers"], json!(["ControlLeft", "AltLeft"]));
         assert!(validate_action_value(&k).is_ok());
-        assert!(key_action("KeyA", "press", &[]).is_err());
+        assert!(key_action("KeyA", "press", &[]).is_ok());
+        assert!(key_action("KeyZZ", "press", &[]).is_err());
         assert!(key_action("Enter", "hold", &[]).is_err());
         assert_eq!(modifier_code("ctrl"), Some("ControlLeft"));
         assert_eq!(modifier_code("shift"), Some("ShiftLeft"));

@@ -1,9 +1,13 @@
 //! Tiny stderr + rotating file logger with secret redaction.
 
+use std::collections::VecDeque;
 use std::fs::{File, OpenOptions};
 use std::io::Write as _;
 use std::path::PathBuf;
 use std::sync::{Mutex, OnceLock};
+
+/// Number of most-recent log lines kept in memory for GUI display.
+pub const RING_CAP: usize = 400;
 
 use crate::timeutil;
 
@@ -40,6 +44,7 @@ struct Sink {
     level: Level,
     file: Option<Mutex<File>>,
     stderr: bool,
+    ring: Mutex<VecDeque<String>>,
 }
 
 static SINK: OnceLock<Sink> = OnceLock::new();
@@ -67,7 +72,16 @@ pub fn init(level: Level, file_path: Option<PathBuf>, stderr: bool) {
         level,
         file,
         stderr,
+        ring: Mutex::new(VecDeque::new()),
     });
+}
+
+/// Most recent log lines (oldest first), for the GUI log view.
+pub fn recent_lines() -> Vec<String> {
+    match SINK.get().and_then(|s| s.ring.lock().ok()) {
+        Some(ring) => ring.iter().cloned().collect(),
+        None => Vec::new(),
+    }
 }
 
 pub fn log(level: Level, msg: &str) {
@@ -81,6 +95,12 @@ pub fn log(level: Level, msg: &str) {
         Some(sink) => {
             if level as u8 > sink.level as u8 {
                 return;
+            }
+            if let Ok(mut ring) = sink.ring.lock() {
+                if ring.len() >= RING_CAP {
+                    ring.pop_front();
+                }
+                ring.push_back(line.clone());
             }
             if sink.stderr {
                 let _ = writeln!(std::io::stderr(), "{line}");

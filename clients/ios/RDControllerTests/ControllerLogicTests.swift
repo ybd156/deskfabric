@@ -369,4 +369,66 @@ final class ControllerLogicTests: XCTestCase {
         let http = URL(string: "http://192.168.1.10:27183")!
         XCTAssertEqual(RelayEndpoint.wsURL(for: http)?.absoluteString, "ws://192.168.1.10:27183/ws")
     }
+
+    // MARK: - Account controller token & device list (API v1.7)
+
+    func testKeyCodesExpandedTo81() {
+        let codes = InputAction.keyCodes
+        XCTAssertEqual(codes.count, 81)
+        XCTAssertEqual(Set(codes).count, 81, "key codes must not contain duplicates")
+        XCTAssertTrue(codes.contains("Enter"))
+        XCTAssertTrue(codes.contains("KeyA"))
+        XCTAssertTrue(codes.contains("KeyZ"))
+        XCTAssertTrue(codes.contains("Digit0"))
+        XCTAssertTrue(codes.contains("Digit9"))
+        for code in ["Minus", "Equal", "BracketLeft", "BracketRight", "Backslash",
+                     "Semicolon", "Quote", "Backquote", "Comma", "Period", "Slash"] {
+            XCTAssertTrue(codes.contains(code), "missing key code \(code)")
+        }
+        XCTAssertTrue(InputAction.key(code: "KeyA", action: "press") != nil)
+        XCTAssertTrue(InputAction.key(code: "Slash", action: "down") != nil)
+        XCTAssertNil(InputAction.key(code: "KeyAA", action: "press"))
+    }
+
+    func testHostInfoSourceAndPairedAtParsing() {
+        XCTAssertEqual(HostSource.normalize("account"), "account")
+        XCTAssertEqual(HostSource.normalize("pairing"), "pairing")
+        XCTAssertEqual(HostSource.normalize(nil), "pairing")
+        XCTAssertEqual(HostSource.normalize("weird"), "pairing")
+
+        let account = HostInfo(
+            deviceId: "dev-a", name: "Office PC", platform: "windows",
+            pairedAt: nil, online: true, source: HostSource.account
+        )
+        let paired = HostInfo(
+            deviceId: "dev-b", name: "Home Mac", platform: "macos",
+            pairedAt: 1_770_000_000_000, online: true, source: HostSource.pairing
+        )
+        XCTAssertEqual(account.sourceLabel, "同账号")
+        XCTAssertEqual(paired.sourceLabel, "已配对")
+        XCTAssertTrue(account.isAccountSource)
+        XCTAssertFalse(paired.isAccountSource)
+        XCTAssertNil(account.pairedAt)
+        XCTAssertEqual(paired.pairedAt, 1_770_000_000_000)
+
+        let offline = HostInfo(
+            deviceId: "dev-c", name: "Alpha", platform: "linux",
+            pairedAt: nil, online: false, source: HostSource.account
+        )
+        let sorted = HostInfo.sort([offline, paired, account])
+        XCTAssertEqual(sorted.map { $0.deviceId }, ["dev-a", "dev-b", "dev-c"])
+    }
+
+    func testControllerAuthRejectionClassification() {
+        XCTAssertTrue(ControllerAppModel.isControllerAuthRejection(
+            .http(status: 401, code: "AUTH_REQUIRED", message: "no")
+        ))
+        XCTAssertTrue(ControllerAppModel.isControllerAuthRejection(
+            .http(status: 403, code: "FORBIDDEN", message: "no")
+        ))
+        XCTAssertFalse(ControllerAppModel.isControllerAuthRejection(
+            .http(status: 500, code: "INTERNAL", message: "no")
+        ))
+        XCTAssertFalse(ControllerAppModel.isControllerAuthRejection(.invalidInput("x")))
+    }
 }

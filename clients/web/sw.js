@@ -29,6 +29,9 @@ const SHELL = [
   './src/api.js?v=20261224b',
   './src/ws.js?v=20261224b',
   './src/p2p.js?v=20261224b',
+  './src/desktop.js?v=20261224b',
+  './src/devices.js?v=20261224b',
+  './src/admin.js?v=20261224b',
 ];
 
 // Offline navigation fallback (a fresh URL, never an edge-cached root page).

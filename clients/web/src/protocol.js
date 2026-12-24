@@ -17,7 +17,21 @@ export const REST = Object.freeze({
   login: '/api/v1/auth/login',
   me: '/api/v1/auth/me',
   logout: '/api/v1/auth/logout',
+  controllerSession: '/api/v1/controller/session',
+  adminOverview: '/api/v1/admin/overview',
+  adminUsers: '/api/v1/admin/users',
+  adminDevices: '/api/v1/admin/devices',
 });
+
+/** DELETE/PATCH target for one admin user. */
+export function adminUserPath(userId) {
+  return `${REST.adminUsers}/${encodeURIComponent(String(userId))}`;
+}
+
+/** DELETE target for one admin device. */
+export function adminDevicePath(deviceId) {
+  return `${REST.adminDevices}/${encodeURIComponent(String(deviceId))}`;
+}
 
 /** DELETE target for one pairing (device_id is opaque; path-escaped). */
 export function controllerPairingPath(deviceId) {
@@ -159,6 +173,12 @@ export const KEY_CODES = Object.freeze([
   'DpadUp', 'DpadDown', 'DpadLeft', 'DpadRight', 'DpadCenter',
   'Back', 'Menu', 'Space',
   'F1', 'F2', 'F3', 'F4', 'F5', 'F6', 'F7', 'F8', 'F9', 'F10', 'F11', 'F12',
+  'KeyA', 'KeyB', 'KeyC', 'KeyD', 'KeyE', 'KeyF', 'KeyG', 'KeyH', 'KeyI', 'KeyJ',
+  'KeyK', 'KeyL', 'KeyM', 'KeyN', 'KeyO', 'KeyP', 'KeyQ', 'KeyR', 'KeyS', 'KeyT',
+  'KeyU', 'KeyV', 'KeyW', 'KeyX', 'KeyY', 'KeyZ',
+  'Digit0', 'Digit1', 'Digit2', 'Digit3', 'Digit4', 'Digit5', 'Digit6', 'Digit7', 'Digit8', 'Digit9',
+  'Minus', 'Equal', 'BracketLeft', 'BracketRight', 'Backslash', 'Semicolon', 'Quote',
+  'Backquote', 'Comma', 'Period', 'Slash',
 ]);
 
 export const KEY_LABELS = Object.freeze({
@@ -169,6 +189,8 @@ export const KEY_LABELS = Object.freeze({
   Back: '返回', Menu: '菜单', Space: '空格',
   F1: 'F1', F2: 'F2', F3: 'F3', F4: 'F4', F5: 'F5', F6: 'F6',
   F7: 'F7', F8: 'F8', F9: 'F9', F10: 'F10', F11: 'F11', F12: 'F12',
+  Minus: '-', Equal: '=', BracketLeft: '[', BracketRight: ']', Backslash: '\\',
+  Semicolon: ';', Quote: "'", Backquote: '`', Comma: ',', Period: '.', Slash: '/',
 });
 
 /** Modifier codes (PROTOCOL §6.2). Modifiers are an array on `key` actions. */

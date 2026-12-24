@@ -26,6 +26,7 @@ import kotlin.math.roundToInt
 object ControllerPlatform {
     const val ANDROID = "android"
     const val ANDROID_TV = "android_tv"
+    const val IOS = "ios"
     val KNOWN: List<String> = listOf("web", "ios", "windows", "macos", "linux", ANDROID, ANDROID_TV)
 }
 
@@ -49,14 +50,61 @@ data class ControllerCredentials(
     }
 }
 
-/** One paired host as listed by `GET /api/v1/controller/pairings` (PROTOCOL §4.6). */
+/**
+ * One host visible to a controller from `GET /api/v1/controller/pairings` (PROTOCOL §4.6).
+ * [source] is `"pairing"` for explicitly paired hosts and `"account"` for other hosts owned
+ * by the same relay account; [pairedAt] is null for account-sourced hosts.
+ */
 data class ControllerHost(
     val deviceId: String,
     val name: String,
     val platform: String,
-    val pairedAt: Long,
+    val pairedAt: Long? = null,
     val online: Boolean,
+    val source: String = ControllerHosts.SOURCE_PAIRING,
 )
+
+/** Pure helpers for the `source` field and deterministic host ordering. */
+object ControllerHosts {
+    const val SOURCE_PAIRING = "pairing"
+    const val SOURCE_ACCOUNT = "account"
+
+    /** Unknown/absent values fall back to `"pairing"` (the pre-v1.7 meaning). */
+    fun normalizeSource(raw: String?): String =
+        if (raw == SOURCE_ACCOUNT) SOURCE_ACCOUNT else SOURCE_PAIRING
+
+    fun sourceLabel(source: String): String = when (normalizeSource(source)) {
+        SOURCE_ACCOUNT -> "同账号"
+        else -> "已配对"
+    }
+
+    /** Online hosts first; ties broken by name, then device id (case-insensitive name). */
+    fun sortHosts(hosts: List<ControllerHost>): List<ControllerHost> =
+        hosts.sortedWith(
+            compareByDescending<ControllerHost> { it.online }
+                .thenBy { it.name.lowercase() }
+                .thenBy { it.deviceId },
+        )
+
+    /**
+     * Merge two host lists by deviceId (first occurrence wins unless the later entry has the
+     * richer `"pairing"` source), then sort with [sortHosts].
+     */
+    fun mergeHosts(first: List<ControllerHost>, second: List<ControllerHost>): List<ControllerHost> {
+        val byId = LinkedHashMap<String, ControllerHost>()
+        for (h in first + second) {
+            val prev = byId[h.deviceId]
+            byId[h.deviceId] = if (prev == null) {
+                h
+            } else if (normalizeSource(prev.source) == SOURCE_ACCOUNT && normalizeSource(h.source) == SOURCE_PAIRING) {
+                h
+            } else {
+                prev
+            }
+        }
+        return sortHosts(byId.values.toList())
+    }
+}
 
 /** Result of `POST /api/v1/pairing/claim`. */
 data class ControllerClaimResult(

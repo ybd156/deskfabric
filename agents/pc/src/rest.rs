@@ -111,6 +111,14 @@ pub struct AccountInfo {
     pub username: String,
 }
 
+/// Account-bound controller session returned by `POST /api/v1/controller/session`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ControllerSession {
+    pub controller_id: String,
+    pub controller_token: String,
+    pub proto: u64,
+}
+
 /// Blocking relay REST client (ureq). Cheap to clone; the inner agent pools
 /// nothing and opens one TCP connection per request, which is fine for the
 /// low-rate host control plane.
@@ -338,6 +346,29 @@ impl RestClient {
         Ok(())
     }
 
+    /// `POST /api/v1/controller/session` — create (or re-issue) the controller
+    /// identity bound to the presented relay account (`rdu_...`). The returned
+    /// controller token can list all account-bound hosts (`source` =
+    /// `"pairing"` | `"account"`) and drive WebSocket sessions.
+    ///
+    /// `controller_id` is the server-generated `ctl_…` id saved from a previous
+    /// call: presenting it rotates *that* controller's token instead of
+    /// creating a new row (identity is the id, not the display name).
+    pub fn create_controller_session(
+        &self,
+        account_token: &str,
+        name: &str,
+        platform: &str,
+        controller_id: Option<&str>,
+    ) -> Result<ControllerSession, RestError> {
+        let mut body = json!({ "name": name, "platform": platform });
+        if let Some(cid) = controller_id.filter(|s| s.starts_with("ctl_")) {
+            body["controller_id"] = json!(cid);
+        }
+        let (_, text) = self.post_json("/api/v1/controller/session", Some(account_token), None, &body)?;
+        parse_controller_session(&text)
+    }
+
     /// `GET /api/v1/controller/pairings` — hosts paired with this controller.
     pub fn list_controller_pairings(&self, controller_token: &str) -> Result<Value, RestError> {
         let (_, text) = self.get("/api/v1/controller/pairings", controller_token)?;
@@ -375,6 +406,29 @@ fn parse_registration(text: &str, fallback_id: Option<&str>) -> Result<Registrat
     Ok(Registration {
         device_id,
         device_token,
+    })
+}
+
+fn parse_controller_session(text: &str) -> Result<ControllerSession, RestError> {
+    let v: Value = serde_json::from_str(text)
+        .map_err(|e| RestError::transport(format!("controller session body: {e}")))?;
+    let controller_id = v
+        .get("controller_id")
+        .and_then(|x| x.as_str())
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| RestError::transport("controller session missing `controller_id`".into()))?
+        .to_string();
+    let controller_token = v
+        .get("controller_token")
+        .and_then(|x| x.as_str())
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| RestError::transport("controller session missing `controller_token`".into()))?
+        .to_string();
+    let proto = v.get("proto").and_then(|x| x.as_u64()).unwrap_or(1);
+    Ok(ControllerSession {
+        controller_id,
+        controller_token,
+        proto,
     })
 }
 
@@ -754,5 +808,53 @@ mod tests {
         assert!(low[0].contains("authorization: bearer rdt_ctl"), "{}", seen[0]);
         assert!(low[1].starts_with("delete /api/v1/controller/pairings/dev_1"), "{}", seen[1]);
         assert!(low[1].contains("authorization: bearer rdt_ctl"), "{}", seen[1]);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn creates_controller_session_with_account_bearer() {
+        let body = r#"{"controller_id":"ctl_acct","controller_token":"rdt_acct","proto":1}"#;
+        let (base, handle) = spawn_stub(vec![
+            (201, body.to_string()),
+            (
+                401,
+                r#"{"error":{"code":"AUTH_FAILED","message":"bad token"}}"#.to_string(),
+            ),
+            (
+                403,
+                r#"{"error":{"code":"FORBIDDEN","message":"account required"}}"#.to_string(),
+            ),
+        ])
+        .await;
+        let client = RestClient::new(&base);
+        let s = client
+            .create_controller_session("rdu_account", "我的 Windows PC", "windows", Some("ctl_prev"))
+            .unwrap();
+        assert_eq!(s.controller_id, "ctl_acct");
+        assert_eq!(s.controller_token, "rdt_acct");
+        assert_eq!(s.proto, 1);
+
+        // 401 / 403 are auth errors → the UI rebuilds the session.
+        let e401 = client.create_controller_session("bad", "x", "windows", None).unwrap_err();
+        assert!(e401.is_auth_error());
+        let e403 = client.create_controller_session("bad", "x", "windows", Some("not-a-ctl-id")).unwrap_err();
+        assert!(e403.is_auth_error());
+
+        let seen = handle.await.unwrap();
+        assert!(seen[0].starts_with("POST /api/v1/controller/session HTTP/1.1"), "{}", seen[0]);
+        let low = seen[0].to_ascii_lowercase();
+        assert!(low.contains("authorization: bearer rdu_account"), "{}", seen[0]);
+        assert!(seen[0].contains("\"name\": \"我的 Windows PC\""), "{}", seen[0]);
+        assert!(seen[0].contains("\"platform\": \"windows\""), "{}", seen[0]);
+        assert!(
+            seen[0].contains("\"controller_id\": \"ctl_prev\""),
+            "controller_id is forwarded for token rotation: {}",
+            seen[0]
+        );
+        // A non-ctl_ value must not be forwarded as an identity.
+        assert!(
+            !seen[2].contains("controller_id"),
+            "malformed controller_id must be omitted: {}",
+            seen[2]
+        );
     }
 }

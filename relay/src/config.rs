@@ -31,6 +31,9 @@ pub struct Config {
     pub allow_registration: bool,
     /// Invite code required by `POST /api/v1/auth/register` when set.
     pub signup_code: Option<String>,
+    /// Username (compared after normalisation) that is promoted to `role=admin`
+    /// on registration (`RELAY_ADMIN_USERNAME`).
+    pub admin_username: Option<String>,
     /// Lifetime of a user session token in days (`RELAY_SESSION_TTL_DAYS`).
     pub session_ttl_days: u64,
     /// Maximum hosts one account may register (`RELAY_MAX_HOSTS_PER_USER`).
@@ -80,6 +83,7 @@ impl Default for Config {
             require_account: true,
             allow_registration: true,
             signup_code: None,
+            admin_username: None,
             session_ttl_days: 30,
             max_hosts_per_user: 20,
             auth_per_min: 20,
@@ -150,6 +154,7 @@ impl Config {
         cfg.require_account = parse_bool(&get, "RELAY_REQUIRE_ACCOUNT", true, &mut warnings);
         cfg.allow_registration = parse_bool(&get, "RELAY_ALLOW_REGISTRATION", true, &mut warnings);
         cfg.signup_code = get("RELAY_SIGNUP_CODE").map(|v| v.trim().to_string());
+        cfg.admin_username = get("RELAY_ADMIN_USERNAME").map(|v| v.trim().to_ascii_lowercase());
         cfg.session_ttl_days = parse_num(&get, "RELAY_SESSION_TTL_DAYS", 30, 1, 365, &mut warnings);
         cfg.max_hosts_per_user = parse_num(&get, "RELAY_MAX_HOSTS_PER_USER", 20, 1, 1000, &mut warnings) as u32;
         cfg.auth_per_min = parse_num(&get, "RELAY_AUTH_PER_MIN", 20, 1, 1000, &mut warnings) as u32;

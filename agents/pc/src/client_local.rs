@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::rest::ControllerClaim;
+use crate::rest::{ControllerClaim, ControllerSession};
 
 /// File name of the controller profile inside `<data-dir>/client/`.
 pub const PROFILE_FILE: &str = "controller.json";
@@ -36,6 +36,14 @@ pub struct ClientProfile {
     /// Display name of the logged-in relay account.
     #[serde(default)]
     pub account_username: String,
+    /// Account-bound controller identity (`POST /api/v1/controller/session`).
+    /// Kept separate from the pairing-claim identity above: the account
+    /// session lists both paired and same-account hosts and is the credential
+    /// used to drive same-account hosts over WebSocket.
+    #[serde(default)]
+    pub session_controller_id: String,
+    #[serde(default)]
+    pub session_controller_token: String,
 }
 
 impl ClientProfile {
@@ -43,6 +51,23 @@ impl ClientProfile {
     /// pairing list and the WebSocket `hello`.
     pub fn has_controller(&self) -> bool {
         !self.controller_id.is_empty() && !self.controller_token.is_empty()
+    }
+
+    /// True when an account-bound controller session is cached.
+    pub fn has_session_controller(&self) -> bool {
+        !self.session_controller_id.is_empty() && !self.session_controller_token.is_empty()
+    }
+
+    /// Store the account-bound controller identity.
+    pub fn apply_session_controller(&mut self, session: &ControllerSession) {
+        self.session_controller_id = session.controller_id.clone();
+        self.session_controller_token = session.controller_token.clone();
+    }
+
+    /// Clear the cached account-bound controller identity (e.g. on logout).
+    pub fn clear_session_controller(&mut self) {
+        self.session_controller_id.clear();
+        self.session_controller_token.clear();
     }
 
     /// True when an account session token is stored.
@@ -54,6 +79,39 @@ impl ClientProfile {
     pub fn apply_claim(&mut self, claim: &ControllerClaim) {
         self.controller_id = claim.controller_id.clone();
         self.controller_token = claim.controller_token.clone();
+    }
+}
+
+/// What to do with the cached account-bound controller identity when
+/// refreshing the device list.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ControllerSessionDecision {
+    /// Cached identity exists and the device list call succeeded with it.
+    Reuse,
+    /// No cached identity, or the relay rejected it (401/403): create a new
+    /// session via `POST /api/v1/controller/session`.
+    Recreate,
+    /// Cached identity exists but the list call failed for a non-auth reason
+    /// (network/5xx): report the error and keep the cached identity.
+    Fail,
+}
+
+/// Decide whether the cached account-bound controller token can be reused.
+///
+/// `list_error` is `None` when `GET /api/v1/controller/pairings` succeeded,
+/// `Some(true)` when it was rejected with 401/403, and `Some(false)` for any
+/// other failure. Without a cached identity the list call is never attempted.
+pub fn controller_session_decision(
+    has_cached: bool,
+    list_error: Option<bool>,
+) -> ControllerSessionDecision {
+    if !has_cached {
+        return ControllerSessionDecision::Recreate;
+    }
+    match list_error {
+        None => ControllerSessionDecision::Reuse,
+        Some(true) => ControllerSessionDecision::Recreate,
+        Some(false) => ControllerSessionDecision::Fail,
     }
 }
 
@@ -118,7 +176,27 @@ pub struct HostEntry {
     pub name: String,
     pub platform: String,
     pub online: bool,
+    /// `0` when the relay reports `paired_at: null` (same-account host).
     pub paired_at: u64,
+    /// `"pairing"` (explicitly paired) or `"account"` (same account, not paired).
+    pub source: String,
+}
+
+impl HostEntry {
+    /// True for a host that is reachable only because it belongs to the same
+    /// relay account (no explicit pairing record).
+    pub fn is_account_source(&self) -> bool {
+        self.source == "account"
+    }
+
+    /// Chinese label for the list's source badge.
+    pub fn source_label(&self) -> &'static str {
+        if self.is_account_source() {
+            "同账号"
+        } else {
+            "已配对"
+        }
+    }
 }
 
 /// Parse `GET /api/v1/controller/pairings` (`{"hosts":[...]}`).
@@ -160,12 +238,17 @@ pub fn parse_pairings(v: &Value) -> Result<Vec<HostEntry>, String> {
             .get("paired_at")
             .and_then(|x| x.as_u64())
             .unwrap_or(0);
+        let source = match item.get("source").and_then(|x| x.as_str()) {
+            Some("account") => "account".to_string(),
+            _ => "pairing".to_string(),
+        };
         out.push(HostEntry {
             device_id,
             name,
             platform,
             online,
             paired_at,
+            source,
         });
     }
     Ok(out)
@@ -294,6 +377,63 @@ mod tests {
         assert!(parse_pairings(&serde_json::json!({"nope": []})).is_err());
         assert!(parse_pairings(&serde_json::json!({"hosts": [{"name": "x"}]})).is_err());
         assert!(parse_pairings(&Value::Null).is_err());
+    }
+
+    #[test]
+    fn parses_same_account_hosts_and_merges_sources() {
+        let v: Value = serde_json::from_str(
+            r#"{"hosts":[
+                {"device_id":"dev_p","name":"Paired PC","platform":"windows","paired_at":1700000000000,"online":true,"source":"pairing"},
+                {"device_id":"dev_a","name":"My Phone","platform":"android","paired_at":null,"online":true,"source":"account"},
+                {"device_id":"dev_old","name":"Old","platform":"windows","online":false}
+            ]}"#,
+        )
+        .unwrap();
+        let hosts = parse_pairings(&v).unwrap();
+        assert_eq!(hosts.len(), 3);
+        assert_eq!(hosts[0].source, "pairing");
+        assert!(!hosts[0].is_account_source());
+        assert_eq!(hosts[0].source_label(), "已配对");
+        assert_eq!(hosts[1].source, "account");
+        assert!(hosts[1].is_account_source());
+        assert_eq!(hosts[1].source_label(), "同账号");
+        assert_eq!(hosts[1].paired_at, 0);
+        assert!(hosts[1].online);
+        // Old relay builds omit `source` → treated as an explicit pairing.
+        assert_eq!(hosts[2].source, "pairing");
+        assert_eq!(hosts[2].paired_at, 0);
+        // Unknown source values fall back to "pairing".
+        let odd: Value = serde_json::json!({"hosts":[{"device_id":"d","source":"weird"}]});
+        assert_eq!(parse_pairings(&odd).unwrap()[0].source, "pairing");
+    }
+
+    #[test]
+    fn controller_session_reuse_and_recreate_decisions() {
+        use ControllerSessionDecision::*;
+        // No cached identity → always create a session.
+        assert_eq!(controller_session_decision(false, None), Recreate);
+        assert_eq!(controller_session_decision(false, Some(true)), Recreate);
+        // Cached identity: list 200 → reuse; 401/403 → recreate.
+        assert_eq!(controller_session_decision(true, None), Reuse);
+        assert_eq!(controller_session_decision(true, Some(true)), Recreate);
+        // Non-auth error → report it, keep the cached identity.
+        assert_eq!(controller_session_decision(true, Some(false)), Fail);
+        // Cached identity helpers on the profile.
+        let mut p = ClientProfile::default();
+        assert!(!p.has_session_controller());
+        p.apply_session_controller(&ControllerSession {
+            controller_id: "ctl_a".into(),
+            controller_token: "rdt_a".into(),
+            proto: 1,
+        });
+        assert!(p.has_session_controller());
+        assert_eq!(p.session_controller_id, "ctl_a");
+        assert_eq!(p.session_controller_token, "rdt_a");
+        p.clear_session_controller();
+        assert!(!p.has_session_controller());
+        // Partial profile JSON without the new fields still loads.
+        let legacy: ClientProfile = serde_json::from_str(r#"{"relay_url":"http://x"}"#).unwrap();
+        assert!(!legacy.has_session_controller());
     }
 
     #[test]

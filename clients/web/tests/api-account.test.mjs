@@ -176,3 +176,25 @@ test('api(account): me 401 AUTH_REQUIRED / malformed responses map to ApiError',
     (err) => err instanceof ApiError && err.code === 'INTERNAL_ERROR' && /malformed/.test(err.detail),
   );
 });
+
+test('api(account): controllerSession sends name+platform and optional controller_id (identity is the generated id)', async () => {
+  const { api, calls } = recordingApi(() =>
+    jsonResponse(201, { controller_id: CTL, controller_token: 'rdt_' + 'c'.repeat(43), proto: 1 }),
+  );
+
+  const created = await api.controllerSession(ACCOUNT_TOKEN, 'My Browser', 'web');
+  assert.equal(created.controller_id, CTL);
+  assert.equal(created.controller_token, 'rdt_' + 'c'.repeat(43));
+  assert.equal(calls[0].url, `${BASE}/api/v1/controller/session`);
+  assert.equal(calls[0].init.headers.Authorization, `Bearer ${ACCOUNT_TOKEN}`);
+  assert.deepEqual(calls[0].body, { name: 'My Browser', platform: 'web' });
+
+  // Presenting the previously issued controller id asks the relay to rotate
+  // that controller instead of creating a new one.
+  await api.controllerSession(ACCOUNT_TOKEN, 'Renamed Browser', 'web', CTL);
+  assert.deepEqual(calls[1].body, { name: 'Renamed Browser', platform: 'web', controller_id: CTL });
+
+  // A non-ctl_ value is not forwarded as an identity.
+  await api.controllerSession(ACCOUNT_TOKEN, 'My Browser', 'web', 'nope');
+  assert.deepEqual(calls[2].body, { name: 'My Browser', platform: 'web' });
+});

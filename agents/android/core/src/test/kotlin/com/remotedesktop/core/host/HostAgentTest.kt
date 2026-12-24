@@ -744,7 +744,8 @@ class HostAgentTest {
         assertEquals(CaptureBackendKind.ROOT_SCREENCAP, caps.capture.backend)
         assertEquals(15, caps.capture.maxFps)
         assertEquals(1280, caps.capture.maxLongEdge)
-        assertEquals(32, caps.input.keys.size)
+        assertEquals(InputAction.KEY_CODES.size, caps.input.keys.size)
+        assertEquals(81, caps.input.keys.size)
         assertEquals(KeyInjection.ROOT_INPUT, caps.input.keyInjection)
         assertEquals(TextInjection.ROOT_INPUT, caps.input.text)
 
@@ -1390,20 +1391,27 @@ class HostAgentTest {
     }
 
     @Test
-    fun t36_rootCapabilityGateRejectsUndeclaredKeys() {
+    fun t36_rootCapabilityCoversAllProtocolKeys() {
         val h = Harness(requested = Mode.ROOT, rootProbeAnswer = BackendProbe(true))
         h.connect()
         h.send(inviteEnvelope())
+        val caps = Capabilities.fromJson(h.transport.lastOf(MessageType.SESSION_ACCEPT).payload.obj("capabilities")!!)
+        assertEquals(InputAction.KEY_CODES, caps.input.keys)
         h.send(openedEnvelope())
         h.send(inputEnvelope(key("Insert"), id = "e-1"))
-        val err = h.transport.lastOf(MessageType.ERROR)
-        assertEquals("UNSUPPORTED_ACTION", err.payload.string("code"))
-        assertEquals("key 'Insert' is not injectable by the active backend", err.payload.string("message"))
-        assertEquals("e-1", err.payload.string("ref"))
         h.send(inputEnvelope(key("F12"), id = "e-2"))
+        h.send(inputEnvelope(key("KeyA"), id = "e-2b"))
         h.send(inputEnvelope(click(), id = "e-3"))
-        assertEquals(listOf<InputAction>(InputAction.Key("F12"), InputAction.PointerClick(0.5, 0.25)), h.root.dispatched)
-        assertEquals(1, h.transport.countOf(MessageType.ERROR))
+        assertEquals(
+            listOf<InputAction>(
+                InputAction.Key("Insert"),
+                InputAction.Key("F12"),
+                InputAction.Key("KeyA"),
+                InputAction.PointerClick(0.5, 0.25),
+            ),
+            h.root.dispatched,
+        )
+        assertEquals(0, h.transport.countOf(MessageType.ERROR))
     }
 
     companion object {

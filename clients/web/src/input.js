@@ -164,6 +164,73 @@ export function resolveKeyCode(key, availableKeys) {
   return null;
 }
 
+// US-layout fallback: KeyboardEvent.key → physical-ish key code.
+const PRINTABLE_KEY_CODES = Object.freeze({
+  ' ': 'Space',
+  '-': 'Minus', _: 'Minus', '=': 'Equal', '+': 'Equal',
+  '[': 'BracketLeft', '{': 'BracketLeft', ']': 'BracketRight', '}': 'BracketRight',
+  '\\': 'Backslash', '|': 'Backslash', ';': 'Semicolon', ':': 'Semicolon',
+  "'": 'Quote', '"': 'Quote', '`': 'Backquote', '~': 'Backquote',
+  ',': 'Comma', '<': 'Comma', '.': 'Period', '>': 'Period', '/': 'Slash', '?': 'Slash',
+  '!': 'Digit1', '@': 'Digit2', '#': 'Digit3', '$': 'Digit4', '%': 'Digit5',
+  '^': 'Digit6', '&': 'Digit7', '*': 'Digit8', '(': 'Digit9', ')': 'Digit0',
+});
+
+/** Map a printable KeyboardEvent.key to a wire key code (US layout). */
+export function keyCodeFromKey(key) {
+  if (typeof key !== 'string') return null;
+  if (key.length === 1) {
+    if (key >= 'a' && key <= 'z') return `Key${key.toUpperCase()}`;
+    if (key >= 'A' && key <= 'Z') return `Key${key}`;
+    if (key >= '0' && key <= '9') return `Digit${key}`;
+    if (PRINTABLE_KEY_CODES[key]) return PRINTABLE_KEY_CODES[key];
+    return null;
+  }
+  if (KEY_EVENT_MAP[key]) return KEY_EVENT_MAP[key];
+  return functionKeyCode(key);
+}
+
+/**
+ * Resolve a hardware keyboard event into a wire key action descriptor.
+ * Preference order: ev.code when it is a protocol key code (desktop direct
+ * control), then ev.key mapped to a code (named keys / US layout fallback).
+ * The result is capability-gated against availableKeys; null means "do not
+ * send a key action".
+ *
+ * @param {{code?: string, key?: string, type?: string, ctrlKey?: boolean, altKey?: boolean, shiftKey?: boolean, metaKey?: boolean}} ev
+ * @param {string[]|Set<string>} availableKeys  plan.keys from host capabilities
+ * @param {{sticky?: Object, action?: 'down'|'up'|'press', supportsDownUp?: boolean}} opts
+ * @returns {{code: string, action: 'down'|'up'|'press', modifiers: string[]} | null}
+ */
+export function resolveKeyEvent(ev, availableKeys, {
+  sticky = {},
+  action,
+  supportsDownUp = true,
+} = {}) {
+  if (!ev || typeof ev !== 'object') return null;
+  const set = availableKeys instanceof Set ? availableKeys : new Set(Array.isArray(availableKeys) ? availableKeys : []);
+  if (set.size === 0) return null;
+  const codeRaw = typeof ev.code === 'string' && KEY_SET.has(ev.code) ? ev.code : null;
+  const fromKey = codeRaw ? null : keyCodeFromKey(ev.key);
+  let code = codeRaw || fromKey;
+  if (!code) return null;
+  if (!set.has(code)) {
+    // Named keys can fall back to the host's D-pad equivalents (TV hosts).
+    const alt = DPAD_FALLBACK[code];
+    if (alt && set.has(alt)) code = alt;
+    else return null;
+  }
+  const mods = mergeModifiers(modifiersFromEvent(ev), sticky);
+  let act = action === 'down' || action === 'up' || action === 'press'
+    ? action
+    : (ev.type === 'keyup' ? 'up' : 'down');
+  if (!supportsDownUp) {
+    if (act === 'up') return null;
+    act = 'press';
+  }
+  return { code, action: act, modifiers: mods };
+}
+
 /** Printable single-character key from a hardware keyboard event (text fallback). */
 export function printableFromKey(key, ev = {}) {
   if (typeof key !== 'string' || key.length !== 1) return null;

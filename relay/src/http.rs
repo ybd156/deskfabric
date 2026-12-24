@@ -12,7 +12,7 @@ use axum::http::request::Parts;
 use axum::http::{HeaderMap, HeaderValue, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{any, delete, get, post};
+use axum::routing::{any, delete, get, patch, post};
 use axum::{Json, Router};
 use serde_json::{json, Value};
 use tower_http::services::{ServeDir, ServeFile};
@@ -311,6 +311,8 @@ fn session_response(status: u16, user: &User, token: &str, expires_at: u64) -> R
         json!({
             "user_id": user.user_id,
             "username": user.username,
+            "role": user.role,
+            "created_at": user.created_at,
             "user_token": token,
             "expires_at": expires_at,
             "proto": PROTO_VERSION,
@@ -379,6 +381,23 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route(
             "/api/v1/controller/pairings/{device_id}",
             delete(controller_unpair),
+        )
+        .route("/api/v1/controller/session", post(controller_session))
+        .route("/api/v1/account/devices", get(account_devices))
+        .route(
+            "/api/v1/account/devices/{device_id}",
+            delete(account_delete_device),
+        )
+        .route("/api/v1/admin/overview", get(admin_overview))
+        .route("/api/v1/admin/users", get(admin_users))
+        .route(
+            "/api/v1/admin/users/{user_id}",
+            patch(admin_patch_user).delete(admin_delete_user),
+        )
+        .route("/api/v1/admin/devices", get(admin_devices))
+        .route(
+            "/api/v1/admin/devices/{device_id}",
+            delete(admin_delete_device),
         )
         .route("/api/{*rest}", any(api_not_found))
         .route("/ws", get(ws::ws_handler))
@@ -902,17 +921,59 @@ async fn controller_pairings(State(st): State<Arc<AppState>>, headers: HeaderMap
         Ok(_) => unreachable!(),
         Err(e) => return e,
     };
-    let out: Vec<Value> = st
-        .store
-        .list_controller_pairings(&ctrl.controller_id)
+    struct Entry {
+        device_id: String,
+        name: String,
+        platform: String,
+        paired_at: Option<u64>,
+        online: bool,
+        source: &'static str,
+    }
+    let mut entries: Vec<Entry> = Vec::new();
+    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+    // Explicit pairings win over account ownership on dedupe, and sort first.
+    for p in st.store.list_controller_pairings(&ctrl.controller_id) {
+        if seen.insert(p.device_id.clone()) {
+            entries.push(Entry {
+                online: is_online_as(&st, &p.device_id, Role::Host),
+                device_id: p.device_id,
+                name: p.name,
+                platform: p.platform,
+                paired_at: Some(p.paired_at),
+                source: "pairing",
+            });
+        }
+    }
+    if let Some(user_id) = &ctrl.user_id {
+        for h in st.store.list_account_hosts(user_id) {
+            if seen.insert(h.device_id.clone()) {
+                entries.push(Entry {
+                    online: is_online_as(&st, &h.device_id, Role::Host),
+                    device_id: h.device_id,
+                    name: h.name,
+                    platform: h.platform,
+                    paired_at: None,
+                    source: "account",
+                });
+            }
+        }
+    }
+    entries.sort_by(|a, b| {
+        b.online
+            .cmp(&a.online)
+            .then_with(|| a.name.cmp(&b.name))
+            .then_with(|| a.device_id.cmp(&b.device_id))
+    });
+    let out: Vec<Value> = entries
         .into_iter()
-        .map(|p| {
+        .map(|e| {
             json!({
-                "device_id": p.device_id,
-                "name": p.name,
-                "platform": p.platform,
-                "paired_at": p.paired_at,
-                "online": is_online_as(&st, &p.device_id, Role::Host),
+                "device_id": e.device_id,
+                "name": e.name,
+                "platform": e.platform,
+                "paired_at": e.paired_at,
+                "online": e.online,
+                "source": e.source,
             })
         })
         .collect();
@@ -1083,7 +1144,14 @@ async fn auth_register(
         Ok(h) => h,
         Err(e) => return err_response(e, "failed to hash password"),
     };
-    let user = match st.store.create_user(&username, &hash) {
+    let role = if st.store.count_users() == 0 || !st.store.has_admin() {
+        "admin"
+    } else if st.config.admin_username.as_deref() == Some(username.as_str()) {
+        "admin"
+    } else {
+        "user"
+    };
+    let user = match st.store.create_user(&username, &hash, role) {
         Ok(u) => u,
         Err(CreateUserError::Taken) => {
             return json_resp(
@@ -1103,7 +1171,7 @@ async fn auth_register(
                 Some(&user.user_id),
                 None,
                 Some(&ip),
-                json!({"username": user.username}),
+                json!({"username": user.username, "role": user.role}),
             );
             session_response(201, &user, &token, expires_at)
         }
@@ -1179,7 +1247,13 @@ async fn auth_me(State(st): State<Arc<AppState>>, headers: HeaderMap) -> Respons
     match user_authed(&st, &headers) {
         Ok(u) => json_resp(
             200,
-            json!({"user_id": u.user_id, "username": u.username, "proto": PROTO_VERSION}),
+            json!({
+                "user_id": u.user_id,
+                "username": u.username,
+                "role": u.role,
+                "created_at": u.created_at,
+                "proto": PROTO_VERSION,
+            }),
         ),
         Err(r) => r,
     }
@@ -1210,4 +1284,393 @@ async fn auth_logout(
         json!({}),
     );
     json_resp(200, json!({"ok": true}))
+}
+
+// ---------------------------------------------------------------------------
+// Controller sessions bound to an account + account device management
+// ---------------------------------------------------------------------------
+
+const CONTROLLER_PLATFORMS: [&str; 5] = ["web", "ios", "windows", "android", "android_tv"];
+
+/// `POST /api/v1/controller/session` — create a controller credential bound to
+/// the calling account, or rotate the token of the caller's existing controller
+/// when `controller_id` (the server-generated `ctl_…` id) is presented.
+async fn controller_session(
+    State(st): State<Arc<AppState>>,
+    ClientIp(ip): ClientIp,
+    headers: HeaderMap,
+    body: Result<Json<Value>, JsonRejection>,
+) -> Response {
+    if let Some(r) = origin_guard(&st, &headers, &ip, "controller/session") {
+        return r;
+    }
+    if let Some(r) = auth_rate_limit(&st, &ip, "controller_session") {
+        return r;
+    }
+    let user = match user_authed(&st, &headers) {
+        Ok(u) => u,
+        Err(r) => return r,
+    };
+    let body = match parse_body(body) {
+        Ok(v) => v,
+        Err(e) => return e,
+    };
+    let name = match body.get("name") {
+        None | Some(Value::Null) => "Controller".to_string(),
+        Some(Value::String(s)) => match valid_display_name(s) {
+            Some(n) => n,
+            None => {
+                return err_response(
+                    ErrorCode::InvalidRequest,
+                    "name must be a 1..64 character string without control characters",
+                )
+            }
+        },
+        Some(_) => return err_response(ErrorCode::InvalidRequest, "name must be a string"),
+    };
+    let platform = match body.get("platform").and_then(|v| v.as_str()) {
+        Some(p) if CONTROLLER_PLATFORMS.contains(&p) => p.to_string(),
+        _ => {
+            return err_response(
+                ErrorCode::InvalidRequest,
+                "platform must be web|ios|windows|android|android_tv",
+            )
+        }
+    };
+    // Optional client-held identity: present the id returned by a previous
+    // call to rotate *that* controller's token. Identity is the generated id,
+    // never the display name (two devices may share a name).
+    let requested_id: Option<String> = match body.get("controller_id") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(s)) if s.starts_with("ctl_") && s.len() <= 48 => Some(s.clone()),
+        Some(_) => {
+            return err_response(
+                ErrorCode::InvalidRequest,
+                "controller_id must be a ctl_... controller id",
+            )
+        }
+    };
+    match st
+        .store
+        .create_or_rotate_controller_for_user(
+            &user.user_id,
+            requested_id.as_deref(),
+            &name,
+            &platform,
+        )
+    {
+        Ok((ctrl, token)) => {
+            st.audit(
+                "controller_session",
+                "controller",
+                Some(&ctrl.controller_id),
+                Some(&user.user_id),
+                Some(&ip),
+                json!({
+                    "platform": ctrl.platform,
+                    "name": ctrl.name,
+                    "user_id": user.user_id,
+                    "rotated": requested_id.is_some(),
+                }),
+            );
+            json_resp(
+                201,
+                json!({
+                    "controller_id": ctrl.controller_id,
+                    "controller_token": token,
+                    "proto": PROTO_VERSION,
+                }),
+            )
+        }
+        Err(e) => err_response(e, "failed to create controller session"),
+    }
+}
+
+/// `GET /api/v1/account/devices` — active hosts owned by the calling account.
+async fn account_devices(State(st): State<Arc<AppState>>, headers: HeaderMap) -> Response {
+    let user = match user_authed(&st, &headers) {
+        Ok(u) => u,
+        Err(r) => return r,
+    };
+    let mut rows = st.store.list_account_devices(&user.user_id);
+    rows.sort_by(|a, b| {
+        let ao = is_online_as(&st, &a.device_id, Role::Host);
+        let bo = is_online_as(&st, &b.device_id, Role::Host);
+        bo.cmp(&ao)
+            .then_with(|| a.name.cmp(&b.name))
+            .then_with(|| a.device_id.cmp(&b.device_id))
+    });
+    let devices: Vec<Value> = rows
+        .into_iter()
+        .map(|d| {
+            json!({
+                "device_id": d.device_id,
+                "name": d.name,
+                "platform": d.platform,
+                "client_version": d.client_version,
+                "online": is_online_as(&st, &d.device_id, Role::Host),
+                "last_seen_at": d.last_seen_at,
+                "created_at": d.created_at,
+                "paired_controllers": d.paired_controllers,
+            })
+        })
+        .collect();
+    json_resp(200, json!({ "devices": devices }))
+}
+
+/// Kick a live WS connection whose token was revoked (error AUTH_FAILED, close 4002).
+fn kick_revoked_conn(st: &AppState, identity: &str, message: &str) {
+    if let Some(conn) = st.hub.conn(identity) {
+        hub::send_error(&conn, ErrorCode::AuthFailed, message, None);
+        conn.outbox.close(close_code::AUTH_FAILED, "AUTH_FAILED: token revoked");
+    }
+}
+
+/// Shared revoke side effects for account/admin device deletion.
+fn finish_device_revoke(
+    st: &AppState,
+    device_id: &str,
+    paired_controllers: &[String],
+    ip: &str,
+    reason: &str,
+) {
+    for cid in paired_controllers {
+        close_session_between(st, device_id, cid, ip);
+    }
+    end_sessions_for(st, device_id, "host_disconnected", Some(reason), ip);
+    kick_revoked_conn(st, device_id, "device revoked; reconnect is not possible");
+}
+
+/// `DELETE /api/v1/account/devices/{device_id}` — revoke one of the account's hosts.
+async fn account_delete_device(
+    State(st): State<Arc<AppState>>,
+    ClientIp(ip): ClientIp,
+    headers: HeaderMap,
+    Path(device_id): Path<String>,
+) -> Response {
+    if let Some(r) = origin_guard(&st, &headers, &ip, "account/devices/delete") {
+        return r;
+    }
+    let user = match user_authed(&st, &headers) {
+        Ok(u) => u,
+        Err(r) => return r,
+    };
+    let Some(paired) = st.store.revoke_device_for_user(&user.user_id, &device_id) else {
+        return err_response(ErrorCode::NotFound, "device not found");
+    };
+    finish_device_revoke(&st, &device_id, &paired, &ip, "device_removed");
+    st.audit(
+        "account_device_delete",
+        "account",
+        Some(&user.user_id),
+        Some(&device_id),
+        Some(&ip),
+        json!({}),
+    );
+    StatusCode::NO_CONTENT.into_response()
+}
+
+// ---------------------------------------------------------------------------
+// Admin (role=admin accounts only)
+// ---------------------------------------------------------------------------
+
+/// Account auth + admin role check: missing/expired token → 401, non-admin → 403.
+fn admin_authed(st: &AppState, headers: &HeaderMap) -> Result<User, Response> {
+    let user = user_authed(st, headers)?;
+    if !user.is_admin() {
+        return Err(err_response(ErrorCode::Forbidden, "admin role required"));
+    }
+    Ok(user)
+}
+
+/// `GET /api/v1/admin/overview`
+async fn admin_overview(State(st): State<Arc<AppState>>, headers: HeaderMap) -> Response {
+    if let Err(r) = admin_authed(&st, &headers) {
+        return r;
+    }
+    let online_devices = st
+        .hub
+        .conns_snapshot()
+        .into_iter()
+        .filter(|c| c.role == Role::Host)
+        .count();
+    json_resp(
+        200,
+        json!({
+            "users": st.store.count_users(),
+            "devices": st.store.count_active_devices(),
+            "online_devices": online_devices,
+            "controllers": st.store.count_active_controllers(),
+            "active_sessions": st.hub.sessions_snapshot().len(),
+        }),
+    )
+}
+
+/// `GET /api/v1/admin/users`
+async fn admin_users(State(st): State<Arc<AppState>>, headers: HeaderMap) -> Response {
+    if let Err(r) = admin_authed(&st, &headers) {
+        return r;
+    }
+    let users: Vec<Value> = st
+        .store
+        .list_admin_users()
+        .into_iter()
+        .map(|u| {
+            json!({
+                "user_id": u.user_id,
+                "username": u.username,
+                "role": u.role,
+                "disabled": u.disabled,
+                "created_at": u.created_at,
+                "devices": u.devices,
+                "controllers": u.controllers,
+            })
+        })
+        .collect();
+    json_resp(200, json!({ "users": users }))
+}
+
+/// `PATCH /api/v1/admin/users/{user_id}` — enable/disable an account.
+async fn admin_patch_user(
+    State(st): State<Arc<AppState>>,
+    ClientIp(ip): ClientIp,
+    headers: HeaderMap,
+    Path(user_id): Path<String>,
+    body: Result<Json<Value>, JsonRejection>,
+) -> Response {
+    if let Some(r) = origin_guard(&st, &headers, &ip, "admin/users/patch") {
+        return r;
+    }
+    let admin = match admin_authed(&st, &headers) {
+        Ok(u) => u,
+        Err(r) => return r,
+    };
+    let body = match parse_body(body) {
+        Ok(v) => v,
+        Err(e) => return e,
+    };
+    let disabled = match body.get("disabled").and_then(|v| v.as_bool()) {
+        Some(b) => b,
+        None => return err_response(ErrorCode::InvalidRequest, "disabled must be a boolean"),
+    };
+    if disabled && user_id == admin.user_id {
+        return err_response(ErrorCode::InvalidRequest, "cannot disable your own account");
+    }
+    let Some(now_disabled) = st.store.set_user_disabled(&user_id, disabled) else {
+        return err_response(ErrorCode::NotFound, "user not found");
+    };
+    let event = if disabled {
+        "admin_user_disable"
+    } else {
+        "admin_user_enable"
+    };
+    st.audit(
+        event,
+        "account",
+        Some(&admin.user_id),
+        Some(&user_id),
+        Some(&ip),
+        json!({"disabled": now_disabled}),
+    );
+    json_resp(200, json!({ "user_id": user_id, "disabled": now_disabled }))
+}
+
+/// `DELETE /api/v1/admin/users/{user_id}` — delete an account and everything it owns.
+async fn admin_delete_user(
+    State(st): State<Arc<AppState>>,
+    ClientIp(ip): ClientIp,
+    headers: HeaderMap,
+    Path(user_id): Path<String>,
+) -> Response {
+    if let Some(r) = origin_guard(&st, &headers, &ip, "admin/users/delete") {
+        return r;
+    }
+    let admin = match admin_authed(&st, &headers) {
+        Ok(u) => u,
+        Err(r) => return r,
+    };
+    if user_id == admin.user_id {
+        return err_response(ErrorCode::InvalidRequest, "cannot delete your own account");
+    }
+    let Some((devices, controllers)) = st.store.delete_user_cascade(&user_id) else {
+        return err_response(ErrorCode::NotFound, "user not found");
+    };
+    for device_id in &devices {
+        end_sessions_for(&st, device_id, "host_disconnected", Some("account_deleted"), &ip);
+        kick_revoked_conn(&st, device_id, "device deleted with its account");
+    }
+    for controller_id in &controllers {
+        end_sessions_for(
+            &st,
+            controller_id,
+            "controller_disconnected",
+            Some("account_deleted"),
+            &ip,
+        );
+        kick_revoked_conn(&st, controller_id, "controller deleted with its account");
+    }
+    st.audit(
+        "admin_user_delete",
+        "account",
+        Some(&admin.user_id),
+        Some(&user_id),
+        Some(&ip),
+        json!({"devices": devices.len(), "controllers": controllers.len()}),
+    );
+    StatusCode::NO_CONTENT.into_response()
+}
+
+/// `GET /api/v1/admin/devices`
+async fn admin_devices(State(st): State<Arc<AppState>>, headers: HeaderMap) -> Response {
+    if let Err(r) = admin_authed(&st, &headers) {
+        return r;
+    }
+    let devices: Vec<Value> = st
+        .store
+        .list_admin_devices()
+        .into_iter()
+        .map(|d| {
+            json!({
+                "device_id": d.device_id,
+                "name": d.name,
+                "platform": d.platform,
+                "client_version": d.client_version,
+                "online": is_online_as(&st, &d.device_id, Role::Host),
+                "owner_user_id": d.owner_user_id,
+                "owner_username": d.owner_username,
+                "last_seen_at": d.last_seen_at,
+                "created_at": d.created_at,
+            })
+        })
+        .collect();
+    json_resp(200, json!({ "devices": devices }))
+}
+
+/// `DELETE /api/v1/admin/devices/{device_id}` — revoke any device (no ownership check).
+async fn admin_delete_device(
+    State(st): State<Arc<AppState>>,
+    ClientIp(ip): ClientIp,
+    headers: HeaderMap,
+    Path(device_id): Path<String>,
+) -> Response {
+    if let Some(r) = origin_guard(&st, &headers, &ip, "admin/devices/delete") {
+        return r;
+    }
+    let admin = match admin_authed(&st, &headers) {
+        Ok(u) => u,
+        Err(r) => return r,
+    };
+    let Some(paired) = st.store.revoke_device(&device_id) else {
+        return err_response(ErrorCode::NotFound, "device not found");
+    };
+    finish_device_revoke(&st, &device_id, &paired, &ip, "device_removed");
+    st.audit(
+        "admin_device_delete",
+        "account",
+        Some(&admin.user_id),
+        Some(&device_id),
+        Some(&ip),
+        json!({}),
+    );
+    StatusCode::NO_CONTENT.into_response()
 }

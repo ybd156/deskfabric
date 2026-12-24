@@ -123,7 +123,9 @@ enum RelayEndpoint {
 /// - `GET  /api/v1/auth/me` (Bearer account token `rdu_...`) → `{user_id, username, proto}`
 /// - `POST /api/v1/auth/logout` (Bearer account token) → `{ok:true}`
 /// - `POST /api/v1/pairing/claim` → `{controller_id, controller_token, host{device_id,name,platform}, proto}`
-/// - `GET  /api/v1/controller/pairings` (Bearer controller token) → `{hosts:[{device_id,name,platform,paired_at,online}]}`
+/// - `POST /api/v1/controller/session` (Bearer account token) → `{controller_id, controller_token, proto}`
+/// - `GET  /api/v1/controller/pairings` (Bearer controller token)
+///   → `{hosts:[{device_id,name,platform,paired_at:number|null,online,source:"pairing"|"account"}]}`
 /// - `DELETE /api/v1/controller/pairings/{device_id}` → 204
 final class ControllerRestClient {
     let baseURL: URL
@@ -175,10 +177,51 @@ final class ControllerRestClient {
             deviceId: hostId,
             name: host.str("name") ?? "",
             platform: host.str("platform") ?? "",
-            pairedAt: Int64(0),
-            online: true
+            pairedAt: 0,
+            online: true,
+            source: HostSource.pairing
         )
         return ClaimResult(credentials: creds, host: info)
+    }
+
+    /// `POST /api/v1/controller/session` (Bearer account token `rdu_...`) → controller credentials.
+    /// Pass `controllerId` (the generated `ctl_…` id saved from an earlier call) to rotate
+    /// that same controller's token; identity is the id, never the display name.
+    func createControllerSession(
+        accountToken: String,
+        name: String = "iPhone 控制端",
+        platform: String = "ios",
+        controllerId: String? = nil
+    ) async throws -> ControllerCredentials {
+        guard Wire.matches(Wire.platformPattern, platform) else {
+            throw ControllerApiError.invalidInput("platform 非法: \(platform)")
+        }
+        guard AccountRules.isValidToken(accountToken) else {
+            throw ControllerApiError.http(status: 401, code: "AUTH_REQUIRED", message: "请先登录中继账号")
+        }
+        let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        let finalName = String((trimmed.isEmpty ? "iPhone 控制端" : trimmed).prefix(64))
+        guard let url = endpoint("api/v1/controller/session") else {
+            throw ControllerApiError.invalidInput("中继地址无效")
+        }
+        var body: JSONDict = ["name": finalName, "platform": platform]
+        if let cid = controllerId, cid.hasPrefix("ctl_") {
+            body["controller_id"] = cid
+        }
+        let data = try await request(method: "POST", url: url, body: body, token: accountToken)
+        guard let obj = Wire.parseObject(data),
+              let controllerId = obj.str("controller_id"),
+              let token = obj.str("controller_token")
+        else { throw ControllerApiError.invalidResponse("控制器会话响应格式错误") }
+        let creds = ControllerCredentials(controllerId: controllerId, controllerToken: token)
+        guard creds.isValid else {
+            throw ControllerApiError.invalidResponse("控制器会话凭据格式错误")
+        }
+        let proto = obj.int("proto") ?? 0
+        guard proto == Wire.proto else {
+            throw ControllerApiError.http(status: 426, code: "UNSUPPORTED_VERSION", message: "中继协议版本不兼容 (proto=\(proto))")
+        }
+        return creds
     }
 
     func listPairings(credentials: ControllerCredentials) async throws -> [HostInfo] {
@@ -201,11 +244,12 @@ final class ControllerRestClient {
                 deviceId: id,
                 name: d.str("name") ?? "",
                 platform: d.str("platform") ?? "",
-                pairedAt: d.int64("paired_at") ?? 0,
-                online: d.bool("online") ?? false
+                pairedAt: d.int64("paired_at"),
+                online: d.bool("online") ?? false,
+                source: HostSource.normalize(d.str("source"))
             ))
         }
-        return out
+        return HostInfo.sort(out)
     }
 
     /// Returns `true` when the pairing existed and was removed (204), `false` on 404.

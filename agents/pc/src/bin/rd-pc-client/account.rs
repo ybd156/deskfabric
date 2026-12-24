@@ -9,7 +9,7 @@ use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
 use std::thread;
 
-use eframe::egui::{self, Align, Layout, RichText};
+use eframe::egui::{self, Align, Color32, CornerRadius, Layout, Margin, RichText, Stroke};
 use rd_pc_agent::client_local::{default_profile_path, load_profile, save_profile, ClientProfile};
 use rd_pc_agent::rest::{AccountSession, RestClient};
 
@@ -207,7 +207,209 @@ impl AccountPanel {
         ctx.request_repaint();
     }
 
-    /// Draw the account card. `relay` is the normalized relay base URL of the page.
+    /// Full-window login / register screen. Drawn only while logged out; it
+    /// contains nothing from the logged-in workspace.
+    pub fn ui_login(&mut self, ctx: &egui::Context, relay: &str, slot: &AccountSlot) {
+        self.poll(ctx, slot);
+        if snapshot(slot).is_logged_in() {
+            return;
+        }
+        egui::CentralPanel::default()
+            .frame(
+                egui::Frame::new()
+                    .fill(theme::BG)
+                    .inner_margin(Margin::symmetric(24, 24)),
+            )
+            .show(ctx, |ui| {
+                let avail_h = ui.available_height();
+                ui.vertical_centered(|ui| {
+                    ui.add_space((avail_h * 0.10).max(12.0));
+                    ui.horizontal(|ui| {
+                        ui.add_space((ui.available_width() - 220.0).max(0.0) / 2.0);
+                        ui.label(
+                            RichText::new("DeskFabric")
+                                .color(theme::TEXT)
+                                .size(26.0)
+                                .strong(),
+                        );
+                        ui.label(
+                            RichText::new("远程桌面")
+                                .color(theme::ACCENT)
+                                .size(26.0)
+                                .strong(),
+                        );
+                    });
+                    ui.add_space(4.0);
+                    ui.label(
+                        RichText::new("Windows 客户端 · 登录后管理你的设备与远程会话")
+                            .color(theme::MUTED)
+                            .size(13.0),
+                    );
+                    ui.add_space(22.0);
+                    ui.allocate_ui_with_layout(
+                        egui::vec2(430.0, 0.0),
+                        Layout::top_down(Align::Center),
+                        |ui| {
+                            self.login_card(ui, ctx, relay);
+                        },
+                    );
+                });
+            });
+    }
+
+    fn login_card(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, relay: &str) {
+        let panel_frame = egui::Frame::new()
+            .fill(theme::PANEL)
+            .stroke(Stroke::new(1.0_f32, theme::BORDER))
+            .corner_radius(CornerRadius::same(14))
+            .inner_margin(Margin::same(24));
+        panel_frame.show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            // Segmented login / register switch.
+            ui.horizontal(|ui| {
+                let tab = |ui: &mut egui::Ui, selected: bool, text: &str| -> bool {
+                    let btn = egui::Button::new(
+                        RichText::new(text)
+                            .size(14.0)
+                            .strong()
+                            .color(if selected {
+                                Color32::WHITE
+                            } else {
+                                theme::MUTED
+                            }),
+                    )
+                    .fill(if selected { theme::ACCENT } else { theme::CARD })
+                    .stroke(Stroke::new(
+                        1.0_f32,
+                        if selected {
+                            theme::ACCENT
+                        } else {
+                            theme::BORDER
+                        },
+                    ))
+                    .corner_radius(CornerRadius::same(8))
+                    .min_size(egui::vec2(116.0, 32.0));
+                    ui.add(btn).clicked()
+                };
+                if tab(ui, !self.register_mode, "登录") && self.register_mode {
+                    self.register_mode = false;
+                    self.error = None;
+                }
+                if tab(ui, self.register_mode, "注册") && !self.register_mode {
+                    self.register_mode = true;
+                    self.error = None;
+                }
+            });
+            ui.add_space(12.0);
+            theme::caption(ui, "账号");
+            ui.add(
+                egui::TextEdit::singleline(&mut self.username)
+                    .hint_text("3–32 位小写字母 / 数字 / . _ -")
+                    .desired_width(f32::INFINITY)
+                    .margin(Margin::symmetric(10, 9)),
+            );
+            ui.add_space(8.0);
+            theme::caption(ui, "密码");
+            let pw_resp = ui.add(
+                egui::TextEdit::singleline(&mut self.password)
+                    .password(true)
+                    .hint_text("至少 8 位")
+                    .desired_width(f32::INFINITY)
+                    .margin(Margin::symmetric(10, 9)),
+            );
+            let enter = pw_resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+            if self.register_mode {
+                ui.add_space(8.0);
+                theme::caption(ui, "邀请码（可选）");
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.signup_code)
+                        .hint_text("中继开启注册码时填写")
+                        .desired_width(f32::INFINITY)
+                        .margin(Margin::symmetric(10, 9)),
+                );
+            }
+            ui.add_space(14.0);
+            let label = if self.register_mode {
+                "注册并登录"
+            } else {
+                "登录"
+            };
+            let can = !self.busy
+                && !self.username.trim().is_empty()
+                && !self.password.is_empty();
+            let mut go = false;
+            let btn = theme::primary_button(label).min_size(egui::vec2(ui.available_width(), 40.0));
+            if ui.add_enabled(can, btn).clicked() || (enter && can) {
+                go = true;
+            }
+            if self.busy {
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    ui.spinner();
+                    ui.label(RichText::new("请求中…").color(theme::MUTED).size(13.0));
+                });
+            }
+            if let Some(err) = self.error.clone() {
+                ui.add_space(6.0);
+                egui::Frame::new()
+                    .fill(theme::ERR_BG)
+                    .stroke(Stroke::new(1.0_f32, theme::DANGER.gamma_multiply(0.5)))
+                    .corner_radius(CornerRadius::same(8))
+                    .inner_margin(Margin::symmetric(10, 8))
+                    .show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        ui.label(RichText::new(err).color(theme::DANGER).size(12.5));
+                    });
+            }
+            if let Some(msg) = self.notice.clone() {
+                ui.add_space(6.0);
+                ui.label(RichText::new(msg).color(theme::SUCCESS).size(12.5));
+            }
+            ui.add_space(10.0);
+            ui.label(
+                RichText::new(format!("中继地址：{relay}"))
+                    .color(theme::MUTED)
+                    .size(11.5),
+            );
+            if go {
+                self.submit(ctx, relay);
+            }
+        });
+    }
+
+    /// Compact logged-in account chip + logout button for the top bar.
+    pub fn ui_account_bar(&mut self, ui: &mut egui::Ui, relay: &str, slot: &AccountSlot) {
+        let state = snapshot(slot);
+        if !state.is_logged_in() {
+            return;
+        }
+        theme::badge(ui, "已登录", theme::SUCCESS, theme::OK_BG);
+        ui.label(
+            RichText::new(state.username.clone())
+                .color(theme::TEXT)
+                .size(13.5)
+                .strong(),
+        );
+        if ui
+            .add(
+                egui::Button::new(RichText::new("退出登录").size(12.5))
+                    .corner_radius(CornerRadius::same(7)),
+            )
+            .clicked()
+        {
+            let token = state.token.clone();
+            let relay = relay.to_string();
+            clear_account(slot, &self.data_dir);
+            self.notice = Some("已退出登录".to_string());
+            self.error = None;
+            thread::spawn(move || {
+                let client = RestClient::new(&relay);
+                let _ = client.account_logout(&token);
+            });
+        }
+    }
+
+    /// Draw the account card (kept for embedding in custom layouts).
     pub fn show(
         &mut self,
         ui: &mut egui::Ui,

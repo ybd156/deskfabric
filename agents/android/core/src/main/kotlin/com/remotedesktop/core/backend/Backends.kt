@@ -114,14 +114,8 @@ object RootCapabilities {
 
     val POINTER: List<String> = listOf("click", "scroll", "drag")
 
-    /** 32 keys: the t3 model's root key list (Insert/End executable but not declared). */
-    val KEYS: List<String> = listOf(
-        "DpadUp", "DpadDown", "DpadLeft", "DpadRight", "DpadCenter",
-        "Back", "Home", "Menu", "Enter", "Escape",
-        "Tab", "Space", "Backspace", "Delete", "PageUp", "PageDown",
-        "ArrowUp", "ArrowDown", "ArrowLeft", "ArrowRight",
-        "F1", "F2", "F3", "F4", "F5", "F6", "F7", "F8", "F9", "F10", "F11", "F12",
-    )
+    /** Full protocol key set (81 keys, PROTOCOL §6.2); root keyevent maps every entry. */
+    val KEYS: List<String> = InputAction.KEY_CODES
 
     val CAPTURE: CaptureCapabilities =
         CaptureCapabilities(com.remotedesktop.core.protocol.CaptureBackendKind.ROOT_SCREENCAP, MAX_FPS, MAX_LONG_EDGE, true)

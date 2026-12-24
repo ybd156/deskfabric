@@ -689,10 +689,89 @@ class ControllerClientTest {
         assertEquals("Pixel 8", hosts[0].name)
         assertEquals(12L, hosts[0].pairedAt)
         assertTrue(hosts[0].online)
+        assertEquals("pairing", hosts[0].source)
         assertEquals("TV", hosts[1].name)
         assertFalse(hosts[1].online)
-        assertEquals(0L, hosts[1].pairedAt)
+        assertNull(hosts[1].pairedAt)
+        assertEquals("pairing", hosts[1].source)
         assertTrue(ControllerRestClient.parsePairingsResponse("{}").isEmpty())
+    }
+
+    @Test
+    fun pairingsResponseParsesAccountSourceAndNullablePairedAt() {
+        val text = """
+            {"hosts":[
+              {"device_id":"dev_0123456789abcdef","name":"Office","platform":"windows","paired_at":null,"online":true,"source":"account"},
+              {"device_id":"dev_fedcba9876543210","name":"Home","platform":"macos","paired_at":1700000000000,"online":false,"source":"pairing"},
+              {"device_id":"dev_aaaaaaaaaaaaaaaa","name":"Legacy","platform":"linux","online":false}
+            ]}
+        """.trimIndent()
+        val hosts = ControllerRestClient.parsePairingsResponse(text)
+        assertEquals(3, hosts.size)
+        assertEquals("Office", hosts[0].name)
+        assertEquals("account", hosts[0].source)
+        assertNull(hosts[0].pairedAt)
+        assertTrue(hosts[0].online)
+        assertEquals("Home", hosts[1].name)
+        assertEquals("pairing", hosts[1].source)
+        assertEquals(1700000000000L, hosts[1].pairedAt)
+        assertEquals("Legacy", hosts[2].name)
+        assertEquals("pairing", hosts[2].source)
+        assertNull(hosts[2].pairedAt)
+    }
+
+    @Test
+    fun controllerSessionResponseParsing() {
+        val good = """
+            {"controller_id":"$ctlId","controller_token":"$token","proto":1}
+        """.trimIndent()
+        val res = ControllerRestClient.parseControllerSessionResponse(good)
+        assertEquals(ctlId, res.controllerId)
+        assertEquals(token, res.controllerToken)
+        assertThrows(ProtocolException::class.java) {
+            ControllerRestClient.parseControllerSessionResponse(good.replace(token, "rdt_short"))
+        }
+        assertThrows(ProtocolException::class.java) {
+            ControllerRestClient.parseControllerSessionResponse(good.replace("\"proto\":1", "\"proto\":2"))
+        }
+        assertThrows(ProtocolException::class.java) {
+            ControllerRestClient.parseControllerSessionResponse("not json")
+        }
+    }
+
+    @Test
+    fun controllerSessionNameDefaults() {
+        assertEquals("iPhone 控制端", ControllerRestClient.sessionName("  iPhone 控制端  ", "ios"))
+        assertEquals("Android 控制端", ControllerRestClient.sessionName("   ", "android"))
+        assertEquals("iPhone 控制端", ControllerRestClient.sessionName("", "ios"))
+        assertEquals(64, ControllerRestClient.sessionName("x".repeat(80), "ios").length)
+    }
+
+    @Test
+    fun hostSourceHelpersAndOrdering() {
+        val account = ControllerHost(
+            deviceId = "dev_aaaaaaaaaaaaaaaa", name = "Alpha", platform = "windows",
+            pairedAt = null, online = true, source = ControllerHosts.SOURCE_ACCOUNT,
+        )
+        val paired = ControllerHost(
+            deviceId = "dev_bbbbbbbbbbbbbbbb", name = "Beta", platform = "macos",
+            pairedAt = 1700000000000L, online = true, source = ControllerHosts.SOURCE_PAIRING,
+        )
+        val offline = ControllerHost(
+            deviceId = "dev_cccccccccccccccc", name = "Aardvark", platform = "linux",
+            pairedAt = null, online = false, source = ControllerHosts.SOURCE_ACCOUNT,
+        )
+        assertEquals("同账号", ControllerHosts.sourceLabel(ControllerHosts.SOURCE_ACCOUNT))
+        assertEquals("已配对", ControllerHosts.sourceLabel(ControllerHosts.SOURCE_PAIRING))
+        assertEquals(ControllerHosts.SOURCE_PAIRING, ControllerHosts.normalizeSource("unknown"))
+        val sorted = ControllerHosts.sortHosts(listOf(offline, paired, account))
+        assertEquals(listOf("dev_aaaaaaaaaaaaaaaa", "dev_bbbbbbbbbbbbbbbb", "dev_cccccccccccccccc"), sorted.map { it.deviceId })
+        val merged = ControllerHosts.mergeHosts(
+            listOf(account),
+            listOf(account.copy(source = ControllerHosts.SOURCE_PAIRING)),
+        )
+        assertEquals(1, merged.size)
+        assertEquals(ControllerHosts.SOURCE_PAIRING, merged[0].source)
     }
 
     @Test
@@ -772,5 +851,109 @@ class ControllerClientTest {
         assertTrue(frame.isKeyframe)
         assertTrue(jpeg.contentEquals(frame.jpeg))
         assertNull(ControllerFrames.tryDecode(ByteArray(10)))
+    }
+
+    // ---- ControllerSessionBinder: token reuse / rebuild (API v1.7) ------------------------
+
+    private fun host(id: String, name: String, online: Boolean, source: String = ControllerHosts.SOURCE_PAIRING) =
+        ControllerHost(
+            deviceId = id, name = name, platform = "android_phone",
+            pairedAt = null, online = online, source = source,
+        )
+
+    @Test
+    fun binderReusesValidTokenWhenListHostsSucceeds() {
+        val existing = ControllerCredentials(ctlId, token)
+        var created = 0
+        val outcome = ControllerSessionBinder.bind(
+            existing = existing,
+            listHosts = { creds ->
+                assertEquals(token, creds.controllerToken)
+                listOf(
+                    host("dev_bbbbbbbbbbbbbbbb", "Offline", online = false),
+                    host("dev_aaaaaaaaaaaaaaaa", "Online", online = true, source = ControllerHosts.SOURCE_ACCOUNT),
+                )
+            },
+            createSession = { _ -> created++; throw AssertionError("must not recreate") },
+        )
+        assertTrue(outcome is ControllerSessionBinder.Outcome.Reused)
+        assertEquals(0, created)
+        assertEquals(listOf("dev_aaaaaaaaaaaaaaaa", "dev_bbbbbbbbbbbbbbbb"), outcome.hosts.map { it.deviceId })
+        assertEquals(existing, outcome.credentials)
+    }
+
+    @Test
+    fun binderCreatesSessionWhenTokenMissing() {
+        val fresh = ControllerCredentials(ctlId, token)
+        var createCalls = 0
+        val outcome = ControllerSessionBinder.bind(
+            existing = null,
+            listHosts = { creds ->
+                assertEquals(fresh, creds)
+                listOf(host(hostId, "Same account", online = true, source = ControllerHosts.SOURCE_ACCOUNT))
+            },
+            createSession = { _ -> createCalls++; fresh },
+        )
+        assertTrue(outcome is ControllerSessionBinder.Outcome.Created)
+        assertEquals(1, createCalls)
+        assertEquals(fresh, outcome.credentials)
+        assertEquals(1, outcome.hosts.size)
+    }
+
+    @Test
+    fun binderRecreatesOn401Or403FromListHosts() {
+        for (code in listOf(ErrorCode.AUTH_REQUIRED, ErrorCode.AUTH_FAILED, ErrorCode.FORBIDDEN)) {
+            val existing = ControllerCredentials(ctlId, token)
+            val fresh = ControllerCredentials("ctl_fedcba9876543210", "rdt_" + "Z".repeat(43))
+            var createCalls = 0
+            var seenPrev: ControllerCredentials? = null
+            val outcome = ControllerSessionBinder.bind(
+                existing = existing,
+                listHosts = { creds ->
+                    if (creds == existing) throw ProtocolException(code, "rejected")
+                    listOf(host(hostId, "After rebuild", online = true))
+                },
+                createSession = { prev -> createCalls++; seenPrev = prev; fresh },
+            )
+            assertTrue(outcome is ControllerSessionBinder.Outcome.Created)
+            assertEquals(1, createCalls)
+            assertEquals(
+                "relay receives the previous generated controller id so the same controller is rotated",
+                ctlId,
+                seenPrev?.controllerId,
+            )
+            assertEquals(fresh, outcome.credentials)
+        }
+    }
+
+    @Test
+    fun binderPropagatesNonAuthErrors() {
+        val existing = ControllerCredentials(ctlId, token)
+        var createCalls = 0
+        val ex = assertThrows(ProtocolException::class.java) {
+            ControllerSessionBinder.bind(
+                existing = existing,
+                listHosts = { throw ProtocolException(ErrorCode.INTERNAL, "boom") },
+                createSession = { _ -> createCalls++; existing },
+            )
+        }
+        assertEquals(ErrorCode.INTERNAL, ex.code)
+        assertEquals(0, createCalls)
+    }
+
+    @Test
+    fun binderRecreatesWhenStoredCredentialsAreMalformed() {
+        val fresh = ControllerCredentials(ctlId, token)
+        var createCalls = 0
+        val outcome = ControllerSessionBinder.bind(
+            existing = ControllerCredentials("ctl_bad", "rdt_short"),
+            listHosts = { listOf(host(hostId, "Fresh", online = true)) },
+            createSession = { prev ->
+                assertEquals("ctl_bad", prev?.controllerId)
+                createCalls++; fresh
+            },
+        )
+        assertTrue(outcome is ControllerSessionBinder.Outcome.Created)
+        assertEquals(1, createCalls)
     }
 }

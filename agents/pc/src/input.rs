@@ -77,7 +77,29 @@ pub fn vk_for_code(code: &str) -> Option<(u16, bool)> {
         "AltRight" => (0xA5, true),
         "MetaLeft" => (0x5B, true),
         "MetaRight" => (0x5C, true),
+        // Desktop key codes (protocol v1.7): letters, digits and OEM punctuation.
+        "Minus" => (0xBD, false),
+        "Equal" => (0xBB, false),
+        "BracketLeft" => (0xDB, false),
+        "BracketRight" => (0xDD, false),
+        "Backslash" => (0xDC, false),
+        "Semicolon" => (0xBA, false),
+        "Quote" => (0xDE, false),
+        "Backquote" => (0xC0, false),
+        "Comma" => (0xBC, false),
+        "Period" => (0xBE, false),
+        "Slash" => (0xBF, false),
         _ => {
+            if let Some(ch) = code.strip_prefix("Key").and_then(|s| s.as_bytes().first().copied()) {
+                if code.len() == 4 && (b'A'..=b'Z').contains(&ch) {
+                    return Some((0x41 + (ch - b'A') as u16, false));
+                }
+            }
+            if let Some(d) = code.strip_prefix("Digit").and_then(|s| s.as_bytes().first().copied()) {
+                if code.len() == 6 && (b'0'..=b'9').contains(&d) {
+                    return Some((0x30 + (d - b'0') as u16, false));
+                }
+            }
             if let Some(n) = code.strip_prefix('F').and_then(|s| s.parse::<u16>().ok()) {
                 if (1..=12).contains(&n) {
                     return Some((0x6F + n, false)); // F1 = 0x70 .. F12 = 0x7B
@@ -614,11 +636,28 @@ mod tests {
         let err = ex
             .execute(
                 &mut fake,
-                &action(serde_json::json!({"kind":"key","code":"KeyC"})),
+                &action(serde_json::json!({"kind":"key","code":"Key1"})),
             )
             .await
             .unwrap_err();
         assert_eq!(err.code(), "UNSUPPORTED_ACTION");
+        // Desktop key codes (v1.7) execute as plain non-extended down/up.
+        fake.take();
+        ex.execute(
+            &mut fake,
+            &action(serde_json::json!({"kind":"key","code":"KeyC","modifiers":["ControlLeft"]})),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            fake.take(),
+            vec![
+                RecordedEvent::Key(0xA2, false, true),
+                RecordedEvent::Key(0x43, false, true),
+                RecordedEvent::Key(0x43, false, false),
+                RecordedEvent::Key(0xA2, false, false),
+            ]
+        );
         let err2 = ex
             .execute(
                 &mut fake,
@@ -645,6 +684,24 @@ mod tests {
         assert_eq!(vk_for_code("F13"), None);
         assert_eq!(vk_for_code("MetaRight"), Some((0x5C, true)));
         assert_eq!(vk_for_code("ShiftLeft"), Some((0xA0, false)));
+        assert_eq!(vk_for_code("KeyA"), Some((0x41, false)));
+        assert_eq!(vk_for_code("KeyZ"), Some((0x5A, false)));
+        assert_eq!(vk_for_code("Digit0"), Some((0x30, false)));
+        assert_eq!(vk_for_code("Digit9"), Some((0x39, false)));
+        assert_eq!(vk_for_code("Minus"), Some((0xBD, false)));
+        assert_eq!(vk_for_code("Equal"), Some((0xBB, false)));
+        assert_eq!(vk_for_code("BracketLeft"), Some((0xDB, false)));
+        assert_eq!(vk_for_code("BracketRight"), Some((0xDD, false)));
+        assert_eq!(vk_for_code("Backslash"), Some((0xDC, false)));
+        assert_eq!(vk_for_code("Semicolon"), Some((0xBA, false)));
+        assert_eq!(vk_for_code("Quote"), Some((0xDE, false)));
+        assert_eq!(vk_for_code("Backquote"), Some((0xC0, false)));
+        assert_eq!(vk_for_code("Comma"), Some((0xBC, false)));
+        assert_eq!(vk_for_code("Period"), Some((0xBE, false)));
+        assert_eq!(vk_for_code("Slash"), Some((0xBF, false)));
+        assert_eq!(vk_for_code("KeyAA"), None);
+        assert_eq!(vk_for_code("Digit10"), None);
+        assert_eq!(vk_for_code("Key1"), None);
         assert_eq!(vk_for_code("nope"), None);
     }
 

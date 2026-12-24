@@ -5,6 +5,8 @@ import android.graphics.BitmapFactory
 import android.graphics.Color
 import android.os.Build
 import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
 import android.os.SystemClock
 import android.text.InputType
 import android.view.Gravity
@@ -28,9 +30,11 @@ import com.remotedesktop.core.controller.ControllerClient
 import com.remotedesktop.core.controller.ControllerCredentials
 import com.remotedesktop.core.controller.ControllerFrame
 import com.remotedesktop.core.controller.ControllerHost
+import com.remotedesktop.core.controller.ControllerHosts
 import com.remotedesktop.core.controller.ControllerInput
 import com.remotedesktop.core.controller.ControllerPlatform
 import com.remotedesktop.core.controller.ControllerRestClient
+import com.remotedesktop.core.controller.ControllerSessionBinder
 import com.remotedesktop.core.controller.ControllerSnapshot
 import com.remotedesktop.core.controller.ControllerStage
 import com.remotedesktop.core.controller.EncryptedControllerCredentialStore
@@ -82,7 +86,18 @@ class ControllerActivity : AppCompatActivity() {
     private var selectedBitrateKbps: Int = StreamOptions.FOLLOW_PRESET
     private var renderedHostsSignature: String? = null
     private var busy = false
+    private var refreshing = false
+    private var registerMode = false
     private var lastSnapshot: ControllerSnapshot = ControllerSnapshot()
+    private val mainHandler = Handler(Looper.getMainLooper())
+    private val refreshTick = object : Runnable {
+        override fun run() {
+            if (account != null && !isFinishing && !isDestroyed) {
+                refreshHosts(manual = false)
+                mainHandler.postDelayed(this, REFRESH_INTERVAL_MS)
+            }
+        }
+    }
 
     // Frame state shared with the touch listener.
     private val frameInFlight = AtomicBoolean(false)
@@ -100,16 +115,19 @@ class ControllerActivity : AppCompatActivity() {
     private val qualityButtons = LinkedHashMap<StreamOption, Button>()
     private val bitrateButtons = LinkedHashMap<StreamOption, Button>()
 
+    private lateinit var loginRoot: View
+    private lateinit var mainRoot: View
     private lateinit var tvStatus: TextView
     private lateinit var tvError: TextView
-    private lateinit var accountBox: LinearLayout
+    private lateinit var tvLoginError: TextView
     private lateinit var pairingScroll: ScrollView
     private lateinit var tvAccount: TextView
     private lateinit var etUsername: EditText
     private lateinit var etPassword: EditText
     private lateinit var etSignupCode: EditText
-    private lateinit var btnLogin: Button
-    private lateinit var btnRegister: Button
+    private lateinit var btnModeLogin: Button
+    private lateinit var btnModeRegister: Button
+    private lateinit var btnSubmit: Button
     private lateinit var btnLogout: Button
     private lateinit var tvHint: TextView
     private lateinit var etRelay: EditText
@@ -153,18 +171,26 @@ class ControllerActivity : AppCompatActivity() {
 
         if (account == null) {
             renderHosts()
-            showStatus(getString(R.string.controller_account_logged_out))
-        } else if (credentials != null) {
-            ensureRest()
-            showStatus("已加载控制端凭据，正在刷新主机列表…")
-            refreshHosts()
         } else {
-            renderHosts()
-            showStatus("未配对：在主机端生成配对码后在此领取")
+            ensureRest()
+            showStatus(if (credentials != null) "正在刷新我的设备…" else "正在绑定账号控制端…")
+            refreshHosts(manual = true)
         }
     }
 
+    override fun onResume() {
+        super.onResume()
+        mainHandler.removeCallbacks(refreshTick)
+        if (account != null) mainHandler.postDelayed(refreshTick, REFRESH_INTERVAL_MS)
+    }
+
+    override fun onPause() {
+        mainHandler.removeCallbacks(refreshTick)
+        super.onPause()
+    }
+
     override fun onDestroy() {
+        mainHandler.removeCallbacks(refreshTick)
         disconnectClient()
         super.onDestroy()
     }
@@ -182,9 +208,84 @@ class ControllerActivity : AppCompatActivity() {
             setPadding(dp(16), dp(12), dp(16), dp(8))
         }
 
+        // ===== Logged-out screen: pure login / register form (no post-login chrome) ==========
+        val loginScroll = ScrollView(this).apply {
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT,
+            )
+            isFillViewport = true
+        }
+        val loginBox = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(4), dp(32), dp(4), dp(16))
+        }
+        loginScroll.addView(loginBox)
+        loginRoot = loginScroll
+        root.addView(loginRoot)
+
+        loginBox.addView(TextView(this).apply {
+            text = "登录控制端"
+            textSize = 24f
+            setTextColor(color(R.color.rd_text))
+            setTypeface(typeface, android.graphics.Typeface.BOLD)
+        })
+        loginBox.addView(TextView(this).apply {
+            text = "登录同一账号即可看到该账号下的所有主机，也可以用配对码添加其他设备。"
+            textSize = 13f
+            setTextColor(color(R.color.rd_text_dim))
+            setPadding(0, dp(4), 0, dp(12))
+        })
+        val modeRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        btnModeLogin = actionButton("登录") { onModeSelected(false) }
+        btnModeLogin.layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+        btnModeRegister = actionButton("注册") { onModeSelected(true) }
+        btnModeRegister.layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+        modeRow.addView(btnModeLogin)
+        modeRow.addView(btnModeRegister)
+        loginBox.addView(modeRow)
+
+        etUsername = EditText(this).apply {
+            hint = getString(R.string.controller_account_hint_username)
+            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_VISIBLE_PASSWORD
+            setSingleLine(true)
+        }
+        loginBox.addView(etUsername)
+        etPassword = EditText(this).apply {
+            hint = getString(R.string.controller_account_hint_password)
+            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD
+            setSingleLine(true)
+        }
+        loginBox.addView(etPassword)
+        etSignupCode = EditText(this).apply {
+            hint = getString(R.string.controller_account_hint_signup_code)
+            inputType = InputType.TYPE_CLASS_TEXT
+            setSingleLine(true)
+            visibility = View.GONE
+        }
+        loginBox.addView(etSignupCode)
+        btnSubmit = actionButton("登录") { onSubmitAccountClicked() }
+        loginBox.addView(btnSubmit)
+        tvLoginError = TextView(this).apply {
+            textSize = 13f
+            setTextColor(color(R.color.rd_error))
+            visibility = View.GONE
+            setPadding(0, dp(8), 0, 0)
+        }
+        loginBox.addView(tvLoginError)
+
+        // ===== Logged-in screen: 我的设备 + pairing + remote session ==========================
+        val main = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT,
+            )
+        }
+        mainRoot = main
+        root.addView(mainRoot)
+
         val titleRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
         titleRow.addView(TextView(this).apply {
-            text = getString(R.string.controller_title)
+            text = "我的设备"
             textSize = 20f
             setTextColor(color(R.color.rd_text))
             layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
@@ -195,7 +296,7 @@ class ControllerActivity : AppCompatActivity() {
             gravity = Gravity.END
         }
         titleRow.addView(tvStatus)
-        root.addView(titleRow)
+        main.addView(titleRow)
 
         tvError = TextView(this).apply {
             textSize = 13f
@@ -203,47 +304,25 @@ class ControllerActivity : AppCompatActivity() {
             visibility = View.GONE
             setPadding(0, dp(4), 0, 0)
         }
-        root.addView(tvError)
+        main.addView(tvError)
 
-        // --- relay account (login / register before pairing) ---------------------------------
-        accountBox = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
-        accountBox.addView(sectionTitle(getString(R.string.controller_account_title)))
+        // --- current account + logout ---------------------------------------------------------
+        val accountRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
         tvAccount = TextView(this).apply {
             text = getString(R.string.controller_account_logged_out)
             textSize = 13f
             setTextColor(color(R.color.rd_text_dim))
             setPadding(0, dp(2), 0, dp(4))
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
         }
-        accountBox.addView(tvAccount)
-        etUsername = EditText(this).apply {
-            hint = getString(R.string.controller_account_hint_username)
-            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_VISIBLE_PASSWORD
-            setSingleLine(true)
-        }
-        accountBox.addView(etUsername)
-        etPassword = EditText(this).apply {
-            hint = getString(R.string.controller_account_hint_password)
-            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD
-            setSingleLine(true)
-        }
-        accountBox.addView(etPassword)
-        etSignupCode = EditText(this).apply {
-            hint = getString(R.string.controller_account_hint_signup_code)
-            inputType = InputType.TYPE_CLASS_TEXT
-            setSingleLine(true)
-        }
-        accountBox.addView(etSignupCode)
-        val accountRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
-        btnLogin = actionButton(getString(R.string.controller_account_action_login)) { onLoginClicked() }
-        btnLogin.layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
-        btnRegister = actionButton(getString(R.string.controller_account_action_register)) { onRegisterClicked() }
-        btnRegister.layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
-        accountRow.addView(btnLogin)
-        accountRow.addView(btnRegister)
-        accountBox.addView(accountRow)
-        root.addView(accountBox)
+        accountRow.addView(tvAccount)
         btnLogout = actionButton(getString(R.string.controller_account_action_logout)) { onLogoutClicked() }
-        root.addView(btnLogout)
+        btnLogout.textSize = 12f
+        accountRow.addView(btnLogout)
+        main.addView(accountRow)
 
         pairingScroll = ScrollView(this).apply {
             layoutParams = LinearLayout.LayoutParams(
@@ -255,18 +334,21 @@ class ControllerActivity : AppCompatActivity() {
             setPadding(0, dp(8), 0, dp(16))
         }
         pairingScroll.addView(content)
-        root.addView(pairingScroll)
+        main.addView(pairingScroll)
 
-        // --- pairing / relay ------------------------------------------------------------------
-        content.addView(sectionTitle(getString(R.string.controller_section_pair)))
-
-        etRelay = EditText(this).apply {
-            hint = getString(R.string.controller_hint_relay)
-            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_URI
-            setSingleLine(true)
-            setText(initialRelay)
+        // --- my devices (paired + same-account hosts) -----------------------------------------
+        content.addView(sectionTitle(getString(R.string.controller_section_hosts)))
+        tvHostsEmpty = TextView(this).apply {
+            text = getString(R.string.controller_hosts_empty)
+            textSize = 13f
+            setTextColor(color(R.color.rd_text_dim))
         }
-        content.addView(etRelay)
+        content.addView(tvHostsEmpty)
+        hostsBox = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        content.addView(hostsBox)
+
+        // --- add device by pairing code / relay -----------------------------------------------
+        content.addView(sectionTitle(getString(R.string.controller_section_pair)))
 
         etCode = EditText(this).apply {
             hint = getString(R.string.controller_hint_code)
@@ -288,7 +370,7 @@ class ControllerActivity : AppCompatActivity() {
         content.addView(btnClaim)
 
         val manageRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
-        btnRefresh = actionButton(getString(R.string.controller_action_refresh)) { refreshHosts() }
+        btnRefresh = actionButton(getString(R.string.controller_action_refresh)) { refreshHosts(manual = true) }
         btnRefresh.layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
         btnForget = actionButton(getString(R.string.controller_action_forget)) { onForgetClicked() }
         btnForget.layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
@@ -296,16 +378,13 @@ class ControllerActivity : AppCompatActivity() {
         manageRow.addView(btnForget)
         content.addView(manageRow)
 
-        // --- hosts ----------------------------------------------------------------------------
-        content.addView(sectionTitle(getString(R.string.controller_section_hosts)))
-        tvHostsEmpty = TextView(this).apply {
-            text = getString(R.string.controller_hosts_empty)
-            textSize = 13f
-            setTextColor(color(R.color.rd_text_dim))
+        etRelay = EditText(this).apply {
+            hint = getString(R.string.controller_hint_relay)
+            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_URI
+            setSingleLine(true)
+            setText(initialRelay)
         }
-        content.addView(tvHostsEmpty)
-        hostsBox = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
-        content.addView(hostsBox)
+        content.addView(etRelay)
 
         // --- remote screen --------------------------------------------------------------------
         content.addView(sectionTitle(getString(R.string.controller_section_screen)))
@@ -515,18 +594,43 @@ class ControllerActivity : AppCompatActivity() {
 
     private fun renderAccountUi() {
         val loggedIn = account != null
-        accountBox.visibility = if (loggedIn) View.GONE else View.VISIBLE
-        pairingScroll.visibility = if (loggedIn) View.VISIBLE else View.GONE
-        btnLogout.visibility = if (loggedIn) View.VISIBLE else View.GONE
+        loginRoot.visibility = if (loggedIn) View.GONE else View.VISIBLE
+        mainRoot.visibility = if (loggedIn) View.VISIBLE else View.GONE
         tvAccount.text = if (loggedIn) {
             getString(R.string.controller_account_logged_in, account?.username ?: "")
         } else {
             getString(R.string.controller_account_logged_out)
         }
+        etSignupCode.visibility = if (!loggedIn && registerMode) View.VISIBLE else View.GONE
+        updateModeButtons()
         val enabled = !busy
-        btnLogin.isEnabled = enabled
-        btnRegister.isEnabled = enabled
+        btnModeLogin.isEnabled = enabled
+        btnModeRegister.isEnabled = enabled
+        btnSubmit.isEnabled = enabled
         btnLogout.isEnabled = enabled
+        btnSubmit.text = when {
+            busy -> if (registerMode) "注册中…" else "登录中…"
+            registerMode -> "注册并登录"
+            else -> "登录"
+        }
+    }
+
+    private fun onModeSelected(register: Boolean) {
+        if (busy) return
+        registerMode = register
+        hideError()
+        renderAccountUi()
+    }
+
+    private fun updateModeButtons() {
+        btnModeLogin.backgroundTintList = ColorStateList.valueOf(
+            color(if (!registerMode) R.color.rd_success else R.color.rd_primary),
+        )
+        btnModeLogin.alpha = if (!registerMode) 1f else 0.7f
+        btnModeRegister.backgroundTintList = ColorStateList.valueOf(
+            color(if (registerMode) R.color.rd_success else R.color.rd_primary),
+        )
+        btnModeRegister.alpha = if (registerMode) 1f else 0.7f
     }
 
     private fun accountUrl(): String? {
@@ -539,47 +643,23 @@ class ControllerActivity : AppCompatActivity() {
         return url
     }
 
-    private fun onLoginClicked() {
+    private fun onSubmitAccountClicked() {
         val username = etUsername.text.toString()
         val password = etPassword.text.toString()
         AccountValidation.usernameError(username)?.let { showError(it); return }
         AccountValidation.passwordError(password)?.let { showError(it); return }
         val url = accountUrl() ?: return
         if (busy) return
-        setBusy(true)
-        lifecycleScope.launch {
-            val result = withContext(Dispatchers.IO) {
-                runCatching { AccountClient(url).login(username, password) }
-            }
-            setBusy(false)
-            result.onSuccess { session ->
-                val creds = AccountCredentials(session.username, session.userToken)
-                runCatching { accountStore.save(creds) }
-                account = creds
-                etPassword.setText("")
-                hideError()
-                renderAccountUi()
-                showStatus("已登录账号：${session.username}")
-                if (credentials != null) {
-                    ensureRest()
-                    refreshHosts()
-                }
-            }.onFailure { showError("登录失败：${describeAccount(it)}") }
-        }
-    }
-
-    private fun onRegisterClicked() {
-        val username = etUsername.text.toString()
-        val password = etPassword.text.toString()
+        val registering = registerMode
         val signupCode = etSignupCode.text.toString().trim().ifEmpty { null }
-        AccountValidation.usernameError(username)?.let { showError(it); return }
-        AccountValidation.passwordError(password)?.let { showError(it); return }
-        val url = accountUrl() ?: return
-        if (busy) return
         setBusy(true)
         lifecycleScope.launch {
             val result = withContext(Dispatchers.IO) {
-                runCatching { AccountClient(url).register(username, password, signupCode) }
+                runCatching {
+                    val client = AccountClient(url)
+                    if (registering) client.register(username, password, signupCode)
+                    else client.login(username, password)
+                }
             }
             setBusy(false)
             result.onSuccess { session ->
@@ -589,12 +669,13 @@ class ControllerActivity : AppCompatActivity() {
                 etPassword.setText("")
                 hideError()
                 renderAccountUi()
-                showStatus("已注册并登录账号：${session.username}")
-                if (credentials != null) {
-                    ensureRest()
-                    refreshHosts()
-                }
-            }.onFailure { showError("注册失败：${describeAccount(it)}") }
+                showStatus(if (registering) "已注册并登录：${session.username}" else "已登录账号：${session.username}")
+                mainHandler.removeCallbacks(refreshTick)
+                mainHandler.postDelayed(refreshTick, REFRESH_INTERVAL_MS)
+                refreshHosts(manual = true)
+            }.onFailure {
+                showError((if (registering) "注册失败：" else "登录失败：") + describeAccount(it))
+            }
         }
     }
 
@@ -602,9 +683,18 @@ class ControllerActivity : AppCompatActivity() {
         if (busy) return
         val current = account
         val url = relayUrlOrDefault()
+        mainHandler.removeCallbacks(refreshTick)
+        disconnectClient()
         runCatching { accountStore.clear() }
+        runCatching { credentialStore.clear() }
         account = null
+        credentials = null
+        restClient = null
+        hosts = emptyList()
+        activeHostId = null
+        renderedHostsSignature = null
         etPassword.setText("")
+        renderHosts()
         renderAccountUi()
         hideError()
         showStatus(getString(R.string.controller_account_logged_out))
@@ -634,11 +724,19 @@ class ControllerActivity : AppCompatActivity() {
     }
 
     private fun clearAccountForLogin(message: String) {
+        mainHandler.removeCallbacks(refreshTick)
+        disconnectClient()
         runCatching { accountStore.clear() }
+        runCatching { credentialStore.clear() }
         account = null
+        credentials = null
+        restClient = null
+        hosts = emptyList()
+        activeHostId = null
+        renderedHostsSignature = null
+        renderHosts()
         renderAccountUi()
         showError(message)
-        showStatus(getString(R.string.controller_account_logged_out))
     }
 
     private fun onClaimClicked() {
@@ -712,33 +810,71 @@ class ControllerActivity : AppCompatActivity() {
         return rest
     }
 
-    private fun refreshHosts() {
-        val creds = credentials
-        if (creds == null) {
-            renderHosts()
-            showStatus("未配对：请先领取配对码")
+    /**
+     * Ensures the account-bound controller token (reuse on 200, recreate on 401/403 or when
+     * missing) and reloads `GET /controller/pairings` (paired + same-account hosts).
+     * [manual] controls busy UI/error text; automatic periodic ticks stay silent.
+     */
+    private fun refreshHosts(manual: Boolean = true) {
+        val acct = account
+        if (acct == null) {
+            renderAccountUi()
             return
         }
         val url = relayUrlOrDefault()
-        persistRelayUrl(url)
-        if (busy) return
-        setBusy(true)
+        if (url.isEmpty()) {
+            if (manual) showError("请检查中继地址设置")
+            return
+        }
+        if (busy || refreshing) return
+        val name = controllerDisplayName()
+        val existing = credentials
+        if (manual) persistRelayUrl(url)
+        refreshing = true
+        if (manual) setBusy(true)
         lifecycleScope.launch {
             val result = withContext(Dispatchers.IO) {
                 runCatching {
-                    val rest = restClient ?: ControllerRestClient(url, creds.controllerToken).also { restClient = it }
-                    rest.token = creds.controllerToken
-                    rest.listPairings()
+                    val rest = ControllerRestClient(url, existing?.controllerToken)
+                    val outcome = ControllerSessionBinder.bind(
+                        existing = existing,
+                        listHosts = { c ->
+                            rest.token = c.controllerToken
+                            rest.listHosts()
+                        },
+                        createSession = { prev ->
+                            rest.createControllerSession(acct.userToken, name, controllerId = prev?.controllerId)
+                        },
+                    )
+                    rest to outcome
                 }
             }
-            setBusy(false)
-            result.onSuccess { list ->
-                hosts = list
+            refreshing = false
+            if (isFinishing || isDestroyed) return@launch
+            if (manual) setBusy(false)
+            result.onSuccess { pair ->
+                val (rest, outcome) = pair
+                restClient = rest
+                if (manual) hideError()
+                if (outcome is ControllerSessionBinder.Outcome.Created) {
+                    credentials = outcome.credentials
+                    val saved = runCatching {
+                        credentialStore.save(outcome.credentials)
+                        true
+                    }.getOrDefault(false)
+                    if (!saved) showError("控制端凭据保存失败，下次刷新会重新绑定")
+                }
+                hosts = outcome.hosts
                 renderedHostsSignature = null
                 renderHosts()
-                hideError()
-                showStatus("已配对主机 ${list.size} 台")
-            }.onFailure { showError("刷新主机失败：${describe(it)}") }
+                showStatus("我的设备 ${hosts.size} 台（在线 ${hosts.count { it.online }} 台）")
+            }.onFailure { t ->
+                if (t is ProtocolException && ControllerSessionBinder.isAccountAuthRejection(t)) {
+                    clearAccountForLogin("账号登录已失效，请重新登录")
+                } else if (manual) {
+                    showError("刷新设备失败：${describeAccount(t)}")
+                }
+            }
         }
     }
 
@@ -770,9 +906,14 @@ class ControllerActivity : AppCompatActivity() {
             showStatus("已断开与 ${host.name} 的连接")
             return
         }
+        if (!host.online) {
+            showStatus("${host.name} 当前离线，无法连接")
+            return
+        }
         val creds = credentials
         if (creds == null) {
-            showError("请先领取配对码完成配对")
+            showError("尚未绑定控制端，请先刷新我的设备")
+            refreshHosts(manual = true)
             return
         }
         val url = relayUrlOrDefault()
@@ -1040,7 +1181,9 @@ class ControllerActivity : AppCompatActivity() {
         } else {
             null
         }
-        return hosts.joinToString(";") { "${it.deviceId}:${it.online}:${it.name}" } + "|" + (active ?: "") + "|" + busy
+        return hosts.joinToString(";") {
+            "${it.deviceId}:${it.online}:${it.name}:${it.platform}:${it.source}:${it.pairedAt}"
+        } + "|" + (active ?: "") + "|" + busy
     }
 
     private fun renderHosts(snapshot: ControllerSnapshot = lastSnapshot) {
@@ -1062,24 +1205,43 @@ class ControllerActivity : AppCompatActivity() {
             }
             val connected = host.deviceId == connectedId
             val info = TextView(this).apply {
-                val paired = if (host.pairedAt > 0) " · 配对于 ${dateFormat.format(Date(host.pairedAt))}" else ""
-                text = "${host.name}\n${host.platform} · ${RemoteControlUi.onlineLabel(host.online)}$paired" +
-                    if (connected) " · 已连接" else ""
+                val pairedAt = host.pairedAt
+                val paired = if (pairedAt != null && pairedAt > 0L) {
+                    " · 配对于 ${dateFormat.format(Date(pairedAt))}"
+                } else {
+                    ""
+                }
+                val sourceLabel = ControllerHosts.sourceLabel(host.source)
+                val state = if (connected) "已连接" else RemoteControlUi.onlineLabel(host.online)
+                text = "${host.name}\n${host.platform} · $sourceLabel · $state$paired"
                 textSize = 13f
                 setTextColor(color(if (host.online) R.color.rd_text else R.color.rd_text_dim))
                 layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
             }
+            if (!host.online) info.alpha = 0.55f
+            if (host.online) {
+                row.setOnClickListener { onConnectClicked(host) }
+            }
             row.addView(info)
-            val connect = actionButton(if (connected) "断开" else "连接") { onConnectClicked(host) }
+            val connect = actionButton(
+                when {
+                    connected -> "断开"
+                    host.online -> "连接"
+                    else -> "离线"
+                },
+            ) { onConnectClicked(host) }
             connect.layoutParams = LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT,
             ).apply { setMargins(dp(4), 0, dp(4), 0) }
             connect.isEnabled = host.online || connected
             connect.alpha = if (connect.isEnabled) 1f else 0.4f
             row.addView(connect)
-            val unpair = actionButton("解除") { onUnpairClicked(host) }
-            unpair.textSize = 12f
-            row.addView(unpair)
+            if (host.source == ControllerHosts.SOURCE_PAIRING) {
+                val unpair = actionButton("解除") { onUnpairClicked(host) }
+                unpair.textSize = 12f
+                unpair.isEnabled = !busy
+                row.addView(unpair)
+            }
             hostsBox.addView(row)
         }
     }
@@ -1099,10 +1261,12 @@ class ControllerActivity : AppCompatActivity() {
         btnClaim.isEnabled = !value
         btnRefresh.isEnabled = !value
         btnForget.isEnabled = !value
-        btnLogin.isEnabled = !value
-        btnRegister.isEnabled = !value
+        btnModeLogin.isEnabled = !value
+        btnModeRegister.isEnabled = !value
+        btnSubmit.isEnabled = !value
         btnLogout.isEnabled = !value
         renderedHostsSignature = null
+        renderAccountUi()
         renderHosts()
     }
 
@@ -1111,8 +1275,17 @@ class ControllerActivity : AppCompatActivity() {
     }
 
     private fun showError(text: String) {
-        tvError.text = text
-        tvError.visibility = View.VISIBLE
+        if (account == null) {
+            tvLoginError.text = text
+            tvLoginError.visibility = View.VISIBLE
+            tvError.text = ""
+            tvError.visibility = View.GONE
+        } else {
+            tvError.text = text
+            tvError.visibility = View.VISIBLE
+            tvLoginError.text = ""
+            tvLoginError.visibility = View.GONE
+        }
     }
 
     private fun hideError() {
@@ -1120,10 +1293,19 @@ class ControllerActivity : AppCompatActivity() {
             tvError.text = ""
             tvError.visibility = View.GONE
         }
+        if (tvLoginError.visibility != View.GONE) {
+            tvLoginError.text = ""
+            tvLoginError.visibility = View.GONE
+        }
     }
 
     private fun describe(t: Throwable): String {
         val msg = t.message?.takeIf { it.isNotBlank() }
         return msg ?: t.javaClass.simpleName
+    }
+
+    companion object {
+        /** Periodic "My devices" refresh interval (matches the phone controller cadence). */
+        private const val REFRESH_INTERVAL_MS = 8_000L
     }
 }

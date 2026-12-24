@@ -22,10 +22,8 @@ struct RootView: View {
         NavigationStack {
             Form {
                 accountSection
+                hostsSection
                 pairSection
-                if model.credentials != nil {
-                    hostsSection
-                }
                 advancedSection
                 statusSection
                 if model.credentials != nil {
@@ -44,7 +42,7 @@ struct RootView: View {
                     Button("刷新") {
                         Task { await model.refreshHosts() }
                     }
-                    .disabled(model.credentials == nil || model.busy)
+                    .disabled(model.accountToken == nil || model.busy)
                 }
             }
         }
@@ -114,14 +112,16 @@ struct RootView: View {
     private var hostsSection: some View {
         Section {
             if model.hosts.isEmpty {
-                Text("暂无已配对主机")
+                Text("暂无设备：登录同一账号的主机会自动出现在这里，也可用配对码添加其他设备")
                     .foregroundStyle(.secondary)
             } else {
                 ForEach(model.hosts) { host in
                     hostRow(host)
                         .swipeActions(edge: .trailing, allowsFullSwipe: false) {
-                            Button("解除", role: .destructive) {
-                                model.unpair(host)
+                            if host.source == HostSource.pairing {
+                                Button("解除", role: .destructive) {
+                                    model.unpair(host)
+                                }
                             }
                         }
                 }
@@ -136,26 +136,38 @@ struct RootView: View {
             }
             .disabled(model.busy)
         } header: {
-            Text("已配对主机")
+            Text("我的设备")
         }
     }
 
     private func hostRow(_ host: HostInfo) -> some View {
-        HStack(spacing: 12) {
-            VStack(alignment: .leading, spacing: 2) {
-                Text(host.name.isEmpty ? host.deviceId : host.name)
-                    .font(.body.weight(.medium))
-                Text("\(Self.platformLabel(host.platform)) · \(host.online ? "在线" : "离线")")
-                    .font(.caption)
-                    .foregroundStyle(host.online ? Color.green : Color.secondary)
-            }
-            Spacer()
-            Button("连接") {
+        Button {
+            if host.online {
                 model.connect(host)
             }
-            .buttonStyle(.borderedProminent)
-            .disabled(!host.online || model.busy)
+        } label: {
+            HStack(spacing: 12) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(host.name.isEmpty ? host.deviceId : host.name)
+                        .font(.body.weight(.medium))
+                    Text("\(Self.platformLabel(host.platform)) · \(host.sourceLabel) · \(host.online ? "在线" : "离线")")
+                        .font(.caption)
+                        .foregroundStyle(host.online ? Color.green : Color.secondary)
+                    if let pairedAt = host.pairedAt, pairedAt > 0 {
+                        Text("配对于 \(Self.pairedAtLabel(pairedAt))")
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                    }
+                }
+                Spacer()
+                Text(host.online ? "连接" : "离线")
+                    .font(.footnote.weight(.semibold))
+                    .foregroundStyle(host.online ? Color.accentColor : Color.secondary)
+            }
+            .opacity(host.online ? 1 : 0.55)
         }
+        .buttonStyle(.plain)
+        .disabled(!host.online || model.busy)
     }
 
     private var statusSection: some View {
@@ -182,6 +194,13 @@ struct RootView: View {
         case "android": return "Android"
         default: return value
         }
+    }
+
+    static func pairedAtLabel(_ timestampMs: Int64) -> String {
+        let date = Date(timeIntervalSince1970: TimeInterval(timestampMs) / 1000.0)
+        let formatter = DateFormatter()
+        formatter.dateFormat = "yyyy-MM-dd HH:mm"
+        return formatter.string(from: date)
     }
 }
 

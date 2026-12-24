@@ -76,7 +76,7 @@ mod tests {
         assert_eq!(c["capture"]["max_long_edge"], 1920);
         assert_eq!(c["capture"]["secure_content_black"], true);
         assert_eq!(c["input"]["pointer"], json!(["move", "click", "down", "up", "scroll", "drag"]));
-        assert_eq!(c["input"]["keys"].as_array().unwrap().len(), 34);
+        assert_eq!(c["input"]["keys"].as_array().unwrap().len(), KEY_CODES.len());
         assert_eq!(c["input"]["key_injection"], "sendinput");
         assert_eq!(c["input"]["text"], "sendinput");
         assert_eq!(c["p2p"], true);

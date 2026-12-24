@@ -80,15 +80,15 @@
     <!-- 控制端（本机作为控制端去控制另一台主机） -->
     <string name="action_open_controller">控制其他设备</string>
     <string name="controller_title">控制端 · 控制其他设备</string>
-    <string name="controller_section_pair">领取配对码（主机端 → 配对控制端 中生成的 6 位数字）</string>
+    <string name="controller_section_pair">配对码添加设备（主机端 → 配对控制端 中生成的 6 位数字）</string>
     <string name="controller_hint_relay">中继地址，例如 http://192.168.1.20:27183</string>
     <string name="controller_hint_code">6 位数字配对码</string>
     <string name="controller_hint_name">本机显示名称（显示在主机端的控制端列表）</string>
     <string name="controller_action_claim">领取配对码</string>
     <string name="controller_action_refresh">刷新主机</string>
     <string name="controller_action_forget">忘记配对（清除凭据）</string>
-    <string name="controller_section_hosts">已配对主机</string>
-    <string name="controller_hosts_empty">暂无已配对主机：先领取配对码</string>
+    <string name="controller_section_hosts">我的设备</string>
+    <string name="controller_hosts_empty">暂无设备：登录同一账号的主机会自动出现在这里，也可用配对码添加其他设备</string>
     <string name="controller_section_screen">远程画面</string>
     <string name="controller_hint_waiting">连接主机后在此显示远程画面</string>
     <string name="controller_hint_watch_only">当前仅可观看（主机未开放输入注入）</string>

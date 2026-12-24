@@ -357,12 +357,44 @@ fn input_action_negative_cases() {
 
 #[test]
 fn key_and_modifier_tables_match_protocol() {
-    assert_eq!(KEY_CODES.len(), 34);
+    assert_eq!(KEY_CODES.len(), 81);
     assert_eq!(KEY_CODES[0], "Enter");
-    assert_eq!(KEY_CODES[KEY_CODES.len() - 1], "F12");
+    assert_eq!(KEY_CODES[KEY_CODES.len() - 1], "Slash");
     assert!(KEY_CODES.contains(&"DpadCenter"));
+    // Newly appended alphanumeric / punctuation keys (browser KeyboardEvent.code).
+    assert_eq!(KEY_CODES[34], "KeyA");
+    assert_eq!(KEY_CODES[59], "KeyZ");
+    assert_eq!(KEY_CODES[60], "Digit0");
+    assert_eq!(KEY_CODES[69], "Digit9");
+    assert_eq!(KEY_CODES[70], "Minus");
+    assert_eq!(KEY_CODES[80], "Slash");
+    assert!(KEY_CODES.contains(&"Backquote"));
+    assert!(KEY_CODES.contains(&"BracketRight"));
     assert_eq!(MODIFIER_CODES.len(), 8);
     assert!(MODIFIER_CODES.contains(&"MetaRight"));
+}
+
+#[test]
+fn new_browser_key_codes_validate_and_unknown_rejected() {
+    // e.g. Ctrl+C: key down "KeyC" with ControlLeft modifier.
+    assert!(validate_action_value(&json!({
+        "kind": "key",
+        "code": "KeyC",
+        "action": "down",
+        "modifiers": ["ControlLeft"]
+    }))
+    .is_ok());
+    for code in ["KeyA", "KeyZ", "Digit0", "Digit9", "Slash"] {
+        assert!(
+            validate_action_value(&json!({"kind": "key", "code": code})).is_ok(),
+            "{code} must validate"
+        );
+    }
+    // Unknown key codes are still rejected.
+    for code in ["KeyAA", "Keya", "Digit10", "Semicolonn"] {
+        let err = validate_action_value(&json!({"kind": "key", "code": code})).unwrap_err();
+        assert_eq!(err.code, ErrorCode::InvalidAction, "{code}");
+    }
 }
 
 // ------------------------------------------------------------- envelope ---

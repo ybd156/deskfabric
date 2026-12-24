@@ -185,6 +185,8 @@ pub struct Conn {
     pub role: Role,
     pub name: String,
     pub platform: String,
+    /// Relay account bound to a controller (`None` for hosts and anonymous controllers).
+    pub user_id: Option<String>,
     pub ip: String,
     pub outbox: Arc<Outbox>,
 }

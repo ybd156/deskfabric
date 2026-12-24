@@ -20,6 +20,7 @@ import java.io.IOException
 /**
  * Blocking REST client for a controller (PROTOCOL §4.5 / §4.6):
  *  - `POST /api/v1/pairing/claim`            → claim a 6-digit pairing code
+ *  - `POST /api/v1/controller/session`       → create/reuse an account-bound controller session
  *  - `GET /api/v1/controller/pairings`       → paired hosts (with `online`)
  *  - `DELETE /api/v1/controller/pairings/{id}` → unpair
  *  - `wsUrl()`                               → `ws(s)://host/ws`
@@ -74,12 +75,57 @@ class ControllerRestClient(
         return result
     }
 
+    /**
+     * Create the controller bound to the logged-in relay account (or rotate the
+     * existing one identified by [controllerId], the generated `ctl_...` id):
+     * `POST /api/v1/controller/session` with the account token (`rdu_...`).
+     * The returned controller token replaces the in-memory [token] and is returned to the
+     * caller for persistence via [ControllerCredentialStore].
+     */
+    fun createControllerSession(
+        accountToken: String,
+        name: String,
+        platform: String = ControllerPlatform.ANDROID,
+        controllerId: String? = null,
+    ): ControllerCredentials {
+        if (!AccountClient.isAccountToken(accountToken)) {
+            throw ProtocolException(ErrorCode.AUTH_REQUIRED, "invalid account token")
+        }
+        val trimmedName = sessionName(name, platform)
+        if (!PLATFORM_REGEX.matches(platform)) {
+            throw ProtocolException(ErrorCode.INVALID_REQUEST, "invalid controller platform: $platform")
+        }
+        val fields = mutableListOf<Pair<String, JsonValue?>>(
+            "name" to Json.str(trimmedName),
+            "platform" to Json.str(platform),
+        )
+        // Identity is the server-generated controller id, never the display
+        // name: presenting a saved ctl_... id rotates that controller's token.
+        val id = controllerId?.trim().orEmpty()
+        if (id.startsWith("ctl_")) fields += "controller_id" to Json.str(id)
+        val body = Json.obj(*fields.toTypedArray())
+        val text = execute(
+            "POST",
+            "/api/v1/controller/session",
+            JsonWriter.write(body),
+            authenticated = false,
+            accountToken = accountToken,
+        )
+        val creds = parseControllerSessionResponse(text)
+        token = creds.controllerToken
+        return creds
+    }
+
     // ---- §4.6 controller pairing management ----------------------------------------------
 
-    fun listPairings(): List<ControllerHost> {
+    /** `GET /api/v1/controller/pairings` (paired hosts + all same-account hosts). */
+    fun listHosts(): List<ControllerHost> {
         val text = execute("GET", "/api/v1/controller/pairings", null, authenticated = true)
         return parsePairingsResponse(text)
     }
+
+    /** Backwards-compatible alias for [listHosts]. */
+    fun listPairings(): List<ControllerHost> = listHosts()
 
     /** Unpair one host. Returns true on `204`, false on `404 NOT_FOUND`. */
     fun unpair(deviceId: String): Boolean {
@@ -191,7 +237,27 @@ class ControllerRestClient(
             return ControllerClaimResult(controllerId, controllerToken, host, proto)
         }
 
-        /** Parse `GET /controller/pairings` 200 response. */
+        /** Parse `POST /controller/session` 201 response and validate credential formats. */
+        fun parseControllerSessionResponse(text: String): ControllerCredentials {
+            val obj = parseObject(text)
+            val controllerId = obj.string("controller_id")
+                ?: throw ProtocolException(ErrorCode.INTERNAL, "controller session response missing 'controller_id'")
+            val controllerToken = obj.string("controller_token")
+                ?: throw ProtocolException(ErrorCode.INTERNAL, "controller session response missing 'controller_token'")
+            val creds = ControllerCredentials(controllerId, controllerToken)
+            creds.validate()
+            val proto = obj.int("proto") ?: Protocol.VERSION
+            if (proto != Protocol.VERSION) throw ProtocolException(ErrorCode.UNSUPPORTED_VERSION, "relay proto $proto")
+            return creds
+        }
+
+        /** Normalized controller display name for `POST /controller/session` (≤64 chars). */
+        fun sessionName(name: String, platform: String): String {
+            val fallback = if (platform == ControllerPlatform.IOS) "iPhone 控制端" else "Android 控制端"
+            return name.trim().ifEmpty { fallback }.take(64)
+        }
+
+        /** Parse `GET /controller/pairings` 200 response (online first). */
         fun parsePairingsResponse(text: String): List<ControllerHost> {
             val obj = parseObject(text)
             val arr = obj.arr("hosts") ?: return emptyList()
@@ -204,11 +270,12 @@ class ControllerRestClient(
                     deviceId = deviceId,
                     name = o.string("name") ?: "",
                     platform = o.string("platform") ?: "",
-                    pairedAt = o.long("paired_at") ?: 0,
+                    pairedAt = o.long("paired_at"),
                     online = o.bool("online") ?: false,
+                    source = ControllerHosts.normalizeSource(o.string("source")),
                 )
             }
-            return out
+            return ControllerHosts.sortHosts(out)
         }
     }
 }

@@ -26,7 +26,7 @@ export const INVALID_ACTIONS = [
   { kind: 'text', text: 'a\u0000b' },
   { kind: 'text', text: 'x'.repeat(1025) },
   { kind: 'text', text: '\u{1F600}'.repeat(1024) + 'x' }, // 4097 UTF-8 bytes
-  { kind: 'key', code: 'KeyA' },
+  { kind: 'key', code: 'KeyAA' },
   { kind: 'key', code: 'Enter', action: 'tap' },
   { kind: 'key', code: 'Enter', modifiers: ['ShiftLeft', 'ShiftRight', 'ControlLeft', 'ControlRight', 'AltLeft'] },
   { kind: 'key', code: 'Enter', modifiers: ['KeyA'] },

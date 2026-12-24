@@ -41,6 +41,7 @@
         <button id="btnLogout" class="btn btn-ghost account-logout" type="button" title="退出登录并关闭当前会话">退出登录</button>
       </div>
       <div class="top-actions">
+        <button id="btnAdmin" class="btn btn-ghost top-admin" type="button" hidden title="后台管理">管理</button>
         <button id="btnFullscreen" class="icon-btn" type="button" aria-label="全屏" aria-pressed="false" title="全屏">
           <svg viewBox="0 0 24 24" width="20" height="20" aria-hidden="true">
             <path d="M4 9V4h5M20 9V4h-5M4 15v5h5M20 15v5h-5" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>
@@ -123,7 +124,7 @@
     <main id="viewHosts" class="view view-hosts" hidden>
       <div class="view-head">
         <div class="view-head-text">
-          <h1>我的主机</h1>
+          <h1>我的设备</h1>
           <p id="hostsSub" class="hint">—</p>
         </div>
         <button id="btnRefresh" class="btn" type="button">刷新</button>
@@ -131,13 +132,13 @@
       <p id="lastClosedNote" class="note note-warn" role="status" hidden></p>
       <div id="hostList" class="host-list" role="list"></div>
       <div id="hostsEmpty" class="empty" hidden>
-        <p class="empty-title">还没有已配对的主机</p>
-        <p class="hint">在主机端生成配对码，回到这里点击下方按钮完成配对。</p>
+        <p class="empty-title">还没有可用的设备</p>
+        <p class="hint">同一账号下的设备会自动出现在这里；也可以在主机端生成配对码，点击下方按钮完成配对。</p>
         <button id="btnPairNew" class="btn btn-primary" type="button">输入配对码</button>
       </div>
       <div class="hosts-foot">
-        <button id="btnAddHost" class="btn btn-primary btn-lg" type="button">＋ 添加主机（输入配对码）</button>
-        <p class="hint">点击设备卡片上的“连接”发起会话；主机端确认后即可看到画面并操作。</p>
+        <button id="btnAddHost" class="btn btn-lg" type="button">＋ 用配对码添加设备</button>
+        <p class="hint">在线设备点击卡片即可一键连接；离线设备暂时无法连接。已配对设备可随时解除配对。</p>
       </div>
     </main>
 
@@ -151,6 +152,10 @@
           <span id="transportBadge" class="pill" data-kind="info" data-state="relay" title="视频帧通道">中继</span>
         </div>
         <button id="btnEndSession" class="btn btn-danger" type="button">结束会话</button>
+      </div>
+
+      <div id="desktopHint" class="desktop-hint" role="status" hidden>
+        <span class="desktop-hint-dot" aria-hidden="true"></span>桌面模式 · 鼠标键盘直控
       </div>
 
       <div id="stage" class="stage" aria-label="远程画面">
@@ -218,6 +223,35 @@
           </div>
         </div>
       </footer>
+    </main>
+
+    <!-- ============================ view: admin ============================ -->
+    <main id="viewAdmin" class="view view-admin" hidden>
+      <div class="view-head">
+        <div class="view-head-text">
+          <h1>后台管理</h1>
+          <p id="adminSub" class="hint">—</p>
+        </div>
+        <div class="row">
+          <button id="btnAdminRefresh" class="btn" type="button">刷新</button>
+          <button id="btnAdminBack" class="btn btn-ghost" type="button">← 返回我的设备</button>
+        </div>
+      </div>
+      <p id="adminMsg" class="note" role="status" hidden></p>
+      <section class="admin-section">
+        <h2>概览</h2>
+        <div id="adminOverview" class="admin-overview"></div>
+      </section>
+      <section class="admin-section">
+        <h2>用户管理</h2>
+        <div id="adminUsersEmpty" class="empty" hidden><p class="empty-title">暂无用户</p></div>
+        <div id="adminUsersList" class="admin-list" role="list"></div>
+      </section>
+      <section class="admin-section">
+        <h2>设备管理</h2>
+        <div id="adminDevicesEmpty" class="empty" hidden><p class="empty-title">暂无设备</p></div>
+        <div id="adminDevicesList" class="admin-list" role="list"></div>
+      </section>
     </main>
   </div>
 
@@ -309,7 +343,7 @@
       <section class="card">
         <h3>6 · 关于与已知限制</h3>
         <p class="hint">远程桌面控制端 v0.1.0 · 协议 v1.5（PROTOCOL.md）。零构建纯静态 PWA，无第三方脚本。</p>
-        <p class="hint">已知限制：协议 v1 的 <code>key</code> 动作不含字母/数字键码，因此 <code>Ctrl+C</code> / <code>Ctrl+V</code> 等“修饰键+字母”组合键暂不支持；字母与符号请用“文字输入”发送。后续协议 v1.x 再评估。</p>
+        <p class="hint">桌面模式（鼠标键盘直控）下支持字母/数字/标点键码与 Ctrl/Alt/Shift/Meta 组合键（需主机端声明对应键码）；触摸设备仍可使用“文字输入”发送中文。</p>
         <h3>本机能力探测</h3>
         <table class="kv" id="capTable"><tbody></tbody></table>
       </section>

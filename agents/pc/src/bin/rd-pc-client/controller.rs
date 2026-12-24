@@ -13,10 +13,11 @@ use rd_pc_agent::client_actions::{
     pointer_scroll, scroll_notches_from_points, text_actions, CapabilityGate,
 };
 use rd_pc_agent::client_local::{
-    default_profile_path, load_profile, normalize_pair_code, normalize_relay_url, parse_pairings,
-    save_profile, ClientProfile, HostEntry,
+    controller_session_decision, default_profile_path, load_profile, normalize_pair_code,
+    normalize_relay_url, parse_pairings, save_profile, ClientProfile, ControllerSessionDecision,
+    HostEntry,
 };
-use rd_pc_agent::rest::{RestClient, RestError};
+use rd_pc_agent::rest::{ControllerSession, RestClient, RestError};
 use rd_pc_agent::ws_client::{WsEvent, WsHandle, WsOptions};
 use serde_json::Value;
 
@@ -25,6 +26,7 @@ use crate::theme;
 
 const DEFAULT_RELAY: &str = "https://relay.683868.xyz";
 const MOVE_INTERVAL: Duration = Duration::from_millis(30);
+const REFRESH_INTERVAL: Duration = Duration::from_secs(8);
 const FPS_WINDOW: Duration = Duration::from_millis(500);
 const FPS_STALE: Duration = Duration::from_millis(1500);
 
@@ -54,6 +56,13 @@ enum HttpMsg {
     },
     Hosts {
         result: Result<Vec<HostEntry>, String>,
+        /// Newly created account-bound controller session to persist.
+        session: Option<ControllerSession>,
+        /// True when the relay rejected the account session (401/403) while
+        /// creating the controller session.
+        auth_expired: bool,
+        /// True when the refresh was triggered by the periodic timer.
+        auto: bool,
     },
     Unpaired {
         device_id: String,
@@ -333,6 +342,37 @@ fn egui_modifiers(mods: &egui::Modifiers) -> Vec<String> {
     out
 }
 
+/// Choose the controller identity (`controller_id`, `controller_token`) used
+/// for a WebSocket session or pairing-management call.
+///
+/// Account-source hosts are driven with the account-bound controller session;
+/// explicitly paired hosts prefer the pairing-claim identity, falling back to
+/// the account session (and vice versa) when one is missing.
+fn pick_connection_identity(
+    profile: &ClientProfile,
+    host: Option<&HostEntry>,
+) -> Option<(String, String)> {
+    let session = if profile.has_session_controller() {
+        Some((
+            profile.session_controller_id.clone(),
+            profile.session_controller_token.clone(),
+        ))
+    } else {
+        None
+    };
+    let paired = if profile.has_controller() {
+        Some((profile.controller_id.clone(), profile.controller_token.clone()))
+    } else {
+        None
+    };
+    let prefer_account = host.map(|h| h.is_account_source()).unwrap_or(false);
+    if prefer_account {
+        session.or(paired)
+    } else {
+        paired.or(session)
+    }
+}
+
 // ---------------------------------------------------------------------------
 // 控制器状态
 // ---------------------------------------------------------------------------
@@ -354,6 +394,7 @@ pub struct Controller {
     hosts: Vec<HostEntry>,
     hosts_busy: bool,
     hosts_loaded: bool,
+    last_refresh: Option<Instant>,
     selected_host: Option<String>,
     unpair_confirm: Option<(String, String)>,
 
@@ -429,6 +470,7 @@ impl Controller {
             hosts: Vec::new(),
             hosts_busy: false,
             hosts_loaded: false,
+            last_refresh: None,
             selected_host: None,
             unpair_confirm: None,
             http_tx,
@@ -463,11 +505,18 @@ impl Controller {
         st
     }
 
-    /// Kick off the first host-list refresh if a controller identity is saved.
+    /// Kick off the first device-list refresh if the account is logged in.
     pub fn bootstrap(&mut self, ctx: &egui::Context) {
-        if self.profile.has_controller() {
+        if snapshot(&self.account).is_logged_in()
+            && (self.profile.has_controller() || self.profile.has_session_controller())
+        {
             self.refresh_hosts(ctx);
         }
+    }
+
+    /// Normalised relay base currently configured (for the login screen).
+    pub fn current_relay(&self) -> String {
+        normalize_relay_url(&self.relay_input).unwrap_or_else(|_| DEFAULT_RELAY.to_string())
     }
 
     fn set_status(&mut self, text: impl Into<String>, tone: Tone) {
@@ -545,46 +594,154 @@ impl Controller {
     }
 
     fn refresh_hosts(&mut self, ctx: &egui::Context) {
+        self.refresh_hosts_inner(ctx, false);
+    }
+
+    fn refresh_hosts_inner(&mut self, ctx: &egui::Context, auto: bool) {
         if self.hosts_busy {
             return;
         }
-        if !self.profile.has_controller() {
-            self.set_status("尚未配对：请先输入 6 位配对码完成配对", Tone::Warn);
+        let acct = snapshot(&self.account);
+        let Some(account_token) = acct.token_opt().map(str::to_string) else {
+            if !auto {
+                self.set_status("请先登录账号，再刷新设备列表", Tone::Warn);
+            }
+            return;
+        };
+        if self.relay_edited() {
+            if !auto {
+                self.set_status(
+                    "中继地址与已保存记录不一致：请重新配对或改回原中继地址",
+                    Tone::Warn,
+                );
+            }
             return;
         }
-        let relay = match self.paired_relay() {
+        let relay = match self.paired_relay().or_else(|_| normalize_relay_url(&self.relay_input)) {
             Ok(r) => r,
             Err(e) => {
-                self.set_status(format!("获取主机列表失败：{e}"), Tone::Err);
+                if !auto {
+                    self.set_status(format!("获取设备列表失败：{e}"), Tone::Err);
+                }
                 return;
             }
         };
-        let token = self.profile.controller_token.clone();
+        let name = {
+            let n = self.controller_name.trim();
+            if n.is_empty() {
+                "PC 控制端".to_string()
+            } else {
+                n.to_string()
+            }
+        };
+        let cached_token = self.profile.session_controller_token.clone();
+        let cached_id = self.profile.session_controller_id.clone();
+        let has_cached = self.profile.has_session_controller();
         self.hosts_busy = true;
         let tx = self.http_tx.clone();
         thread::spawn(move || {
             let client = RestClient::new(&relay);
-            let result = match client.list_controller_pairings(&token) {
-                Ok(v) => parse_pairings(&v),
-                Err(e) => Err(friendly_hosts_error(&e)),
+            let mut created: Option<ControllerSession> = None;
+            let mut auth_expired = false;
+
+            let mut token: Option<String> = if has_cached {
+                Some(cached_token)
+            } else {
+                None
             };
-            let _ = tx.send(HttpMsg::Hosts { result });
+
+            // Decide whether the cached account-bound controller identity can
+            // be reused, or a fresh session must be created.
+            let mut decision = controller_session_decision(has_cached, None);
+            if has_cached {
+                match client.list_controller_pairings(token.as_deref().unwrap_or("")) {
+                    Ok(v) => {
+                        let _ = tx.send(HttpMsg::Hosts {
+                            result: parse_pairings(&v),
+                            session: None,
+                            auth_expired: false,
+                            auto,
+                        });
+                        return;
+                    }
+                    Err(e) => {
+                        decision = controller_session_decision(has_cached, Some(e.is_auth_error()));
+                        if decision == ControllerSessionDecision::Fail {
+                            let _ = tx.send(HttpMsg::Hosts {
+                                result: Err(friendly_hosts_error(&e)),
+                                session: None,
+                                auth_expired: false,
+                                auto,
+                            });
+                            return;
+                        }
+                    }
+                }
+            }
+
+            if decision == ControllerSessionDecision::Recreate {
+                match client.create_controller_session(&account_token, &name, "windows", Some(cached_id.as_str())) {
+                    Ok(s) => {
+                        token = Some(s.controller_token.clone());
+                        created = Some(s);
+                    }
+                    Err(e) => {
+                        auth_expired = e.is_auth_error();
+                        let msg = if auth_expired {
+                            "账号登录已失效，请重新登录".to_string()
+                        } else {
+                            format!("创建控制端会话失败: {e}")
+                        };
+                        let _ = tx.send(HttpMsg::Hosts {
+                            result: Err(msg),
+                            session: None,
+                            auth_expired,
+                            auto,
+                        });
+                        return;
+                    }
+                }
+            }
+
+            let result = match token.as_deref() {
+                Some(t) => match client.list_controller_pairings(t) {
+                    Ok(v) => parse_pairings(&v),
+                    Err(e) => {
+                        if e.is_auth_error() {
+                            auth_expired = true;
+                        }
+                        Err(friendly_hosts_error(&e))
+                    }
+                },
+                None => Err("缺少控制端令牌".to_string()),
+            };
+            let _ = tx.send(HttpMsg::Hosts {
+                result,
+                session: created,
+                auth_expired,
+                auto,
+            });
         });
         ctx.request_repaint();
     }
 
+    fn host_identity(&self, device_id: &str) -> Option<(String, String)> {
+        let host = self.hosts.iter().find(|h| h.device_id == device_id);
+        pick_connection_identity(&self.profile, host)
+    }
+
     fn start_unpair(&mut self, device_id: String, name: String) {
-        if !self.profile.has_controller() {
+        let Some((_, token)) = self.host_identity(&device_id) else {
+            self.set_status("缺少控制端身份，请刷新设备列表后重试", Tone::Warn);
             return;
-        }
-        let relay = match self.paired_relay() {
+        };
+        let relay = match self.paired_relay().or_else(|_| normalize_relay_url(&self.relay_input)) {
             Ok(r) => r,
             Err(e) => {
                 self.set_status(format!("解除配对失败：{e}"), Tone::Err);
                 return;
             }
         };
-        let token = self.profile.controller_token.clone();
         let tx = self.http_tx.clone();
         thread::spawn(move || {
             let client = RestClient::new(&relay);
@@ -661,37 +818,83 @@ impl Controller {
                         }
                     }
                 }
-                HttpMsg::Hosts { result } => {
+                HttpMsg::Hosts {
+                    result,
+                    session,
+                    auth_expired,
+                    auto,
+                } => {
                     self.hosts_busy = false;
-                    self.hosts_loaded = true;
-                    match result {
-                        Ok(list) => {
-                            let online = list.iter().filter(|h| h.online).count();
-                            let prev_selected = self.selected_host.clone();
-                            self.hosts = list;
-                            let still_there = prev_selected
-                                .as_deref()
-                                .map(|id| self.hosts.iter().any(|h| h.device_id == id))
-                                .unwrap_or(false);
-                            if !still_there {
-                                self.selected_host = self
-                                    .hosts
-                                    .iter()
-                                    .find(|h| h.online)
-                                    .or_else(|| self.hosts.first())
-                                    .map(|h| h.device_id.clone());
+                    self.last_refresh = Some(Instant::now());
+                    if let Some(mut s) = session {
+                        // Persist the new account-bound controller identity,
+                        // keeping the logged-in account fields in sync.
+                        self.profile.apply_session_controller(&s);
+                        self.profile.relay_url = self.paired_relay().unwrap_or_else(|_| self.current_relay());
+                        let acct = snapshot(&self.account);
+                        self.profile.account_token = acct.token;
+                        self.profile.account_username = acct.username;
+                        // Keep the package's relay field in sync too.
+                        s.proto = s.proto.max(1);
+                        match save_profile(&self.profile_path, &self.profile) {
+                            Ok(()) => {}
+                            Err(e) => {
+                                self.set_status(
+                                    format!("保存控制端会话失败：{e}"),
+                                    Tone::Err,
+                                );
                             }
-                            self.set_status(
-                                format!(
-                                    "主机列表已刷新：{} 台主机，{} 台在线",
-                                    self.hosts.len(),
-                                    online
-                                ),
-                                Tone::Info,
-                            );
                         }
-                        Err(e) => {
-                            self.set_status(format!("获取主机列表失败：{e}"), Tone::Err);
+                    }
+                    if auth_expired {
+                        clear_account(&self.account, &self.data_dir);
+                        self.hosts.clear();
+                        self.hosts_loaded = false;
+                        self.selected_host = None;
+                        self.set_status("账号登录已失效，请重新登录", Tone::Err);
+                    } else {
+                        let was_loaded = self.hosts_loaded;
+                        let old_summary = (
+                            self.hosts.len(),
+                            self.hosts.iter().filter(|h| h.online).count(),
+                        );
+                        self.hosts_loaded = true;
+                        match result {
+                            Ok(list) => {
+                                let online = list.iter().filter(|h| h.online).count();
+                                let prev_selected = self.selected_host.clone();
+                                self.hosts = list;
+                                let still_there = prev_selected
+                                    .as_deref()
+                                    .map(|id| self.hosts.iter().any(|h| h.device_id == id))
+                                    .unwrap_or(false);
+                                if !still_there {
+                                    self.selected_host = self
+                                        .hosts
+                                        .iter()
+                                        .find(|h| h.online)
+                                        .or_else(|| self.hosts.first())
+                                        .map(|h| h.device_id.clone());
+                                }
+                                let summary_changed = old_summary
+                                    != (self.hosts.len(), online);
+                                if !auto || !was_loaded || summary_changed {
+                                    self.set_status(
+                                        format!(
+                                            "设备列表已刷新：{} 台设备，{} 台在线",
+                                            self.hosts.len(),
+                                            online
+                                        ),
+                                        Tone::Info,
+                                    );
+                                }
+                            }
+                            Err(e) => {
+                                self.hosts_loaded = true;
+                                if !auto || !was_loaded {
+                                    self.set_status(format!("获取设备列表失败：{e}"), Tone::Err);
+                                }
+                            }
                         }
                     }
                 }

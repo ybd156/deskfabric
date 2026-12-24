@@ -1,8 +1,9 @@
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 //! `rd-pc-client` — DeskFabric 的 Windows 原生客户端（eframe/egui，无浏览器/WebView）。
 //!
 //! 同时承担两个角色：
 //! - 「远程控制」：配对中继上的主机、查看已配对主机、建立 WS 会话并显示画面、发送键鼠输入；
-//! - 「本机被控」：启动/停止随包的 `rd-pc-agent.exe` 独立进程、查看日志、生成配对码。
+//! - 「本机被控」：在应用进程内启动/停止被控服务、查看日志、生成配对码。
 //!
 //! 本文件只做参数解析与窗口启动；界面与逻辑在 `app` / `controller` / `host_view` 等模块。
 
@@ -26,7 +27,7 @@ fn print_usage(program: &str) {
 
 页面:
   远程控制  输入 6 位配对码配对主机；查看已配对主机（在线状态）；连接后显示远程画面并发送键鼠输入
-  本机被控  启动/停止随包的 rd-pc-agent.exe 独立进程，查看运行日志，生成 6 位配对码
+  本机被控  在应用内启动/停止被控服务（单 exe，无需额外进程），查看运行日志，生成 6 位配对码
 
 选项:
   --data-dir <目录>   本机数据根目录（默认 %LOCALAPPDATA%\\rd-pc-agent）
@@ -37,9 +38,9 @@ fn print_usage(program: &str) {
 环境变量:
   RDPC_RELAY_URL      可覆盖默认中继地址（默认 https://relay.683868.xyz）
 
-被控程序:
-  默认使用与 rd-pc-client.exe 同目录的 rd-pc-agent.exe；也可在「本机被控」页填写其他路径。
-  被控进程由客户端启动/停止，日志显示在「本机被控」页右侧。
+被控服务:
+  被控服务直接运行在本应用进程内，不需要 rd-pc-agent.exe；关闭应用即停止被控。
+  运行日志显示在「本机被控」页右侧，同时写入 <数据目录>\\host\\host.log。
 
 说明:
   本程序为未签名的 Windows 可执行文件，首次运行可能被 SmartScreen 提示；请确认来源后选择「仍要运行」。
@@ -82,6 +83,10 @@ fn parse_args(args: &[String]) -> Result<Option<PathBuf>, String> {
 }
 
 fn run_gui(data_dir: PathBuf) -> eframe::Result<()> {
+    // Logs from the in-process host thread land in the process-wide ring that
+    // the 「本机被控」 log view reads (`logger::recent_lines`).
+    let log_path = data_dir.join("host").join("host.log");
+    rd_pc_agent::logger::init(rd_pc_agent::logger::Level::Info, Some(log_path), false);
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("DeskFabric 远程桌面")

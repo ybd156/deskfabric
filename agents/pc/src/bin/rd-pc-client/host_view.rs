@@ -1,4 +1,5 @@
-//! 「本机被控」页：启动/停止随包的 `rd-pc-agent.exe`，查看日志与生成配对码。
+//! 「本机被控」页：在应用进程内启动/停止被控服务（`session::run_host`），
+//! 查看日志与生成配对码。不需要额外的 `rd-pc-agent.exe` 子进程。
 
 use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver, Sender};
@@ -10,12 +11,13 @@ use rd_pc_agent::client_local::normalize_relay_url;
 use rd_pc_agent::rest::PairingCode;
 
 use crate::account::{snapshot, AccountPanel, AccountSlot};
-use crate::host_child::{
-    agent_exe_name, generate_pair_code, host_data_dir, resolve_agent_exe, AgentProcess, LOG_CAP,
-};
+use crate::host_child::{generate_pair_code, host_data_dir, InProcHost};
 use crate::theme;
 
 const DEFAULT_RELAY: &str = "https://relay.683868.xyz";
+
+/// Number of recent log lines shown in the host log view (mirrors logger::RING_CAP).
+const LOG_CAP: usize = rd_pc_agent::logger::RING_CAP;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Tone {
@@ -35,11 +37,11 @@ pub struct HostView {
     account: AccountSlot,
     account_panel: AccountPanel,
     host_data_dir: PathBuf,
-    exe_override: String,
     relay_input: String,
     name_input: String,
-    agent: AgentProcess,
-    was_running: bool,
+    host: InProcHost,
+    was_active: bool,
+    started_at: Option<Instant>,
     status: Option<StatusMsg>,
 
     pair_code: Option<PairingCode>,
@@ -54,7 +56,6 @@ pub struct HostView {
 impl HostView {
     pub fn new(client_data_dir: PathBuf, account: AccountSlot) -> Self {
         let host_dir = host_data_dir(&client_data_dir);
-        let exe = resolve_agent_exe("");
         let default_relay = std::env::var("RDPC_RELAY_URL")
             .ok()
             .filter(|s| !s.trim().is_empty())
@@ -69,11 +70,11 @@ impl HostView {
             account,
             account_panel: AccountPanel::new(client_data_dir.clone()),
             host_data_dir: host_dir.clone(),
-            exe_override: String::new(),
             relay_input: default_relay,
             name_input: default_name,
-            agent: AgentProcess::new(exe, host_dir),
-            was_running: false,
+            host: InProcHost::new(host_dir),
+            was_active: false,
+            started_at: None,
             status: None,
             pair_code: None,
             code_received_at: None,
@@ -92,21 +93,29 @@ impl HostView {
     }
 
     fn poll(&mut self, ctx: &egui::Context) {
-        let running = self.agent.is_running();
-        if self.was_running && !running {
-            let note = self
-                .agent
-                .exit_note
-                .clone()
-                .unwrap_or_else(|| "被控进程已退出".to_string());
-            self.set_status(
-                format!("本机被控已退出：{note}（详见右侧日志）"),
-                Tone::Warn,
-            );
+        let st = self.host.poll_state();
+        let active = st.is_active();
+        if self.was_active && !active {
+            let note = st
+                .error()
+                .map(str::to_string)
+                .unwrap_or_else(|| "被控服务已停止".to_string());
+            let tone = if st.error().is_some() {
+                Tone::Err
+            } else {
+                Tone::Warn
+            };
+            self.set_status(format!("本机被控已退出：{note}（详见右侧日志）"), tone);
             self.pair_code = None;
             self.code_received_at = None;
         }
-        self.was_running = running;
+        if !self.was_active && active {
+            self.started_at = Some(Instant::now());
+        }
+        if !active {
+            self.started_at = None;
+        }
+        self.was_active = active;
 
         let mut got_code = false;
         while let Ok(result) = self.code_rx.try_recv() {
@@ -125,7 +134,7 @@ impl HostView {
                 }
             }
         }
-        if got_code || running || self.pair_busy {
+        if got_code || active || self.pair_busy {
             ctx.request_repaint_after(Duration::from_millis(250));
         }
         if self.pair_code_remaining().map(|r| r > 0).unwrap_or(false) {
@@ -142,8 +151,8 @@ impl HostView {
         Some(pc.ttl_s.saturating_sub(elapsed))
     }
 
-    fn start_agent(&mut self, ctx: &egui::Context) {
-        if self.agent.is_running() {
+    fn start_host(&mut self, ctx: &egui::Context) {
+        if self.host.is_active() {
             return;
         }
         let relay = match normalize_relay_url(&self.relay_input) {
@@ -161,30 +170,14 @@ impl HostView {
                 n.to_string()
             }
         };
-        let resolved = resolve_agent_exe(&self.exe_override);
-        if !resolved.is_file() {
-            let msg = format!(
-                "启动失败：找不到被控程序 {}。请将 {} 放到 rd-pc-client.exe 同目录，或在「被控程序路径」填写完整路径。",
-                resolved.display(),
-                agent_exe_name()
-            );
-            self.agent
-                .push_log(format!("[client] {msg}"));
-            self.set_status(msg, Tone::Err);
-            return;
-        }
-        self.agent.exe = resolved;
-        self.agent.exit_note = None;
-        self.agent.last_relay = relay.clone();
-        self.agent.last_name = name.clone();
         self.pair_code = None;
         self.code_received_at = None;
         let account_token = snapshot(&self.account).token_opt().map(str::to_string);
-        match self.agent.start(&relay, &name, account_token.as_deref()) {
+        match self.host.start(&relay, &name, account_token.as_deref()) {
             Ok(()) => {
-                self.was_running = true;
+                self.was_active = true;
                 self.set_status(
-                    format!("已启动本机被控（独立进程）：{name} → {relay}"),
+                    format!("已启动本机被控（应用内后台运行）：{name} → {relay}"),
                     Tone::Ok,
                 );
             }
@@ -195,14 +188,13 @@ impl HostView {
         ctx.request_repaint();
     }
 
-    fn stop_agent(&mut self, ctx: &egui::Context) {
-        let was_running = self.agent.is_running();
-        self.agent.stop();
+    fn stop_host(&mut self, ctx: &egui::Context) {
+        let was_active = self.host.is_active();
+        self.host.stop();
         self.pair_code = None;
         self.code_received_at = None;
-        self.was_running = false;
-        if was_running {
-            self.set_status("已停止本机被控", Tone::Info);
+        if was_active {
+            self.set_status("正在停止本机被控…", Tone::Info);
         }
         ctx.request_repaint();
     }
@@ -241,7 +233,7 @@ impl HostView {
                     theme::heading(ui, "本机被控");
                     ui.label(
                         RichText::new(
-                            "把本机共享给另一台电脑控制。被控运行在独立的 rd-pc-agent.exe 进程中：客户端只负责启动/停止并展示日志，屏幕采集、输入注入与中继连接都由该进程完成；随客户端启动的被控进程会在客户端退出时自动结束。",
+                            "把本机共享给另一台电脑控制。被控服务直接运行在本应用内（无需额外程序）：屏幕采集、输入注入与中继连接都在后台线程完成；关闭本应用即停止被控。",
                         )
                         .color(theme::MUTED)
                         .size(13.0),
@@ -291,16 +283,21 @@ impl HostView {
     }
 
     fn render_process_card(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
-        let running = self.agent.is_running();
+        let st = self.host.poll_state();
+        let active = st.is_active();
+        let label = st.label();
+        let err = st.error().map(str::to_string);
         theme::card().show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.horizontal(|ui| {
-                theme::heading(ui, "被控进程");
+                theme::heading(ui, "被控服务");
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if running {
-                        theme::badge(ui, "运行中", theme::SUCCESS, theme::OK_BG);
+                    if active {
+                        theme::badge(ui, label, theme::SUCCESS, theme::OK_BG);
+                    } else if err.is_some() {
+                        theme::badge(ui, label, theme::DANGER, theme::ERR_BG);
                     } else {
-                        theme::badge(ui, "未运行", theme::MUTED, theme::CARD_HI);
+                        theme::badge(ui, label, theme::MUTED, theme::CARD_HI);
                     }
                 });
             });
@@ -312,45 +309,20 @@ impl HostView {
                     .desired_width(f32::INFINITY),
             );
             ui.add_space(4.0);
-            theme::caption(ui, "本机设备名称（显示在控制端主机列表中）");
+            theme::caption(ui, "本机设备名称（显示在控制端设备列表中）");
             ui.add(
                 egui::TextEdit::singleline(&mut self.name_input)
                     .hint_text("我的 Windows 电脑")
                     .desired_width(f32::INFINITY)
                     .char_limit(48),
             );
-            ui.add_space(4.0);
-            theme::caption(ui, "被控程序路径（留空 = 与 rd-pc-client.exe 同目录的 rd-pc-agent.exe）");
-            ui.add(
-                egui::TextEdit::singleline(&mut self.exe_override)
-                    .hint_text(agent_exe_name())
-                    .desired_width(f32::INFINITY),
-            );
 
-            let resolved = resolve_agent_exe(&self.exe_override);
-            let exists = resolved.is_file();
-            ui.horizontal_wrapped(|ui| {
-                ui.label(RichText::new("将使用：").color(theme::MUTED).size(11.5));
+            if let Some(e) = &err {
+                ui.add_space(2.0);
                 ui.label(
-                    RichText::new(resolved.display().to_string())
-                        .color(if exists { theme::TEXT } else { theme::DANGER })
-                        .size(11.5)
-                        .monospace(),
-                );
-                if exists {
-                    theme::badge(ui, "已找到", theme::SUCCESS, theme::OK_BG);
-                } else {
-                    theme::badge(ui, "未找到", theme::DANGER, theme::ERR_BG);
-                }
-            });
-            if !exists {
-                ui.label(
-                    RichText::new(format!(
-                        "未找到 {}。请把 rd-pc-agent.exe 复制到 rd-pc-client.exe 所在目录，或在上方填写它的完整路径。",
-                        agent_exe_name()
-                    ))
-                    .color(theme::WARNING)
-                    .size(12.0),
+                    RichText::new(format!("上次启动失败：{e}"))
+                        .color(theme::DANGER)
+                        .size(12.0),
                 );
             }
 
@@ -359,20 +331,20 @@ impl HostView {
             let mut do_stop = false;
             ui.horizontal(|ui| {
                 if ui
-                    .add_enabled(!running, theme::primary_button("启动本机被控"))
+                    .add_enabled(st.can_start(), theme::primary_button("启动本机被控"))
                     .clicked()
                 {
                     do_start = true;
                 }
                 if ui
-                    .add_enabled(running, theme::danger_button("停止"))
+                    .add_enabled(st.can_stop(), theme::danger_button("停止"))
                     .clicked()
                 {
                     do_stop = true;
                 }
-                if running {
+                if active {
                     ui.spinner();
-                    if let Some(t) = self.agent.started_at {
+                    if let Some(t) = self.started_at {
                         ui.label(
                             RichText::new(format!("已运行 {}", fmt_uptime(t.elapsed())))
                                 .color(theme::MUTED)
@@ -382,10 +354,10 @@ impl HostView {
                 }
             });
             if do_start {
-                self.start_agent(ctx);
+                self.start_host(ctx);
             }
             if do_stop {
-                self.stop_agent(ctx);
+                self.stop_host(ctx);
             }
             if let Some(st) = self.status.clone() {
                 ui.add_space(2.0);
@@ -480,13 +452,13 @@ impl HostView {
     }
 
     fn render_logs(&mut self, ui: &mut egui::Ui) {
-        let running = self.agent.is_running();
+        let active = self.host.is_active();
         ui.horizontal(|ui| {
             theme::heading(ui, "运行日志");
-            if running {
-                theme::badge(ui, "被控进程运行中", theme::SUCCESS, theme::OK_BG);
+            if active {
+                theme::badge(ui, "被控服务运行中", theme::SUCCESS, theme::OK_BG);
             } else {
-                theme::badge(ui, "被控进程未运行", theme::MUTED, theme::CARD_HI);
+                theme::badge(ui, "被控服务未运行", theme::MUTED, theme::CARD_HI);
             }
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 ui.checkbox(&mut self.auto_scroll, "自动滚动到最新");
@@ -494,8 +466,7 @@ impl HostView {
         });
         ui.label(
             RichText::new(format!(
-                "进程：{}　启动参数：run --relay {} --name {} --data-dir {}（最多保留最近 {} 行）",
-                self.agent.exe.display(),
+                "被控服务在应用内后台运行　中继：{}　设备名：{}　数据目录：{}（最多保留最近 {} 行）",
                 self.relay_input.trim(),
                 self.name_input.trim(),
                 self.host_data_dir.display(),
@@ -512,11 +483,11 @@ impl HostView {
             .inner_margin(egui::Margin::same(10))
             .show(ui, |ui| {
                 ui.set_min_size(ui.available_size());
-                let logs = self.agent.log_tail();
+                let logs = rd_pc_agent::logger::recent_lines();
                 if logs.is_empty() {
                     ui.label(
                         RichText::new(
-                            "暂无日志。点击左侧「启动本机被控」后，被控进程的输出会显示在这里。",
+                            "暂无日志。点击左侧「启动本机被控」后，被控服务的输出会显示在这里。",
                         )
                         .color(theme::MUTED)
                         .size(13.0),

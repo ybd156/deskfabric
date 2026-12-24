@@ -78,6 +78,19 @@ import {
   transportLabel,
   P2P_STATES,
 } from './src/p2p.js?v=20261224b';
+import { detectDesktopModeFromWindow, isMobileUserAgent } from './src/desktop.js?v=20261224b';
+import {
+  formatDeviceList,
+  deviceStatusText,
+  canConnectDevice,
+  canUnpairDevice,
+} from './src/devices.js?v=20261224b';
+import {
+  formatOverview,
+  formatAdminUserList,
+  formatAdminDeviceList,
+  formatAdminError,
+} from './src/admin.js?v=20261224b';
 
 // ---------------------------------------------------------------------------
 // Constants & DOM
@@ -99,7 +112,7 @@ const LS = {
 };
 
 const UI_IDS = [
-  'connDot', 'connText', 'btnFullscreen', 'btnSheet',
+  'topbar', 'connDot', 'connText', 'btnFullscreen', 'btnSheet', 'btnAdmin',
   'accountBox', 'accountName', 'btnLogout',
   'viewAuth', 'authTitle', 'authTabs', 'tabLogin', 'tabRegister', 'authForm',
   'authUsername', 'authPassword', 'authInvite', 'authSignupCode', 'btnAuthSubmit', 'authMsg',
@@ -115,6 +128,9 @@ const UI_IDS = [
   'streamFps', 'streamQuality', 'streamBitrate', 'streamFpsNote',
   'relayUrl', 'btnApplyRelay', 'btnResetRelay', 'deviceTable', 'btnForget',
   'cardStats', 'statTable', 'btnResetStats', 'logList', 'btnClearLog', 'capTable',
+  'desktopHint',
+  'viewAdmin', 'adminSub', 'btnAdminRefresh', 'btnAdminBack', 'adminMsg',
+  'adminOverview', 'adminUsersEmpty', 'adminUsersList', 'adminDevicesEmpty', 'adminDevicesList',
 ];
 const ui = {};
 for (const id of UI_IDS) ui[id] = document.getElementById(id);
@@ -173,6 +189,8 @@ let pairBusy = false;
 let pairOverride = false; // "add host" while already paired
 let accountToken = '';
 let accountUsername = '';
+let accountRole = 'user';
+let accountUserId = '';
 let accountReady = false; // boot: stored account session resolved (or absent)
 let accountChecking = false; // boot: GET /auth/me validation in flight
 let authTab = 'login'; // login | register
@@ -186,6 +204,15 @@ let logLines = [];
 let hostsSig = '';
 let keyRowSig = '';
 let capRows = null;
+let hostsLoading = false;
+let hostsRefreshTimer = null;
+let desktopMode = false;
+let adminOpen = false;
+let adminLoading = false;
+let adminBusy = false;
+let adminLoaded = false;
+let adminData = { overview: null, users: [], devices: [] };
+let adminError = null;
 
 const stats = createStats();
 const reconnect = createReconnect();
@@ -314,12 +341,30 @@ function render() {
   planRef = selectInputPlan(state);
   const phase = state.phase;
   const needAuth = !accountReady || !accountToken;
-  const view = needAuth ? 'auth' : pairOverride && state.token && phase === 'hosts' ? 'pair' : phase === 'pairing' ? 'pair' : phase === 'hosts' ? 'hosts' : 'session';
+  const wantAdmin = !needAuth && adminOpen && accountRole === 'admin';
+  const view = needAuth
+    ? 'auth'
+    : wantAdmin
+      ? 'admin'
+      : pairOverride && state.token && phase === 'hosts'
+        ? 'pair'
+        : phase === 'pairing'
+          ? 'pair'
+          : phase === 'hosts'
+            ? 'hosts'
+            : 'session';
   document.body.dataset.view = view;
+  document.body.dataset.desktop = desktopMode ? 'true' : 'false';
+  document.body.classList.toggle('is-desktop', desktopMode);
+  document.body.classList.toggle('is-auth-view', view === 'auth');
   ui.viewAuth.hidden = view !== 'auth';
   ui.viewPair.hidden = view !== 'pair';
   ui.viewHosts.hidden = view !== 'hosts';
   ui.viewSession.hidden = view !== 'session';
+  if (ui.viewAdmin) ui.viewAdmin.hidden = view !== 'admin';
+  if (ui.topbar) ui.topbar.hidden = view === 'auth';
+  if (ui.btnAdmin) ui.btnAdmin.hidden = !(accountRole === 'admin' && view !== 'auth' && view !== 'admin');
+  if (view === 'auth' && ui.dock) ui.dock.hidden = true;
 
   const conn = state.link === 'ready' ? 'online' : state.link === 'connecting' || state.link === 'authenticating' ? 'connecting' : 'offline';
   ui.connDot.dataset.state = conn;
@@ -329,6 +374,7 @@ function render() {
   renderPair();
   renderHosts();
   renderSession();
+  renderAdmin();
   renderSheet();
 }
 
@@ -371,8 +417,11 @@ function renderPair() {
 }
 
 function renderHosts() {
+  if (!ui.hostList) return;
   const platformLabel = CONTROLLER_PLATFORM_LABELS[state.platform] || state.platform || '—';
-  ui.hostsSub.textContent = `${state.controllerName || '本机'} · ${platformLabel} · ${state.hosts.length} 台主机`;
+  const devices = formatDeviceList(state.hosts);
+  const onlineCount = devices.filter((d) => d.online).length;
+  ui.hostsSub.textContent = `${state.controllerName || '本机'} · ${platformLabel} · 共 ${devices.length} 台设备（${onlineCount} 台在线）`;
 
   let note = null;
   if (state.notice) note = { kind: state.notice.kind, text: state.notice.text };
@@ -386,34 +435,48 @@ function renderHosts() {
     ui.lastClosedNote.dataset.kind = note.kind === 'error' ? 'error' : 'info';
   }
 
-  ui.hostsEmpty.hidden = state.hosts.length > 0;
-  ui.hostList.hidden = state.hosts.length === 0;
-  ui.btnAddHost.hidden = state.hosts.length === 0;
+  ui.hostsEmpty.hidden = devices.length > 0 || hostsLoading;
+  ui.hostList.hidden = devices.length === 0;
+  if (ui.btnAddHost) ui.btnAddHost.hidden = false;
 
-  const sig = JSON.stringify(state.hosts.map((h) => [h.device_id, h.name, h.platform, !!h.online, h.paired_at]));
+  const sig = JSON.stringify(devices.map((h) => [h.device_id, h.name, h.platform, !!h.online, h.paired_at, h.source]));
   if (sig === hostsSig) return;
   hostsSig = sig;
   ui.hostList.textContent = '';
-  for (const h of state.hosts) ui.hostList.appendChild(hostRow(h));
+  for (const h of devices) ui.hostList.appendChild(hostRow(h));
 }
 
 function hostRow(h) {
   const card = document.createElement('div');
-  card.className = 'host-card';
+  card.className = `host-card ${h.online ? 'is-online' : 'is-offline'}`;
   card.setAttribute('role', 'listitem');
   card.dataset.deviceId = h.device_id;
+  card.dataset.source = h.source;
+  if (h.online) {
+    card.dataset.action = 'connect';
+    card.tabIndex = 0;
+    card.title = '点击连接该设备';
+  } else {
+    card.setAttribute('aria-disabled', 'true');
+  }
 
   const icon = document.createElement('div');
   icon.className = 'host-icon';
   icon.dataset.platform = h.platform || 'unknown';
   icon.setAttribute('aria-hidden', 'true');
-  icon.textContent = h.platform === 'android_tv' ? 'TV' : h.platform === 'windows' ? 'PC' : h.platform === 'android' ? '手机' : '?';
+  icon.textContent = h.platform === 'android_tv' ? 'TV' : h.platform === 'windows' ? 'PC' : h.platform === 'android' ? '手机' : h.platform === 'ios' ? 'iOS' : h.platform === 'web' ? 'Web' : '?';
 
   const main = document.createElement('div');
   main.className = 'host-main';
+  const titleRow = document.createElement('div');
+  titleRow.className = 'host-title-row';
   const name = document.createElement('div');
   name.className = 'host-name';
   name.textContent = h.name;
+  const badge = document.createElement('span');
+  badge.className = `badge ${h.badge.className}`;
+  badge.textContent = h.badge.label;
+  titleRow.append(name, badge);
   const meta = document.createElement('div');
   meta.className = 'host-meta';
   const dot = document.createElement('span');
@@ -421,10 +484,10 @@ function hostRow(h) {
   dot.dataset.state = h.online ? 'online' : 'offline';
   const metaText = document.createElement('span');
   metaText.className = 'host-meta-text';
-  const paired = h.paired_at ? new Date(h.paired_at).toLocaleDateString() : '—';
-  metaText.textContent = `${hostPlatformLabel(h.platform)} · ${h.online ? '在线' : '离线'} · 配对于 ${paired}`;
+  const paired = h.paired_at ? ` · 配对于 ${new Date(h.paired_at).toLocaleDateString()}` : '';
+  metaText.textContent = `${hostPlatformLabel(h.platform)} · ${deviceStatusText(h)}${h.source === 'pairing' ? paired : ''}`;
   meta.append(dot, metaText);
-  main.append(name, meta);
+  main.append(titleRow, meta);
 
   const actions = document.createElement('div');
   actions.className = 'host-actions';
@@ -432,15 +495,20 @@ function hostRow(h) {
   connect.type = 'button';
   connect.className = 'btn btn-primary';
   connect.dataset.action = 'connect';
-  connect.textContent = '连接';
-  const unpair = document.createElement('button');
-  unpair.type = 'button';
-  unpair.className = 'btn btn-ghost';
-  unpair.dataset.action = 'unpair';
-  unpair.setAttribute('aria-label', `解除与 ${h.name} 的配对`);
-  unpair.title = '解除配对';
-  unpair.textContent = '解除';
-  actions.append(connect, unpair);
+  connect.textContent = h.online ? '连接' : '离线';
+  connect.disabled = !h.online;
+  connect.setAttribute('aria-label', h.online ? `连接 ${h.name}` : `${h.name} 当前离线`);
+  actions.append(connect);
+  if (canUnpairDevice(h)) {
+    const unpair = document.createElement('button');
+    unpair.type = 'button';
+    unpair.className = 'btn btn-ghost';
+    unpair.dataset.action = 'unpair';
+    unpair.setAttribute('aria-label', `解除与 ${h.name} 的配对`);
+    unpair.title = '解除配对';
+    unpair.textContent = '解除配对';
+    actions.append(unpair);
+  }
 
   card.append(icon, main, actions);
   return card;
@@ -477,25 +545,26 @@ function renderSession() {
   ui.dock.hidden = !streaming || watch;
   ui.textBar.hidden = !(streaming && textOpen && plan.canText);
   document.body.dataset.mode = mode;
+  if (ui.desktopHint) ui.desktopHint.hidden = !(desktopMode && streaming);
 
   // Mode tabs
   const modes = streaming ? input.allowedModes(plan, state.host && state.host.platform) : [];
   for (const btn of ui.modeSeg.querySelectorAll('button[data-mode]')) {
     const m = btn.dataset.mode;
-    btn.hidden = !modes.includes(m);
+    btn.hidden = desktopMode || !modes.includes(m);
     const active = m === mode;
     btn.classList.toggle('active', active);
     btn.setAttribute('aria-selected', active ? 'true' : 'false');
   }
-  ui.modeSeg.hidden = modes.length === 0;
+  ui.modeSeg.hidden = desktopMode || modes.length === 0;
 
   // Modifier + edit keys (only when key injection is declared)
-  ui.modRow.hidden = !plan.canKeys;
+  ui.modRow.hidden = desktopMode || !plan.canKeys;
   ui.keyRow.hidden = !plan.canKeys;
   renderKeyRow(plan);
-  ui.dpad.hidden = !plan.canKeys;
+  ui.dpad.hidden = desktopMode || !plan.canKeys;
   for (const b of ui.dpad.querySelectorAll('[data-key]')) b.hidden = !plan.keys.includes(b.dataset.key);
-  ui.trackpadRow.hidden = mode !== 'trackpad';
+  ui.trackpadRow.hidden = desktopMode || mode !== 'trackpad';
 
   // Trackpad buttons: disable what the host does not accept
   ui.btnLeft.disabled = !plan.canClick && !plan.canDownUp;
@@ -506,6 +575,7 @@ function renderSession() {
 
   ui.btnKeyboard.hidden = !plan.canText;
   ui.btnKeyboard.setAttribute('aria-pressed', textOpen ? 'true' : 'false');
+  ui.btnKeyboard.title = desktopMode ? '打开文字输入条（中文输入法）' : '打开文字输入条（软键盘 + 中文输入法）';
 }
 
 function renderKeyRow(plan) {
@@ -772,6 +842,12 @@ function isAccountAuthError(err) {
 function clearAccountStorage() {
   accountToken = '';
   accountUsername = '';
+  accountRole = 'user';
+  accountUserId = '';
+  adminOpen = false;
+  adminLoaded = false;
+  adminData = { overview: null, users: [], devices: [] };
+  adminError = null;
   lsDel(LS.accountToken);
   lsDel(LS.accountUsername);
 }
@@ -779,12 +855,35 @@ function clearAccountStorage() {
 function applyAccountSession(res, fallbackUsername = '') {
   accountToken = res.user_token;
   accountUsername = typeof res.username === 'string' && res.username ? res.username : fallbackUsername;
+  accountRole = 'user';
+  accountUserId = typeof res.user_id === 'string' ? res.user_id : '';
+  adminOpen = false;
+  adminLoaded = false;
+  adminData = { overview: null, users: [], devices: [] };
+  adminError = null;
   lsSet(LS.accountToken, accountToken);
   lsSet(LS.accountUsername, accountUsername);
   accountReady = true;
   accountChecking = false;
   authBusy = false;
   authNotice = null;
+}
+
+/** GET /api/v1/auth/me → refresh role/user id (throws only on account-auth loss). */
+async function refreshAccountProfile() {
+  if (!accountToken) return;
+  try {
+    const me = await api.me(accountToken);
+    if (typeof me.user_id === 'string' && me.user_id) accountUserId = me.user_id;
+    if (typeof me.username === 'string' && me.username && me.username !== accountUsername) {
+      accountUsername = me.username;
+      lsSet(LS.accountUsername, accountUsername);
+    }
+    accountRole = me.role === 'admin' ? 'admin' : 'user';
+  } catch (err) {
+    if (isAccountAuthError(err)) throw err;
+    log('获取账号信息失败：' + accountErrorText(err));
+  }
 }
 
 async function onAuthSubmit(ev) {
@@ -816,10 +915,15 @@ async function onAuthSubmit(ev) {
     log(`${register ? '注册并登录' : '登录'}成功：${accountUsername}`);
     showToast(register ? '注册成功，已登录' : '登录成功', 'info', 1800);
     render();
-    if (state.token) {
-      startSocket();
-      refreshHosts();
+    try {
+      await refreshAccountProfile();
+    } catch {
+      /* profile is best-effort; the token itself is valid */
     }
+    render();
+    await refreshHosts();
+    if (state.token) startSocket();
+    render();
   } catch (err) {
     authBusy = false;
     const msg = accountErrorText(err);
@@ -831,6 +935,16 @@ async function onAuthSubmit(ev) {
 
 function handleAccountAuthLost(text) {
   clearAccountStorage();
+  clearIdentityStorage();
+  adminOpen = false;
+  if (ws) {
+    ws.destroy();
+    ws = null;
+  }
+  reconnect.cancel();
+  stopPing();
+  stopSessionLocal();
+  dispatch({ type: 'logout' });
   accountReady = true;
   accountChecking = false;
   authBusy = false;
@@ -853,6 +967,8 @@ async function resolveAccountAtBoot() {
     const me = await api.me(storedToken);
     accountToken = storedToken;
     accountUsername = typeof me.username === 'string' && me.username ? me.username : storedUsername;
+    accountUserId = typeof me.user_id === 'string' ? me.user_id : '';
+    accountRole = me.role === 'admin' ? 'admin' : 'user';
     if (accountUsername && accountUsername !== storedUsername) lsSet(LS.accountUsername, accountUsername);
     accountReady = true;
   } catch (err) {
@@ -894,10 +1010,12 @@ async function onLogout() {
     ws = null;
   }
   stopSessionLocal();
-  dispatch({ type: 'suspend' });
-  dispatch({ type: 'session.cancel' });
+  dispatch({ type: 'logout' });
   closeSheet();
   clearAccountStorage();
+  clearIdentityStorage();
+  pairOverride = false;
+  adminOpen = false;
   accountReady = true;
   accountChecking = false;
   authBusy = false;
@@ -987,19 +1105,57 @@ async function onPairSubmit(ev) {
   }
 }
 
-let hostsLoading = false;
+function saveControllerIdentity({ controllerId, token, platform, name }) {
+  lsSet(LS.token, token);
+  postNative({ op: 'token.set', value: token });
+  lsSet(LS.id, controllerId);
+  lsSet(LS.platform, platform);
+  lsSet(LS.name, name);
+  dispatch({ type: 'config.loaded', token, controllerId, platform, controllerName: name, relayBase });
+}
+
+/**
+ * Ensure the logged-in account has a web controller token, then return the
+ * full device list (paired + same-account). Reuses an existing token when
+ * GET /controller/pairings succeeds; on 401/403 (or no token) mints one via
+ * POST /controller/session and replaces the stored credential.
+ * Returns null when the account session itself is invalid (auth lost).
+ */
+async function ensureAccountController() {
+  if (!accountToken) return [];
+  if (state.token) {
+    try {
+      return await api.listDevices(state.token);
+    } catch (err) {
+      if (!(err instanceof ApiError) || (err.status !== 401 && err.status !== 403)) throw err;
+      log('控制端凭据已失效，正在为账号重新绑定网页控制端…');
+    }
+  }
+  const name = state.controllerName || lsGet(LS.name) || defaultControllerName();
+  let res;
+  try {
+    res = await api.controllerSession(accountToken, name, 'web', state.controllerId);
+  } catch (err) {
+    if (err instanceof ApiError && (err.status === 401 || err.status === 403)) {
+      handleAccountAuthLost('登录已失效，请重新登录');
+      return null;
+    }
+    throw err;
+  }
+  saveControllerIdentity({ controllerId: res.controller_id, token: res.controller_token, platform: 'web', name });
+  log('已为账号创建网页控制端凭据：' + name);
+  return await api.listDevices(res.controller_token);
+}
+
 async function refreshHosts() {
-  if (!state.token || hostsLoading) return;
+  if (hostsLoading || !accountToken) return;
   hostsLoading = true;
   try {
-    const hosts = await api.listHosts(state.token);
+    const hosts = await ensureAccountController();
+    if (hosts === null) return; // account auth lost, login view is showing
     dispatch({ type: 'hosts.loaded', hosts });
   } catch (err) {
-    if (err instanceof ApiError && (err.status === 401 || err.code === 'AUTH_FAILED' || err.code === 'TOKEN_INVALID' || err.code === 'UNAUTHORIZED')) {
-      handleAuthLost();
-    } else {
-      notify('无法获取主机列表：' + (err && err.message ? err.message : String(err)), 'error');
-    }
+    notify('无法获取设备列表：' + (err instanceof ApiError ? err.detail || err.message : err && err.message ? err.message : String(err)), 'error');
   } finally {
     hostsLoading = false;
   }
@@ -1016,12 +1172,21 @@ function handleAuthLost() {
   stopSessionLocal();
   dispatch({ type: 'ws.closed', code: 4002, name: 'AUTH_FAILED', text: '凭据已失效，请重新配对', retry: false, clearToken: true });
   render();
+  if (accountToken) {
+    refreshHosts().then(() => {
+      if (state.token && !ws) startSocket();
+    });
+  }
 }
 
 function connectHost(host) {
   if (state.phase !== 'hosts' || !state.token) return;
   const saved = lsGet(LS.preset);
   const preset = saved && PRESET_NAMES.includes(saved) ? saved : 'balanced';
+  if (!canConnectDevice(host)) {
+    showToast(`「${host.name}」当前离线，暂时无法连接`, 'info', 2200);
+    return;
+  }
   dispatch({ type: 'session.request', hostDeviceId: host.device_id, hostName: host.name, hostPlatform: host.platform, preset });
   if (ws && ws.ready) sendSessionRequest(state.desired);
   else {
@@ -1031,6 +1196,7 @@ function connectHost(host) {
 }
 
 async function unpairHost(host) {
+  if (!canUnpairDevice(host)) return;
   if (!window.confirm(`解除与「${host.name}」的配对？解除后需要重新输入配对码才能控制该主机。`)) return;
   try {
     await api.deletePairing(state.token, host.device_id);
@@ -1234,7 +1400,7 @@ function applyPlanFromState() {
   const hostPlatform = state.host && state.host.platform;
   const modes = input.allowedModes(plan, hostPlatform);
   const saved = lsGet(LS.mode);
-  mode = saved && modes.includes(saved) ? saved : input.defaultModeFor(plan, hostPlatform);
+  mode = desktopMode ? 'touch' : saved && modes.includes(saved) ? saved : input.defaultModeFor(plan, hostPlatform);
   if (!modes.includes(mode)) mode = modes[0] || 'touch';
   sticky = { ctrl: false, alt: false, shift: false, meta: false };
   rightArmed = false;
@@ -1617,6 +1783,7 @@ function sendInput(action, attempt = 0) {
   if (state.phase !== 'streaming' || ending || !ws || !ws.ready || !state.sessionId) return false;
   const plan = planRef;
   if (!plan || !actionAllowedByPlan(action, plan)) return false; // never send undeclared input
+  if (plan.watchOnly) return false; // watch-only sessions never send input
   const invalid = input.validateAction(action);
   if (invalid) {
     log('拒绝发送非法动作：' + invalid);
@@ -1683,10 +1850,38 @@ const g = {
 };
 
 let cursorMoveTimer = null;
+let pendingMove = null;
+let mouseMoveTimer = null;
+
+/** Trailing throttle (~MOVE_THROTTLE_MS) for desktop mouse moves. */
+function queuePointerMove(pt) {
+  if (!pt || !planRef || !planRef.canMove || planRef.watchOnly) return;
+  pendingMove = pt;
+  const wait = input.MOVE_THROTTLE_MS - (nowMs() - g.lastMoveAt);
+  if (wait <= 0) flushPointerMove();
+  else if (!mouseMoveTimer) {
+    mouseMoveTimer = setTimeout(() => {
+      mouseMoveTimer = null;
+      flushPointerMove();
+    }, wait);
+  }
+}
+
+function flushPointerMove() {
+  if (!pendingMove) return;
+  const pt = pendingMove;
+  pendingMove = null;
+  if (state.phase !== 'streaming' || !planRef || planRef.watchOnly || !planRef.canMove) return;
+  g.lastMoveAt = nowMs();
+  sendInput(input.makeMove(pt.x, pt.y));
+}
 
 function resetGestures() {
   clearTimeout(g.longPressTimer);
   g.longPressTimer = null;
+  clearTimeout(mouseMoveTimer);
+  mouseMoveTimer = null;
+  pendingMove = null;
   clearTimeout(g.tapTimer);
   g.tapTimer = null;
   clearTimeout(cursorMoveTimer);
@@ -2055,7 +2250,7 @@ function onMouseDown(ev) {
   }
   if (ev.button !== 0 || !pt) return;
   ev.preventDefault();
-  mouse = { pt, ox: ev.clientX, oy: ev.clientY, t0: nowMs(), moved: false, downSent: false, isDrag: false };
+  mouse = { pt, ox: ev.clientX, oy: ev.clientY, t0: nowMs(), moved: false, downSent: false, isDrag: false, detail: Math.max(1, Number(ev.detail) || 1) };
   g.lastMoveAt = 0;
   try {
     ui.screen.setPointerCapture(ev.pointerId);
@@ -2069,13 +2264,7 @@ function onMouseMove(ev) {
   if (!pt) return;
   if (!mouse) {
     // Hover: desktop hosts see the pointer move even without a button.
-    if (planRef && planRef.canMove) {
-      const t = nowMs();
-      if (t - g.lastMoveAt >= input.MOVE_THROTTLE_MS) {
-        g.lastMoveAt = t;
-        sendInput(input.makeMove(pt.x, pt.y));
-      }
-    }
+    queuePointerMove(pt);
     return;
   }
   if (!mouse.moved && Math.hypot(ev.clientX - mouse.ox, ev.clientY - mouse.oy) > 4) {
@@ -2088,11 +2277,7 @@ function onMouseMove(ev) {
     }
   }
   if (mouse.downSent) {
-    const t = nowMs();
-    if (t - g.lastMoveAt >= input.MOVE_THROTTLE_MS) {
-      g.lastMoveAt = t;
-      sendInput(input.makeMove(pt.x, pt.y));
-    }
+    queuePointerMove(pt);
   }
 }
 
@@ -2108,7 +2293,8 @@ function onMouseUp(ev) {
     if (pt) sendInput(input.makeUp(pt.x, pt.y, 'left'));
   } else {
     const p = pt || m.pt;
-    sendInput(input.makeClick(p.x, p.y, { button: 'left', count: 1 }));
+    const count = m.detail >= 2 ? 2 : 1;
+    sendInput(input.makeClick(p.x, p.y, { button: 'left', count }));
   }
 }
 
@@ -2170,11 +2356,40 @@ function hintShortcutOnce() {
   toastThrottled('协议 v1 暂不支持 Ctrl/⌘/Alt + 字母组合键；文字请用「⌨ 文字 / 键盘输入」发送', 'info');
 }
 
+const BROWSER_KEYS = new Set(['F5', 'F11', 'F12']);
+
 function onKeyDown(ev) {
   if (state.phase !== 'streaming' || !planRef) return;
   if (isTypingTarget(ev.target)) return;
   if (ev.isComposing || ev.keyCode === 229) return;
   if (!planRef.canKeys && !planRef.canText) return;
+
+  if (desktopMode) {
+    // Browser shortcuts stay with the browser (refresh / devtools / fullscreen).
+    if (BROWSER_KEYS.has(ev.code) || BROWSER_KEYS.has(ev.key)) return;
+    const resolved = planRef.canKeys ? input.resolveKeyEvent(ev, planRef.keys, { action: 'down', sticky }) : null;
+    if (resolved) {
+      if (BROWSER_KEYS.has(resolved.code)) return;
+      ev.preventDefault();
+      if (ev.repeat) return;
+      sendInput(input.makeKey(resolved.code, { action: resolved.action, modifiers: resolved.modifiers }));
+      clearSticky();
+      return;
+    }
+    // Unsupported key code: fall back to text for printable characters.
+    if (planRef.canText) {
+      const ch = input.printableFromKey(ev.key, ev);
+      if (ch) {
+        const clean = input.sanitizeText(ch);
+        if (clean) {
+          ev.preventDefault();
+          if (ev.repeat) return;
+          sendInput({ kind: 'text', text: clean });
+        }
+      }
+    }
+    return;
+  }
 
   const code = planRef.canKeys ? input.resolveKeyCode(ev.key, planRef.keys) : null;
   const hasMod = ev.ctrlKey || ev.metaKey || ev.altKey;
@@ -2208,6 +2423,14 @@ function onKeyDown(ev) {
 function onKeyUp(ev) {
   if (state.phase !== 'streaming' || !planRef || !planRef.canKeys) return;
   if (isTypingTarget(ev.target)) return;
+  if (desktopMode) {
+    if (BROWSER_KEYS.has(ev.code) || BROWSER_KEYS.has(ev.key)) return;
+    const resolved = input.resolveKeyEvent(ev, planRef.keys, { action: 'up', sticky });
+    if (!resolved) return;
+    ev.preventDefault();
+    sendInput(input.makeKey(resolved.code, { action: 'up', modifiers: resolved.modifiers }));
+    return;
+  }
   const code = input.resolveKeyCode(ev.key, planRef.keys);
   if (!code) return;
   ev.preventDefault();
@@ -2460,7 +2683,8 @@ async function onForget() {
   if (!window.confirm('解除本机全部配对？将清除本机凭据并删除控制端与所有主机的配对关系，需要重新输入配对码。')) return;
   const token = state.token;
   if (token) {
-    for (const h of state.hosts) {
+    for (const h of formatDeviceList(state.hosts)) {
+      if (!canUnpairDevice(h)) continue;
       try {
         await api.deletePairing(token, h.device_id);
       } catch {
@@ -2483,6 +2707,238 @@ async function onForget() {
   showToast('已解除本机全部配对', 'info', 2600);
   log('已解除本机全部配对并清除凭据');
   render();
+}
+
+// ---------------------------------------------------------------------------
+// Admin view (#viewAdmin, role === "admin" only)
+// ---------------------------------------------------------------------------
+
+function adminPill(text, kind = 'info') {
+  const span = document.createElement('span');
+  span.className = 'pill';
+  span.dataset.kind = kind;
+  span.textContent = text;
+  return span;
+}
+
+function adminUserRow(u) {
+  const row = document.createElement('div');
+  row.className = `admin-row${u.disabled ? ' is-disabled' : ''}${u.is_self ? ' is-self' : ''}`;
+  row.setAttribute('role', 'listitem');
+  row.dataset.userId = u.user_id;
+
+  const main = document.createElement('div');
+  main.className = 'admin-row-main';
+  const title = document.createElement('div');
+  title.className = 'admin-row-title';
+  const name = document.createElement('strong');
+  name.textContent = u.username || u.user_id;
+  title.append(name, adminPill(u.role_label, u.role === 'admin' ? 'ok' : 'info'), adminPill(u.status_label, u.disabled ? 'error' : 'ok'));
+  if (u.is_self) title.append(adminPill('当前账号', 'warn'));
+  const meta = document.createElement('div');
+  meta.className = 'admin-row-meta';
+  meta.textContent = `设备 ${u.devices} · 控制端 ${u.controllers} · 注册于 ${u.created_label}`;
+  main.append(title, meta);
+
+  const actions = document.createElement('div');
+  actions.className = 'admin-row-actions';
+  const toggle = document.createElement('button');
+  toggle.type = 'button';
+  toggle.className = 'btn';
+  toggle.dataset.action = 'toggle-user';
+  toggle.textContent = u.disabled ? '启用' : '禁用';
+  toggle.disabled = !u.can_toggle || adminBusy;
+  if (!u.can_toggle) toggle.title = '不能操作当前登录账号';
+  const del = document.createElement('button');
+  del.type = 'button';
+  del.className = 'btn btn-danger';
+  del.dataset.action = 'delete-user';
+  del.textContent = '删除';
+  del.disabled = !u.can_delete || adminBusy;
+  if (!u.can_delete) del.title = '不能操作当前登录账号';
+  actions.append(toggle, del);
+
+  row.append(main, actions);
+  return row;
+}
+
+function adminDeviceRow(d) {
+  const row = document.createElement('div');
+  row.className = `admin-row${d.online ? '' : ' is-offline'}`;
+  row.setAttribute('role', 'listitem');
+  row.dataset.deviceId = d.device_id;
+
+  const main = document.createElement('div');
+  main.className = 'admin-row-main';
+  const title = document.createElement('div');
+  title.className = 'admin-row-title';
+  const name = document.createElement('strong');
+  name.textContent = d.name;
+  title.append(name, adminPill(d.platform || '未知平台', 'info'), adminPill(d.status_label, d.online ? 'ok' : 'warn'));
+  const meta = document.createElement('div');
+  meta.className = 'admin-row-meta';
+  meta.textContent = `归属 ${d.owner_label}${d.owner_is_self ? '（当前账号）' : ''} · 版本 ${d.version_label} · 最近在线 ${d.last_seen_label} · 创建于 ${d.created_label}`;
+  main.append(title, meta);
+
+  const actions = document.createElement('div');
+  actions.className = 'admin-row-actions';
+  const del = document.createElement('button');
+  del.type = 'button';
+  del.className = 'btn btn-danger';
+  del.dataset.action = 'delete-device';
+  del.textContent = '删除';
+  del.disabled = adminBusy;
+  actions.append(del);
+
+  row.append(main, actions);
+  return row;
+}
+
+function renderAdmin() {
+  if (!ui.viewAdmin) return;
+  if (document.body.dataset.view !== 'admin' && !adminLoaded) return;
+  if (ui.adminSub) {
+    ui.adminSub.textContent = accountRole === 'admin'
+      ? `管理员 ${accountUsername || ''} · 用户 ${adminData.users.length} · 设备 ${adminData.devices.length}`
+      : '需要管理员权限';
+  }
+  ui.adminOverview.textContent = '';
+  for (const c of formatOverview(adminData.overview || {})) {
+    const card = document.createElement('div');
+    card.className = 'admin-stat';
+    card.dataset.key = c.key;
+    const value = document.createElement('div');
+    value.className = 'admin-stat-value';
+    value.textContent = String(c.value);
+    const label = document.createElement('div');
+    label.className = 'admin-stat-label';
+    label.textContent = c.label;
+    card.append(value, label);
+    ui.adminOverview.appendChild(card);
+  }
+
+  ui.adminMsg.hidden = !adminError && !adminLoading;
+  if (adminError) {
+    ui.adminMsg.textContent = `${adminError.code}：${adminError.message}`;
+    ui.adminMsg.dataset.kind = 'error';
+  } else if (adminLoading) {
+    ui.adminMsg.textContent = '正在加载管理数据…';
+    ui.adminMsg.dataset.kind = 'info';
+  }
+
+  const users = formatAdminUserList(adminData.users, accountUserId);
+  ui.adminUsersEmpty.hidden = users.length > 0 || adminLoading;
+  ui.adminUsersList.textContent = '';
+  for (const u of users) ui.adminUsersList.appendChild(adminUserRow(u));
+
+  const devices = formatAdminDeviceList(adminData.devices, accountUserId);
+  ui.adminDevicesEmpty.hidden = devices.length > 0 || adminLoading;
+  ui.adminDevicesList.textContent = '';
+  for (const d of devices) ui.adminDevicesList.appendChild(adminDeviceRow(d));
+
+  if (ui.btnAdminRefresh) ui.btnAdminRefresh.disabled = adminLoading || adminBusy;
+}
+
+async function loadAdminData() {
+  if (adminLoading || adminBusy || accountRole !== 'admin' || !accountToken) return;
+  adminLoading = true;
+  adminError = null;
+  renderAdmin();
+  try {
+    const [overview, users, devices] = await Promise.all([
+      api.adminOverview(accountToken),
+      api.adminUsers(accountToken),
+      api.adminDevices(accountToken),
+    ]);
+    adminData = { overview, users, devices };
+    adminLoaded = true;
+  } catch (err) {
+    if (err instanceof ApiError && err.status === 401 && isAccountAuthError(err)) {
+      adminLoading = false;
+      handleAccountAuthLost('登录已失效，请重新登录');
+      return;
+    }
+    adminError = formatAdminError(err);
+    log('管理数据加载失败：' + adminError.code + ' ' + adminError.message);
+  } finally {
+    adminLoading = false;
+    renderAdmin();
+  }
+}
+
+function openAdmin() {
+  if (accountRole !== 'admin') return;
+  adminOpen = true;
+  pairOverride = false;
+  closeSheet();
+  render();
+  loadAdminData();
+}
+
+function closeAdmin() {
+  adminOpen = false;
+  render();
+  refreshHosts();
+}
+
+async function onAdminListClick(ev) {
+  const btn = ev.target.closest('button[data-action]');
+  if (!btn || btn.disabled || adminBusy) return;
+  const action = btn.dataset.action;
+  const userRow = btn.closest('[data-user-id]');
+  const deviceRow = btn.closest('[data-device-id]');
+  let ok = false;
+  adminError = null;
+  if (action === 'toggle-user' || action === 'delete-user') {
+    const id = userRow && userRow.dataset.userId;
+    const user = formatAdminUserList(adminData.users, accountUserId).find((u) => u.user_id === id);
+    if (!user) return;
+    if (!user.can_toggle) {
+      showToast('不能对当前登录账号执行此操作', 'info', 2000);
+      return;
+    }
+    adminBusy = true;
+    renderAdmin();
+    try {
+      if (action === 'toggle-user') {
+        const next = !user.disabled;
+        await api.adminSetUserDisabled(accountToken, id, next);
+        showToast(next ? `已禁用用户「${user.username}」` : `已启用用户「${user.username}」`, 'info', 1900);
+      } else {
+        if (!user.can_delete) return;
+        if (!window.confirm(`删除用户「${user.username}」？该操作不可恢复，其名下设备也将不可用。`)) return;
+        await api.adminDeleteUser(accountToken, id);
+        showToast(`已删除用户「${user.username}」`, 'info', 1900);
+      }
+      ok = true;
+    } catch (err) {
+      adminError = formatAdminError(err);
+      showToast(`操作失败：${adminError.message}`, 'error');
+    } finally {
+      adminBusy = false;
+      renderAdmin();
+    }
+  } else if (action === 'delete-device') {
+    const id = deviceRow && deviceRow.dataset.deviceId;
+    const dev = formatAdminDeviceList(adminData.devices, accountUserId).find((d) => d.device_id === id);
+    if (!dev) return;
+    if (!window.confirm(`删除设备「${dev.name}」？该操作不可恢复。`)) return;
+    adminBusy = true;
+    renderAdmin();
+    try {
+      await api.adminDeleteDevice(accountToken, id);
+      showToast(`已删除设备「${dev.name}」`, 'info', 1900);
+      ok = true;
+    } catch (err) {
+      adminError = formatAdminError(err);
+      showToast(`操作失败：${adminError.message}`, 'error');
+    } finally {
+      adminBusy = false;
+      renderAdmin();
+    }
+  }
+  if (ok) await loadAdminData();
+  else renderAdmin();
 }
 
 // ---------------------------------------------------------------------------
@@ -2629,14 +3085,34 @@ function bindUI() {
   ui.btnRefresh.addEventListener('click', () => refreshHosts());
   ui.hostList.addEventListener('click', (ev) => {
     const btn = ev.target.closest('button[data-action]');
-    if (!btn) return;
-    const card = btn.closest('.host-card');
+    const card = btn ? btn.closest('.host-card') : ev.target.closest('.host-card');
     const id = card && card.dataset.deviceId;
     const host = state.hosts.find((h) => h.device_id === id);
     if (!host) return;
-    if (btn.dataset.action === 'connect') connectHost(host);
-    else if (btn.dataset.action === 'unpair') unpairHost(host);
+    if (btn) {
+      if (btn.disabled) return;
+      if (btn.dataset.action === 'connect') connectHost(host);
+      else if (btn.dataset.action === 'unpair') unpairHost(host);
+      return;
+    }
+    if (card.dataset.action === 'connect') connectHost(host);
+    else showToast(`「${host.name}」当前离线，暂时无法连接`, 'info', 2200);
   });
+  ui.hostList.addEventListener('keydown', (ev) => {
+    if (ev.key !== 'Enter' && ev.key !== ' ') return;
+    const card = ev.target.closest && ev.target.closest('.host-card[data-action="connect"]');
+    if (!card || ev.target !== card) return;
+    ev.preventDefault();
+    const host = state.hosts.find((h) => h.device_id === card.dataset.deviceId);
+    if (host) connectHost(host);
+  });
+
+  // Admin (role === "admin" only; entry itself is hidden for other roles)
+  if (ui.btnAdmin) ui.btnAdmin.addEventListener('click', openAdmin);
+  if (ui.btnAdminBack) ui.btnAdminBack.addEventListener('click', closeAdmin);
+  if (ui.btnAdminRefresh) ui.btnAdminRefresh.addEventListener('click', () => loadAdminData());
+  if (ui.adminUsersList) ui.adminUsersList.addEventListener('click', onAdminListClick);
+  if (ui.adminDevicesList) ui.adminDevicesList.addEventListener('click', onAdminListClick);
 
   // Session bar
   ui.btnBack.addEventListener('click', () => endSession('user_closed'));
@@ -2714,6 +3190,18 @@ function bindUI() {
   // Hardware keyboard
   window.addEventListener('keydown', onKeyDown);
   window.addEventListener('keyup', onKeyUp);
+  // Desktop detection upgrade: a real mouse pointerdown on a hybrid device.
+  window.addEventListener(
+    'pointerdown',
+    (ev) => {
+      if (ev.pointerType !== 'mouse') return;
+      if (isMobileUserAgent(navigator.userAgent || '')) return;
+      if (desktopMode) return;
+      desktopMode = true;
+      render();
+    },
+    true,
+  );
 
   // Topbar / sheet
   ui.btnFullscreen.addEventListener('click', onFullscreenClick);
@@ -2754,6 +3242,12 @@ function bindUI() {
   document.addEventListener('visibilitychange', onVisibility);
   window.addEventListener('pagehide', onPageHide);
   window.addEventListener('pageshow', () => onVisibility());
+  window.addEventListener('online', () => {
+    if (accountToken) refreshHosts();
+  });
+  document.addEventListener('visibilitychange', () => {
+    if (!document.hidden && accountToken) refreshHosts();
+  });
 }
 
 function setMode(m) {
@@ -2774,6 +3268,7 @@ function setMode(m) {
 
 async function boot() {
   features = detectFeatures();
+  desktopMode = detectDesktopModeFromWindow();
 
   const rawRelay = lsGet(LS.relay) || '';
   const resolved = normalizeRelayBase(rawRelay, location.origin);
@@ -2818,10 +3313,16 @@ async function boot() {
   render();
   if (accountToken) log(`中继账号：${accountUsername}`);
 
-  if (state.token && accountToken) {
-    startSocket();
-    refreshHosts();
+  if (accountToken) {
+    await refreshHosts();
+    if (state.token) startSocket();
+    render();
   }
+  if (hostsRefreshTimer) clearInterval(hostsRefreshTimer);
+  hostsRefreshTimer = setInterval(() => {
+    if (document.hidden || !accountToken || adminBusy) return;
+    refreshHosts();
+  }, 8000);
   updateFullscreenBtn();
 }
 

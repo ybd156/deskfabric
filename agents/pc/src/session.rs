@@ -1111,6 +1111,41 @@ pub struct HostOptions {
     pub console_rx: Option<mpsc::UnboundedReceiver<ConsoleCmd>>,
     pub max_seconds: Option<u64>,
     pub max_frames: Option<u64>,
+    /// Optional cooperative stop signal. When set to `true`, `run_host` tears
+    /// down the current WebSocket/P2P connection and returns cleanly. Used by
+    /// the GUI's in-process host (`rd-pc-client`) to stop/restart without
+    /// spawning a child process.
+    pub stop: Option<Arc<AtomicBool>>,
+}
+
+/// True when an optional stop flag has been raised.
+pub fn stop_requested(stop: &Option<Arc<AtomicBool>>) -> bool {
+    stop.as_ref()
+        .map(|f| f.load(Ordering::SeqCst))
+        .unwrap_or(false)
+}
+
+/// Resolve when `stop` is raised (or never, when no flag is configured).
+async fn wait_for_stop(stop: Option<Arc<AtomicBool>>) {
+    match stop {
+        Some(flag) => {
+            while !flag.load(Ordering::SeqCst) {
+                tokio::time::sleep(Duration::from_millis(80)).await;
+            }
+        }
+        None => std::future::pending::<()>().await,
+    }
+}
+
+/// Sleep for `delay`, returning `true` if a stop was requested first.
+async fn sleep_or_stop(delay: Duration, stop: &Option<Arc<AtomicBool>>) -> bool {
+    if stop_requested(stop) {
+        return true;
+    }
+    tokio::select! {
+        _ = tokio::time::sleep(delay) => stop_requested(stop),
+        _ = wait_for_stop(stop.clone()) => true,
+    }
 }
 
 pub async fn run_host(
@@ -1153,11 +1188,16 @@ pub async fn run_host(
     };
 
     let mut console_rx = opts.console_rx;
+    let stop = opts.stop;
     let mut backoff = Backoff::new();
     let started = tokio::time::Instant::now();
     let deadline = opts.max_seconds.map(|s| started + Duration::from_secs(s));
 
     let end_reason: ConnectionEnd = loop {
+        if stop_requested(&stop) {
+            info!("stop requested; shutting down host");
+            break ConnectionEnd::Quit;
+        }
         if let Some(max) = opts.max_frames {
             if engine.frames_sent_total >= max {
                 info!("max_frames={max} reached (test mode); stopping");
@@ -1171,7 +1211,15 @@ pub async fn run_host(
         }
         let url = engine.cfg.ws_url();
         info!("connecting to relay {url}");
-        match tokio_tungstenite::connect_async(&url).await {
+        let connect_result = tokio::select! {
+            r = tokio_tungstenite::connect_async(&url) => Some(r),
+            _ = wait_for_stop(stop.clone()) => None,
+        };
+        let Some(connect_result) = connect_result else {
+            info!("stop requested while connecting; shutting down host");
+            break ConnectionEnd::Quit;
+        };
+        match connect_result {
             Err(e) => {
                 let delay = backoff.next_delay();
                 warn!(
@@ -1180,15 +1228,21 @@ pub async fn run_host(
                 );
                 if let Some(rest_secs) = remaining(deadline) {
                     if rest_secs <= delay {
-                        tokio::time::sleep(rest_secs).await;
+                        let _ = sleep_or_stop(rest_secs, &stop).await;
                         break ConnectionEnd::Quit;
                     }
                 }
-                tokio::time::sleep(delay).await;
+                if sleep_or_stop(delay, &stop).await {
+                    info!("stop requested during reconnect backoff; shutting down host");
+                    break ConnectionEnd::Quit;
+                }
             }
             Ok((ws, _resp)) => {
                 let mut connected = false;
-                let end = run_connection(ws, &mut engine, &mut console_rx, &mut res_rx, &mut connected).await;
+                let end = tokio::select! {
+                    e = run_connection(ws, &mut engine, &mut console_rx, &mut res_rx, &mut connected) => e,
+                    _ = wait_for_stop(stop.clone()) => ConnectionEnd::Quit,
+                };
                 // The WS connection ended: tear down any P2P leg it carried.
                 // (A reconnect starts clean; the controller re-offers if needed.)
                 if let Some(active) = engine.active.as_mut() {
@@ -1214,11 +1268,13 @@ pub async fn run_host(
                                 let delay = backoff.next_delay();
                                 if let Some(rest_secs) = remaining(deadline) {
                                     if rest_secs <= delay {
-                                        tokio::time::sleep(rest_secs).await;
+                                        let _ = sleep_or_stop(rest_secs, &stop).await;
                                         break ConnectionEnd::Quit;
                                     }
                                 }
-                                tokio::time::sleep(delay).await;
+                                if sleep_or_stop(delay, &stop).await {
+                                    break ConnectionEnd::Quit;
+                                }
                             }
                         }
                     }
@@ -1237,11 +1293,14 @@ pub async fn run_host(
                         info!("connection ended ({reason}); reconnecting in {} ms", delay.as_millis());
                         if let Some(rest_secs) = remaining(deadline) {
                             if rest_secs <= delay {
-                                tokio::time::sleep(rest_secs).await;
+                                let _ = sleep_or_stop(rest_secs, &stop).await;
                                 break ConnectionEnd::Quit;
                             }
                         }
-                        tokio::time::sleep(delay).await;
+                        if sleep_or_stop(delay, &stop).await {
+                            info!("stop requested during reconnect backoff; shutting down host");
+                            break ConnectionEnd::Quit;
+                        }
                     }
                 }
             }

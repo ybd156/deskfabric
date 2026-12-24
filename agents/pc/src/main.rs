@@ -607,6 +607,7 @@ fn cmd_run(cli: &Cli) -> ExitCode {
         console_rx: Some(console_rx),
         max_seconds: None,
         max_frames: None,
+        stop: None,
     };
 
     let token_path_opt = Some(token_path);

@@ -26,7 +26,10 @@ const CTL_PLATFORMS = new Set(['web', 'ios', 'windows', 'android']);
 const KEY_CODES = new Set(
   ('Enter Escape Tab Backspace Delete Insert Home End PageUp PageDown ' +
     'ArrowUp ArrowDown ArrowLeft ArrowRight DpadUp DpadDown DpadLeft DpadRight DpadCenter Back Menu Space ' +
-    'F1 F2 F3 F4 F5 F6 F7 F8 F9 F10 F11 F12').split(' '),
+    'F1 F2 F3 F4 F5 F6 F7 F8 F9 F10 F11 F12 ' +
+    'KeyA KeyB KeyC KeyD KeyE KeyF KeyG KeyH KeyI KeyJ KeyK KeyL KeyM KeyN KeyO KeyP KeyQ KeyR KeyS KeyT KeyU KeyV KeyW KeyX KeyY KeyZ ' +
+    'Digit0 Digit1 Digit2 Digit3 Digit4 Digit5 Digit6 Digit7 Digit8 Digit9 ' +
+    'Minus Equal BracketLeft BracketRight Backslash Semicolon Quote Backquote Comma Period Slash').split(' '),
 );
 const MODIFIERS = new Set(['ShiftLeft', 'ShiftRight', 'ControlLeft', 'ControlRight', 'AltLeft', 'AltRight', 'MetaLeft', 'MetaRight']);
 const randToken = () => 'rdt_' + crypto.randomBytes(32).toString('base64url');

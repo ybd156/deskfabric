@@ -35,7 +35,7 @@
 | 静态资源 | `GET /`、`/assets/*` → `clients/web/` 下的 PWA（relay 托管） |
 | 健康检查 | `GET /healthz`（见 §4.1） |
 | REST 前缀 | `/api/v1/`，`Content-Type: application/json`，错误体见 §2.4 |
-| 鉴权 | `Authorization: Bearer <rdt_...>`（host token 或 controller token） |
+| 鉴权 | `Authorization: Bearer rdt_...`（host token 或 controller token）；账号接口与账号管理接口用 `Authorization: Bearer rdu_...`（§4.7–§4.9） |
 
 ### 2.2 WebSocket
 
@@ -81,14 +81,14 @@ WS 错误帧（文本帧，非致命时连接保持）：
 |---|---|---|---|
 | host | `device_id` | `device_token`（`register` 时颁发） | Windows PC（`windows`）、Android 手机（`android_phone`）、Android TV/Google TV（`android_tv`） |
 | controller | `controller_id` | `controller_token`（`pair/claim` 时颁发） | PWA/网页（`web`）/ iOS 原生（`ios`）/ Windows 原生（`windows`）/ Android 手机原生（`android`）/ Android TV 原生（`android_tv`） |
-| 账号（user） | `user_id`（`usr_` + 16 hex） | `user_token`（`rdu_...`，`/api/v1/auth/register` 或 `login` 颁发） | 中继账号；`RELAY_REQUIRE_ACCOUNT=1`（默认）时 host 注册与 `pair/claim` 须带 `Authorization: Bearer rdu_...`，host 归属该账号（§4.7） |
+| 账号（user） | `user_id`（`usr_` + 16 hex） | `user_token`（`rdu_...`，`/api/v1/auth/register` 或 `login` 颁发） | 中继账号；`RELAY_REQUIRE_ACCOUNT=1`（默认）时 host 注册与 `pair/claim` 须带 `Authorization: Bearer rdu_...`，host 归属该账号（§4.7）。账号带 `role`：`admin` \| `user`（§4.7、§4.9） |
 | relay | — | — | 配对、鉴权、会话授权、消息/帧路由、静态托管；不解析 JPEG 内容 |
 
 `platform` 枚举：
 - host `platform`：`windows` | `android_phone` | `android_tv`
 - controller `client.platform`：`web` | `ios` | `windows` | `android` | `android_tv`
 
-**信任关系**：controller 通过 6 位配对码获得对某一 host 的配对（`pairings` 记录）。只有已配对的 controller 能向该 host 发起会话。无配对 → `FORBIDDEN`。
+**信任关系**：controller 通过 6 位配对码获得对某一 host 的配对（`pairings` 记录）；此外，绑定到同一中继账号的 controller 与 host 之间视为同账号信任——即使没有显式 `pairings` 记录，`session.request` 也允许（v1.7，§5.4）。既未配对、又非同一账号 → `FORBIDDEN`。
 
 ---
 
@@ -156,13 +156,14 @@ WS 错误帧（文本帧，非致命时连接保持）：
 | 方法/路径 | 鉴权 | 说明 | 成功响应 |
 |---|---|---|---|
 | `GET /api/v1/host/pairings` | host token | 已配对 controller 列表 | 200 `{"controllers":[{"controller_id","name","platform","paired_at","online"}]}` |
-| `GET /api/v1/controller/pairings` | controller token | 已配对 host 列表 | 200 `{"hosts":[{"device_id","name","platform","paired_at","online"}]}` |
+| `GET /api/v1/controller/pairings` | controller token | 可见 host 列表（显式配对的 host + 同账号 host，v1.7，见 §4.8.4） | 200 `{"hosts":[{"device_id","name","platform","paired_at","online","source"}]}` |
 | `DELETE /api/v1/host/pairings/{controller_id}` | host token | host 撤销某 controller | 204 |
 | `DELETE /api/v1/controller/pairings/{device_id}` | controller token | controller 解除与某 host 的配对 | 204 |
 
 - `online` 为 relay 当前 WS 在线状态（host 在线 / controller 在线）。
 - 撤销配对立即生效：该 controller 与该 host 的任何 PENDING/ACTIVE 会话被关闭（`session.closed{reason:"rejected", detail:"unpaired"}`），后续 `session.request` 返回 `FORBIDDEN`。
 - 不存在 → `NOT_FOUND`(404)。
+- v1.7：`GET /api/v1/controller/pairings` 的 `hosts` 项新增 `source`（`"pairing"` \| `"account"`），且同账号合并进来的主机 `paired_at` 为 `null`（旧客户端须容忍 `paired_at` 可空）；语义见 §4.8.4。其余配对端点响应不变。
 
 ### 4.7 中继账号（`/api/v1/auth/*`，2026-12-24 新增）
 
@@ -170,9 +171,9 @@ WS 错误帧（文本帧，非致命时连接保持）：
 
 | 方法/路径 | 鉴权 | 请求体 | 成功响应 |
 |---|---|---|---|
-| `POST /api/v1/auth/register` | 无（Origin 校验 + IP 限流） | `{"username":"alice","password":"……","signup_code":"……"}`（`signup_code` 仅当 relay 设了 `RELAY_SIGNUP_CODE` 时必填） | 201 `{"user_id":"usr_…","username":"alice","user_token":"rdu_…","expires_at":<ms>,"proto":1}` |
-| `POST /api/v1/auth/login` | 无（Origin 校验 + IP 限流） | `{"username":"alice","password":"……"}` | 200，同上 |
-| `GET /api/v1/auth/me` | `Bearer rdu_...` | — | 200 `{"user_id":"usr_…","username":"alice","proto":1}` |
+| `POST /api/v1/auth/register` | 无（Origin 校验 + IP 限流） | `{"username":"alice","password":"……","signup_code":"……"}`（`signup_code` 仅当 relay 设了 `RELAY_SIGNUP_CODE` 时必填） | 201 `{"user_id":"usr_…","username":"alice","role":"admin"\|"user","user_token":"rdu_…","expires_at":<ms>,"proto":1}` |
+| `POST /api/v1/auth/login` | 无（Origin 校验 + IP 限流） | `{"username":"alice","password":"……"}` | 200，同上（含 `role`） |
+| `GET /api/v1/auth/me` | `Bearer rdu_...` | — | 200 `{"user_id":"usr_…","username":"alice","role":"admin"\|"user","created_at":<ms>,"proto":1}` |
 | `POST /api/v1/auth/logout` | `Bearer rdu_...` | `{}` | 200 `{"ok":true}`（该会话立即吊销） |
 
 - `username`：3..32 字符，小写字母/数字/`_`/`.`/`-`，以字母或数字开头；`password`：8..128 字符、无控制字符。密码以 Argon2id 存储。
@@ -180,6 +181,82 @@ WS 错误帧（文本帧，非致命时连接保持）：
 - 会话有效期 `RELAY_SESSION_TTL_DAYS`（默认 30 天）；带**缺失**的 `Authorization` 头调用需登录的接口 → 401 `AUTH_REQUIRED`；带无效/过期/已登出的 `rdu_...` 令牌 → 401 `AUTH_FAILED`（`GET /auth/me`、`register`、`claim` 一致）。客户端对两种 401 都应清除本地账号令牌并提示重新登录。
 - 账号登录**不替代** `device_token` / `controller_token`：WS 握手仍按 §5.1 用设备/控制器令牌；账号只决定「谁能注册 host、谁能领取该 host 的配对码」。
 - `RELAY_REQUIRE_ACCOUNT=0` 时退回旧行为（匿名注册/领取），此时已登录账号仍会绑定 host 归属。
+- **角色 `role`（v1.7）**：取值 `admin` \| `user`（`users.role`，默认 `'user'`）。注册时若当前没有任何 `admin`（含首个用户）或 `username` 归一化后等于环境变量 `RELAY_ADMIN_USERNAME`（可选），新用户为 `admin`；老库升级迁移后若没有任何 `admin`，最早注册（`created_at, rowid` 最小）的用户被提升为 `admin`。`role` 随 `/auth/register`、`/auth/login`、`/auth/me` 返回，客户端只读。
+- 被禁用的账号（`disabled=true`）：登录 → 403 `FORBIDDEN` `"account is disabled"`；其全部 `user_sessions` 已被删除，旧令牌调 `/auth/me` 等需登录接口 → 401 `AUTH_FAILED`。
+
+### 4.8 控制器会话与账号设备（v1.7 新增）
+
+#### 4.8.1 `POST /api/v1/controller/session` — 账号换取 controller 凭据
+鉴权：账号 `Authorization: Bearer rdu_...`；Origin 校验 + IP 限流（`RELAY_AUTH_PER_MIN`，与注册/登录分桶计数）。
+```json
+{"name": "Alice Web", "platform": "web", "controller_id": "ctl_8b2d4e6f0a1c3e57"}
+```
+| 字段 | 约束 |
+|---|---|
+| `name` | 可选；1..64 字符，去首尾空白、禁止控制字符；缺省或 `null` → `"Controller"` |
+| `platform` | 必填；`web` \| `ios` \| `windows` \| `android` \| `android_tv`（与 §4.5 claim 同规则） |
+| `controller_id` | 可选；本账号未吊销 controller 的 `ctl_…` 标识（客户端保存上次返回值后回传）。**控制器身份以服务端生成 id 为准，不按名称匹配**：带上该项 → 轮换该 controller 的令牌（并可更新其 `name`/`platform`）；未带、未知或属于其他账号 → 新建一行并生成新的 `ctl_…` id |
+
+201：
+```json
+{"controller_id": "ctl_8b2d4e6f0a1c3e57", "controller_token": "rdt_...", "proto": 1}
+```
+- 创建的 controller 行写入 `user_id` = 当前账号。带有效 `controller_id` 时复用该行并**轮换**其 `controller_token`（旧 token 立即失效 → 401 `AUTH_FAILED`，旧 WS 连接被 close `4002`）；未带或无效则新建。同名同平台的多个控制端互不影响（名称只是显示名）。
+- 错误：`INVALID_REQUEST`(400，`name`/`platform`/`controller_id` 不合规)、`AUTH_REQUIRED`(401)、`AUTH_FAILED`(401)、`RATE_LIMITED`(429)。
+- 该 controller 与账号名下 host 的关系见 §4.8.4 / §5.4；它也仍可用 §4.5 配对码流程额外建立对具体 host 的显式配对。
+
+#### 4.8.2 `GET /api/v1/account/devices` — 账号名下设备
+鉴权：账号 `Bearer rdu_...`。200：
+```json
+{"devices": [{
+  "device_id": "dev_3f9a1c02b7d4e615", "name": "Alice PC", "platform": "windows",
+  "client_version": "0.2.0", "online": true, "last_seen_at": 1798000000000,
+  "created_at": 1797990000000, "paired_controllers": 1
+}]}
+```
+- 仅返回该账号名下**未吊销**的 host；`online` 为 relay 当前 WS 在线状态；`last_seen_at` 可为 `null`；`paired_controllers` 为与未吊销 controller 的显式配对数。
+- 排序：`online=true` 优先，再按 `name`、`device_id` 升序。
+
+#### 4.8.3 `DELETE /api/v1/account/devices/{device_id}` — 吊销账号名下设备
+鉴权：账号 `Bearer rdu_...`。成功 → **204**（无响应体）。
+- 效果：吊销该设备（其 `rdt_` 令牌立即失效，后续鉴权 401 `AUTH_FAILED`；在线 WS 被 close `4002`）；删除其全部 `pairings`；用 `close_session_between` 关闭其所有 PENDING/ACTIVE 会话（`session.closed{reason:"host_disconnected"}` / 对端 `controller_disconnected` 等价清理）；写审计 `account_device_delete`。
+- 设备不存在或不属于该账号（不泄露存在性）→ 404 `NOT_FOUND`。
+
+#### 4.8.4 `GET /api/v1/controller/pairings` 的合并语义（v1.7 更新）
+鉴权：controller `Bearer rdt_...`。200：
+```json
+{"hosts": [{
+  "device_id": "dev_...", "name": "Alice PC", "platform": "windows",
+  "paired_at": 1798000000000, "online": false, "source": "pairing"
+}, {
+  "device_id": "dev_...", "name": "Zeta PC", "platform": "windows",
+  "paired_at": null, "online": true, "source": "account"
+}]}
+```
+- **显式配对**（`pairings` 表）的 host：`source="pairing"`，`paired_at` 为配对时间（数字）。
+- 若该 controller 绑定了账号（`controllers.user_id` 非空），再并入该账号**全部未吊销** host：`source="account"`，`paired_at=null`；其他账号的 host 不会并入。
+- 按 `device_id` 去重，**`pairing` 优先**（同一 host 既是显式配对又属同账号时只出现一次，`source="pairing"`、`paired_at` 为数字）。
+- 排序：`online=true` 优先，再按 `name`、`device_id` 升序。
+- 兼容性：旧客户端收到多出的 `source` 字段与可能为 `null` 的 `paired_at` 应按未知字段忽略 / 可空处理。
+
+### 4.9 后台管理（`/api/v1/admin/*`，v1.7 新增）
+鉴权：账号 `Authorization: Bearer rdu_...` 且 `role == "admin"`。无/过期/已登出令牌 → 401 `AUTH_REQUIRED` / `AUTH_FAILED`（同 §4.7）；有效令牌但 `role != "admin"` → 403 `FORBIDDEN` `"admin role required"`。写操作请求 Origin 校验并写审计。`RELAY_REQUIRE_ACCOUNT=0` 匿名模式下账号仍可用（首用户为 admin），但匿名请求无 admin 权限。
+
+| 方法/路径 | 请求体 | 成功响应 |
+|---|---|---|
+| `GET /api/v1/admin/overview` | — | 200 `{"users":N,"devices":N,"online_devices":N,"controllers":N,"active_sessions":N}` |
+| `GET /api/v1/admin/users` | — | 200 `{"users":[{"user_id","username","role","disabled":bool,"created_at","devices":N,"controllers":N}]}` |
+| `PATCH /api/v1/admin/users/{user_id}` | `{"disabled": bool}` | 200 `{"user_id":"usr_…","disabled":bool}` |
+| `DELETE /api/v1/admin/users/{user_id}` | — | 204 |
+| `GET /api/v1/admin/devices` | — | 200 `{"devices":[{"device_id","name","platform","client_version","online","owner_user_id":string\|null,"owner_username":string\|null,"last_seen_at","created_at"}]}` |
+| `DELETE /api/v1/admin/devices/{device_id}` | — | 204 |
+
+- `overview`：`devices` = 未吊销 host 数；`controllers` = 未吊销 controller 数；`online_devices` = 当前 WS 在线的 host 数；`active_sessions` = hub 中当前会话数（PENDING+ACTIVE）。
+- `users`：`devices`/`controllers` 为该用户名下未吊销设备/控制器数；含已禁用用户。
+- `PATCH` 置 `disabled=true`：设置禁用标记并**删除该用户全部 `user_sessions`**（强制下线；旧令牌 401），写审计 `admin_user_disable`；`disabled=false` 恢复（审计 `admin_user_enable`）。不能禁用自己 → 400 `INVALID_REQUEST`；用户不存在 → 404 `NOT_FOUND`；`disabled` 非布尔 → 400 `INVALID_REQUEST`。
+- `DELETE /admin/users/{user_id}`：不能删自己 → 400 `INVALID_REQUEST`；不存在 → 404 `NOT_FOUND`。删除用户、`user_sessions`、名下 controllers、devices（未吊销的吊销/删除）、其 `pairings` 与配对码，并关闭相关在线会话（`close_session_between` / `end_sessions_for`），在线 WS 连接被 close `4002`；审计 `admin_user_delete`。
+- `DELETE /admin/devices/{device_id}`：效果同 §4.8.3（吊销设备、删除 pairings、关闭会话、审计 `admin_device_delete`），但**不校验归属**；不存在/已吊销 → 404 `NOT_FOUND`。
+- `admin/devices` 返回全部未吊销设备（含无主设备，此时 `owner_user_id`、`owner_username` 为 `null`）。
 
 ---
 
@@ -287,12 +364,12 @@ controller 的 `hello.ok` 用 `controller_id` 代替 `device_id`。
 ```
 | 字段 | 约束 |
 |---|---|
-| `host_device_id` | 必填，必须与 caller 已配对（否则 `error FORBIDDEN`） |
+| `host_device_id` | 必填；caller 必须已与 host 配对，**或**与 host 属同一账号（v1.7：controller 绑定的 `user_id` 非空且等于 host 的 `user_id`）。否则 `error FORBIDDEN` `"controller is not paired with host"` |
 | `stream.preset` | 可选，`low` \| `balanced` \| `high`，缺省 `balanced` |
 
 relay 行为：
 - 创建 `session_id`，状态 `PENDING`，向 host 发 `session.invite`。
-- 拒绝条件（对 caller 发 `error`，不创建会话）：未配对 → `FORBIDDEN`；host 不在线 → `HOST_OFFLINE`（`retryable:true`）；host 已有 PENDING/ACTIVE 会话 → `SESSION_BUSY`；该 controller 连接已有 PENDING/ACTIVE 会话 → `SESSION_BUSY`。
+- 拒绝条件（对 caller 发 `error`，不创建会话）：既未配对又非同一账号 → `FORBIDDEN`；host 不在线 → `HOST_OFFLINE`（`retryable:true`）；host 已有 PENDING/ACTIVE 会话 → `SESSION_BUSY`；该 controller 连接已有 PENDING/ACTIVE 会话 → `SESSION_BUSY`。
 
 #### `session.invite`（R→H）
 ```json
@@ -428,8 +505,14 @@ controller MUST 以 `capabilities` 决定展示哪些控件；发送 host 不支
 Enter, Escape, Tab, Backspace, Delete, Insert, Home, End, PageUp, PageDown,
 ArrowUp, ArrowDown, ArrowLeft, ArrowRight,
 DpadUp, DpadDown, DpadLeft, DpadRight, DpadCenter, Back, Menu,
-Space, F1, F2, F3, F4, F5, F6, F7, F8, F9, F10, F11, F12
+Space, F1, F2, F3, F4, F5, F6, F7, F8, F9, F10, F11, F12,
+KeyA, KeyB, KeyC, KeyD, KeyE, KeyF, KeyG, KeyH, KeyI, KeyJ, KeyK, KeyL, KeyM,
+KeyN, KeyO, KeyP, KeyQ, KeyR, KeyS, KeyT, KeyU, KeyV, KeyW, KeyX, KeyY, KeyZ,
+Digit0, Digit1, Digit2, Digit3, Digit4, Digit5, Digit6, Digit7, Digit8, Digit9,
+Minus, Equal, BracketLeft, BracketRight, Backslash, Semicolon, Quote, Backquote,
+Comma, Period, Slash
 ```
+（v1.7 扩展：原 34 个键 + `KeyA..KeyZ` 26 + `Digit0..Digit9` 10 + `Minus, Equal, BracketLeft, BracketRight, Backslash, Semicolon, Quote, Backquote, Comma, Period, Slash` 11 = **81 个** `key.code`，向后兼容。）
 `MODIFIER_CODES`（仅用于 `modifiers`）：`ShiftLeft, ShiftRight, ControlLeft, ControlRight, AltLeft, AltRight, MetaLeft, MetaRight`。
 
 **跨平台映射表（host MUST 按此映射）**
@@ -636,7 +719,7 @@ RTT(ms) = 收到 `pong` 的本地时间 − `echo`。
 | `UNSUPPORTED_VERSION` | 400 | 4005 | false | 协议版本不支持 |
 | `AUTH_REQUIRED` | 401 | 4001 | false | 缺少/未完成鉴权 |
 | `AUTH_FAILED` | 401 | 4002 | false | 凭据无效/已轮换/不匹配 |
-| `FORBIDDEN` | 403 | 4006 | false | 未配对/越权/`remote_switch_allowed=false` 时 `mode.set` |
+| `FORBIDDEN` | 403 | 4006 | false | 未配对且非同账号/越权/非 admin 调管理接口/`remote_switch_allowed=false` 时 `mode.set` |
 | `NOT_FOUND` | 404 | — | false | 资源不存在 |
 | `HOST_OFFLINE` | 409 | 4008 | true | host 不在线 |
 | `SESSION_BUSY` | 409 | 4007 | true | 对方或自己已有未结束会话 |
@@ -738,6 +821,7 @@ STREAMING --session.closed/断线--> IDLE 或 DISCONNECTED(自动重连退避)
 | `pairing/codes` 每设备 | 1 次/5 s，10 次/小时 | 固定下限 |
 | `pairing/claim` 每 IP | 10 次/分钟 | 可配 |
 | `auth/register`、`auth/login` 每 IP | 20 次/分钟（分别计数） | 可配（`RELAY_AUTH_PER_MIN`） |
+| `controller/session` 每 IP | 20 次/分钟（独立分桶） | 可配（`RELAY_AUTH_PER_MIN`） |
 | 每配对码错误尝试 | 5 次 | 固定 |
 | `input` 每会话 | 60 条/秒，突发 120 | 可配 |
 | `stream.configure` 每会话 | 5 条/秒 | 固定 |
@@ -774,3 +858,4 @@ STREAMING --session.closed/断线--> IDLE 或 DISCONNECTED(自动重连退避)
 | 2026-12-23 | v1.3（扩展枚举，向后兼容，`proto` 仍为 1；原生 TV 控制端需要） | controller `client.platform` / `pair/claim controller.platform` 增加 `android_tv`；host 侧不变（`windows`/`android_phone`/`android_tv`）。relay 的 REST 与 WS 校验同步接受 `android_tv`；旧 SQLite 库启动时重建 `controllers` 表以扩展 CHECK 约束并保留原数据。裁定人 lead，提出人用户（四端原生互相控制需求）。 |
 | 2026-12-24 | v1.4（新增接口，向后兼容，`proto` 仍为 1；用户要求「只装应用、应用内搞定」） | 新增 §4.7 账号接口 `/api/v1/auth/{register,login,me,logout}`；§4.2 `register` 与 §4.5 `claim` 在 `RELAY_REQUIRE_ACCOUNT=1`（默认）时须带 `Authorization: Bearer rdu_...`，host 归属账号、claim 仅限本账号 host；`RELAY_REQUIRE_ACCOUNT=0` 保留旧匿名行为；§13 增加 `auth` 限流。 |
 | 2026-12-24 | v1.5（新增字段与消息类型，向后兼容，`proto` 仍为 1；用户要求高帧率 / 码率画质可选 / P2P 直连） | ① 帧率硬上限 20 → **240**（`FPS_MAX`，`limits.max_stream_fps=240`）。② §9 预设更新：`low` 640/30/50/4000、`balanced` 960/60/60/12000、`high` 1280/60/70/25000。③ 新增 `max_bitrate_kbps`（整数 kbps，0 = 不限，硬上限 200000）：`stream.configure` 可选项（越界/类型错 → `INVALID_REQUEST`）、`stream.state` 新增 `max_bitrate_kbps` 与 `actual_kbps`、`session.opened.limits` 新增 `max_bitrate_kbps: 200000`。④ 新增 §10 P2P 信令 `p2p.offer` / `p2p.answer` / `p2p.ice` / `p2p.failed`（relay 会话内转发，不解析 SDP；DataChannel 名 `frames`，回退继续走 WS 中继）；控制消息上限下限 32 KiB 以容纳 SDP。⑤ relay 静态资源（非 `/api`、非 `/ws`、非 `/healthz` 的 GET/HEAD）响应加 `Cache-Control: no-cache`。⑥ 原 §10–§13 顺延为 §11–§14。 |
+| 2026-12-24 | v1.7（新增接口、字段与授权规则，向后兼容，`proto` 仍为 1；同账号设备直连 + 后台管理） | ① 账号新增 `role: "admin"\|"user"`（`/auth/register`、`/auth/login`、`/auth/me`），首用户/无 admin 时或 `RELAY_ADMIN_USERNAME` 命中的注册用户为 admin，老库迁移提升最早用户；禁用账号删除全部会话。② 新增 §4.8：`POST /api/v1/controller/session`（账号换取 controller，带 `controller_id` 时轮换该 controller 令牌，控制器身份为生成的 `ctl_…` id 而非名称）、`GET /api/v1/account/devices`、`DELETE /api/v1/account/devices/{device_id}`；`GET /api/v1/controller/pairings` 合并同账号主机并新增 `source`、`paired_at` 可空、去重与排序规则。③ 新增 §4.9 后台管理 `/api/v1/admin/{overview,users,users/{id},devices,devices/{id}}`。④ §5.4 `session.request` 授权扩展为「已配对 **或** 同账号」。⑤ §6.2 `key.code` 由 34 扩至 81（`KeyA..KeyZ`、`Digit0..Digit9`、`Minus/Equal/BracketLeft/BracketRight/Backslash/Semicolon/Quote/Backquote/Comma/Period/Slash`）。⑥ §13 增加 `controller/session` 限流。 |

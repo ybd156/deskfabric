@@ -396,15 +396,46 @@ struct ControllerCredentials: Codable, Equatable {
     }
 }
 
-/// One paired host as listed by `GET /api/v1/controller/pairings` (PROTOCOL §4.6).
+/// Host list entry source (v1.7): explicitly paired with this controller, or a host that belongs
+/// to the same relay account and is therefore visible without a pairing code.
+enum HostSource {
+    static let pairing = "pairing"
+    static let account = "account"
+
+    static func normalize(_ raw: String?) -> String {
+        raw == account ? account : pairing
+    }
+
+    static func label(_ source: String) -> String {
+        source == account ? "同账号" : "已配对"
+    }
+}
+
+/// One host as listed by `GET /api/v1/controller/pairings` (PROTOCOL §4.6, API v1.7).
+/// `pairedAt` is nil for same-account hosts that were never paired with this controller.
 struct HostInfo: Equatable, Identifiable {
     let deviceId: String
     let name: String
     let platform: String
-    let pairedAt: Int64
+    let pairedAt: Int64?
     let online: Bool
+    let source: String
 
     var id: String { deviceId }
+
+    var sourceLabel: String { HostSource.label(source) }
+
+    var isAccountSource: Bool { source == HostSource.account }
+
+    /// Online hosts first, then by lowercased name, then by device id (stable, mirrors Android).
+    static func sort(_ hosts: [HostInfo]) -> [HostInfo] {
+        hosts.sorted { lhs, rhs in
+            if lhs.online != rhs.online { return lhs.online }
+            let cmp = lhs.name.lowercased().compare(rhs.name.lowercased())
+            if cmp != .orderedSame { return cmp == .orderedAscending }
+            return lhs.deviceId < rhs.deviceId
+        }
+    }
 }
 
 /// Result of `POST /api/v1/pairing/claim`.
