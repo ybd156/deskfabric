@@ -9,8 +9,25 @@
 //
 // `link` is the relay WebSocket state: closed | connecting | authenticating | ready.
 
-import { describeClosedReason } from './protocol.js';
-import { resolveInputPlan } from './input.js';
+import { describeClosedReason, buildStreamSpec, PRESET_NAMES } from './protocol.js?v=20261224a';
+import { resolveInputPlan } from './input.js?v=20261224a';
+
+/** Numeric `stream.state` fields (protocol v1.5 adds max_bitrate_kbps, actual_kbps). */
+const STREAM_NUMERIC_FIELDS = Object.freeze([
+  'fps', 'long_edge', 'quality', 'max_bitrate_kbps', 'actual_fps', 'actual_kbps', 'frame_seq', 'dropped',
+]);
+
+/** Coerce numeric stream fields from wire strings; unknown fields pass through. */
+export function normalizeStream(raw) {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+  const out = { ...raw };
+  for (const k of STREAM_NUMERIC_FIELDS) {
+    if (out[k] === undefined || out[k] === null) continue;
+    const n = Number(out[k]);
+    if (Number.isFinite(n)) out[k] = n;
+  }
+  return out;
+}
 
 export function initialState(overrides = {}) {
   return {
@@ -236,7 +253,7 @@ export function reducer(state, ev) {
         host: ev.host || null,
         controller: ev.controller || null,
         caps,
-        stream: ev.stream || null,
+        stream: normalizeStream(ev.stream),
         mode: modeFromCaps(caps),
         pendingMode: null,
         lastClosed: null,
@@ -265,8 +282,9 @@ export function reducer(state, ev) {
     }
     case 'stream.state': {
       const payload = ev.payload && typeof ev.payload === 'object' ? ev.payload : null;
-      if (!payload) return state;
-      return { ...state, stream: { ...(state.stream || {}), ...payload } };
+      const patch = normalizeStream(payload);
+      if (!patch) return state;
+      return { ...state, stream: { ...(state.stream || {}), ...patch } };
     }
     case 'notice': {
       return { ...state, notice: { kind: ev.kind === 'error' ? 'error' : 'info', text: String(ev.text ?? '') } };
@@ -294,6 +312,41 @@ export function selectInputPlan(state) {
 
 export function selectWatchOnly(state) {
   return state.phase === 'streaming' && selectInputPlan(state).watchOnly;
+}
+
+/** Complete stream spec the host is believed to be applying right now. */
+export function selectStreamSpec(state) {
+  const st = state.stream && typeof state.stream === 'object' ? state.stream : {};
+  const preset = PRESET_NAMES.includes(st.preset)
+    ? st.preset
+    : (state.desired && PRESET_NAMES.includes(state.desired.preset) ? state.desired.preset : 'balanced');
+  return buildStreamSpec({
+    preset,
+    fps: st.fps,
+    long_edge: st.long_edge,
+    quality: st.quality,
+    max_bitrate_kbps: st.max_bitrate_kbps,
+  });
+}
+
+/** Numbers shown in the HUD / stats panel (actual fps, bitrate, quality). */
+export function selectStreamMeters(state) {
+  const st = state.stream && typeof state.stream === 'object' ? state.stream : {};
+  const num = (v) => {
+    if (v === null || v === undefined || v === '') return null;
+    const n = Number(v);
+    return Number.isFinite(n) ? n : null;
+  };
+  return {
+    preset: typeof st.preset === 'string' ? st.preset : null,
+    fps: num(st.fps),
+    actualFps: num(st.actual_fps),
+    actualKbps: num(st.actual_kbps),
+    maxBitrateKbps: num(st.max_bitrate_kbps),
+    quality: num(st.quality),
+    longEdge: num(st.long_edge),
+    adaptive: typeof st.adaptive === 'string' ? st.adaptive : null,
+  };
 }
 
 /** Capabilities that permit remote backend-mode switching. */

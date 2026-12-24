@@ -96,6 +96,10 @@ class HostAgentTest {
         var captureError: BackendError? = null
         var dispatchError: Exception? = null
         var frame: EncodedFrame = EncodedFrame(64, 32, JPEG)
+        /** Result of [reencode]; null simulates a re-encode that still cannot meet the budget. */
+        var reencodeResult: EncodedFrame? = null
+        /** `quality to originalFrameBytes` for every re-encode request. */
+        val reencodeCalls = ArrayList<Pair<Int, Int>>()
 
         val probed = ArrayList<Unit>()
         val starts = ArrayList<StreamSpec>()
@@ -124,6 +128,11 @@ class HostAgentTest {
         override fun captureFrame(): EncodedFrame {
             captureError?.let { throw it }
             return frame
+        }
+
+        override fun reencode(frame: EncodedFrame, quality: Int): EncodedFrame? {
+            reencodeCalls += quality to frame.jpeg.size
+            return reencodeResult
         }
 
         override fun dispatch(action: InputAction) {
@@ -283,8 +292,9 @@ class HostAgentTest {
             "stream" to Json.obj(
                 "preset" to Json.str("balanced"),
                 "long_edge" to Json.num(960),
-                "fps" to Json.num(12),
-                "quality" to Json.num(65),
+                "fps" to Json.num(60),
+                "quality" to Json.num(60),
+                "max_bitrate_kbps" to Json.num(12000),
             ),
         ),
     )
@@ -364,7 +374,7 @@ class HostAgentTest {
         assertEquals(FallbackReason.ROOT_NOT_GRANTED, caps.backend.fallbackReason)
         assertTrue(caps.backend.remoteSwitchAllowed)
         assertEquals(CaptureBackendKind.MEDIA_PROJECTION, caps.capture.backend)
-        assertEquals(15, caps.capture.maxFps)
+        assertEquals(60, caps.capture.maxFps)
         assertEquals(1280, caps.capture.maxLongEdge)
         assertTrue(caps.capture.secureContentBlack)
         assertEquals(listOf("click", "scroll", "drag"), caps.input.pointer)
@@ -376,9 +386,10 @@ class HostAgentTest {
         assertEquals(TextInjection.ACCESSIBILITY, caps.input.text)
         val stream = accept.payload.obj("stream")!!
         assertEquals("balanced", stream.string("preset"))
-        assertEquals(12, stream.int("fps"))
+        assertEquals(60, stream.int("fps"))
         assertEquals(960, stream.int("long_edge"))
-        assertEquals(65, stream.int("quality"))
+        assertEquals(60, stream.int("quality"))
+        assertEquals(12000, stream.int("max_bitrate_kbps"))
         assertEquals(SESSION_ID, h.agent.sessionId())
         assertFalse(h.agent.isSessionActive())
         assertTrue(h.manager.inSession)
@@ -402,9 +413,10 @@ class HostAgentTest {
         h2.send(inviteEnvelope(preset = "high"))
         val stream = h2.transport.lastOf(MessageType.SESSION_ACCEPT).payload.obj("stream")!!
         assertEquals("high", stream.string("preset"))
-        assertEquals(15, stream.int("fps"))
+        assertEquals(60, stream.int("fps"))
         assertEquals(1280, stream.int("long_edge"))
-        assertEquals(72, stream.int("quality"))
+        assertEquals(70, stream.int("quality"))
+        assertEquals(25000, stream.int("max_bitrate_kbps"))
         assertEquals(Preset.HIGH.spec, h2.nonRoot.configures.last())
     }
 
@@ -485,9 +497,11 @@ class HostAgentTest {
         assertEquals(SESSION_ID, ss.sessionId)
         assertNull(ss.id)
         assertEquals("balanced", ss.payload.string("preset"))
-        assertEquals(12, ss.payload.int("fps"))
+        assertEquals(60, ss.payload.int("fps"))
         assertEquals(960, ss.payload.int("long_edge"))
-        assertEquals(65, ss.payload.int("quality"))
+        assertEquals(60, ss.payload.int("quality"))
+        assertEquals(12000, ss.payload.int("max_bitrate_kbps"))
+        assertEquals(0, ss.payload.int("actual_kbps"))
         assertEquals(0.0, ss.payload.double("actual_fps")!!, 1e-9)
         assertEquals(0L, ss.payload.long("frame_seq")!!)
         assertEquals(0L, ss.payload.long("dropped")!!)
@@ -510,7 +524,7 @@ class HostAgentTest {
         assertTrue(h.transport.sentBinary.isEmpty())
 
         // cadence: 1000 / 12 = 83 ms per frame
-        h.sched.advance(83)
+        h.sched.advance(16)
         assertEquals(1, h.transport.sentBinary.size)
         val bytes = h.transport.sentBinary[0]
         FrameCodec.validate(bytes)
@@ -523,7 +537,7 @@ class HostAgentTest {
         assertTrue(bytes.copyOfRange(24, bytes.size).contentEquals(JPEG))
         assertEquals(h.nonRoot.frame.tsMs, header.captureTsMs)
 
-        h.sched.advance(83)
+        h.sched.advance(16)
         assertEquals(2, h.transport.sentBinary.size)
         assertEquals(2L, FrameHeader.decode(h.transport.sentBinary[1]).seq)
         assertEquals(1, h.observer.streamStates.size) // opened only; next periodic stream.state is at t=2083
@@ -769,7 +783,7 @@ class HostAgentTest {
         // the shell starts the non-root capture; frames now come from the non-root backend
         h.runPendingShell()
         assertEquals(listOf(Preset.BALANCED.spec), h.nonRoot.starts)
-        h.sched.advance(83)
+        h.sched.advance(16)
         assertEquals(1, h.transport.sentBinary.size)
         assertEquals(64, FrameHeader.decode(h.transport.sentBinary[0]).width)
     }
@@ -785,7 +799,7 @@ class HostAgentTest {
         val modesAtOpened = h.transport.countOf(MessageType.MODE_STATE)
         assertEquals(1, modesAtOpened)
 
-        h.sched.advance(83)
+        h.sched.advance(83) // root capture cadence is 1000 / 15 = 66 ms
         assertEquals(1, h.manager.rootFailCount)
         assertTrue(h.transport.sentBinary.isEmpty())
         assertEquals(modesAtOpened, h.transport.countOf(MessageType.MODE_STATE))
@@ -813,7 +827,7 @@ class HostAgentTest {
 
         h.runPendingShell()
         assertEquals(listOf(Preset.BALANCED.spec), h.nonRoot.starts)
-        h.sched.advance(83)
+        h.sched.advance(16)
         assertEquals(1, h.transport.sentBinary.size)
         val header = FrameHeader.decode(h.transport.sentBinary[0])
         assertEquals(1L, header.seq)
@@ -979,7 +993,7 @@ class HostAgentTest {
 
         h.runPendingShell()
         assertEquals(listOf(Preset.BALANCED.spec), h.nonRoot.starts)
-        h.sched.advance(83)
+        h.sched.advance(16)
         assertEquals(1, h.transport.sentBinary.size)
         assertEquals(64, FrameHeader.decode(h.transport.sentBinary[0]).width)
     }
@@ -1020,7 +1034,7 @@ class HostAgentTest {
         h.connect()
         h.send(inviteEnvelope())
         h.send(openedEnvelope())
-        h.sched.advance(83)
+        h.sched.advance(16)
         assertEquals(1, h.transport.sentBinary.size)
 
         h.send(closedEnvelope())
@@ -1050,7 +1064,7 @@ class HostAgentTest {
         h.connect()
         h.send(inviteEnvelope())
         h.send(openedEnvelope())
-        h.sched.advance(83)
+        h.sched.advance(16)
         assertEquals(1, h.transport.sentBinary.size)
 
         h.transport.serverClose(1011, "relay restart")
@@ -1097,7 +1111,7 @@ class HostAgentTest {
         h.connect()
         h.send(inviteEnvelope())
         h.send(openedEnvelope())
-        h.sched.advance(83)
+        h.sched.advance(16)
         h.agent.stop()
         assertEquals(CloseCode.NORMAL, h.transport.closedWith!!.first)
         assertEquals(ProtocolClient.State.CLOSED, h.agent.client.state)
@@ -1143,7 +1157,7 @@ class HostAgentTest {
         h.connect()
         h.send(inviteEnvelope())
         h.send(openedEnvelope())
-        h.sched.advance(83)
+        h.sched.advance(16)
         val sendsBefore = h.transport.sentTexts.size
         val outcome = h.agent.handleBackendEvent(BackendEvent.ProjectionStopped)
         assertEquals("backend_lost", outcome.sessionCloseReason)
@@ -1205,21 +1219,21 @@ class HostAgentTest {
         h.connect()
         h.send(inviteEnvelope())
         h.send(openedEnvelope())
-        // opened at t=1000, balanced = 12 fps → tick every 83 ms.
-        // One frame every 250 ms (3 ticks): 2 ticks are dropped, 1 frame is sent.
+        // opened at t=1000, balanced = 60 fps → tick every 16 ms.
+        // One frame every 250 ms: the ticks in between are dropped, 1 frame is sent.
         repeat(12) { h.sched.advance(250); exec.runNext() }
         assertEquals(12, h.transport.sentBinary.size)
         var ss = h.transport.lastOf(MessageType.STREAM_STATE)
         assertEquals("low", ss.payload.string("preset"))
-        assertEquals(8, ss.payload.int("fps"))
+        assertEquals(30, ss.payload.int("fps"))
         assertEquals(640, ss.payload.int("long_edge"))
-        assertEquals(55, ss.payload.int("quality"))
+        assertEquals(50, ss.payload.int("quality"))
         assertEquals(4.0, ss.payload.double("actual_fps")!!, 1e-9)
         assertEquals("stepdown", ss.payload.string("adaptive"))
         assertEquals(12L, ss.payload.long("frame_seq")!!)
         assertTrue(ss.payload.long("dropped")!! >= 12L)
 
-        // at low (8 fps): 8 → 6 → 4 (floor)
+        // at low (30 fps): 30 → 6 → 4 (floor)
         repeat(6) { h.sched.advance(500); exec.runNext() }
         ss = h.transport.lastOf(MessageType.STREAM_STATE)
         assertEquals("low", ss.payload.string("preset"))
@@ -1239,7 +1253,7 @@ class HostAgentTest {
         assertEquals("low", ss.payload.string("preset"))
         assertEquals(4, ss.payload.int("fps"))
         assertEquals(640, ss.payload.int("long_edge"))
-        assertEquals(55, ss.payload.int("quality"))
+        assertEquals(50, ss.payload.int("quality"))
         assertEquals("stepdown", ss.payload.string("adaptive"))
         assertEquals(30, h.transport.sentBinary.size)
         assertTrue(h.transport.countOf(MessageType.STREAM_STATE) >= 8)
@@ -1253,14 +1267,14 @@ class HostAgentTest {
         h.connect()
         h.send(inviteEnvelope())
         h.send(openedEnvelope())
-        h.sched.advance(300) // ticks at 83, 166, 249 → one enqueued, two dropped
+        h.sched.advance(300) // ticks every 16 ms → one enqueued, the rest dropped
         assertEquals(1, exec.size)
         assertTrue(h.transport.sentBinary.isEmpty())
         assertTrue(exec.runNext())
         assertEquals(1, h.transport.sentBinary.size)
         assertEquals(1L, FrameHeader.decode(h.transport.sentBinary[0]).seq)
 
-        h.sched.advance(100) // tick at 332 → enqueued again
+        h.sched.advance(100) // next ticks → enqueued again
         assertEquals(1, exec.size)
         assertTrue(exec.runNext())
         assertEquals(2, h.transport.sentBinary.size)
@@ -1289,15 +1303,16 @@ class HostAgentTest {
         var ss = h.transport.lastOf(MessageType.STREAM_STATE)
         assertEquals("h-reply", ss.id)
         assertEquals("custom", ss.payload.string("preset"))
-        assertEquals(20, ss.payload.int("fps"))
+        assertEquals(60, ss.payload.int("fps"))
         assertEquals(1920, ss.payload.int("long_edge"))
         assertEquals(85, ss.payload.int("quality"))
+        assertEquals(25000, ss.payload.int("max_bitrate_kbps"))
         assertEquals("none", ss.payload.string("adaptive"))
-        assertEquals(StreamSpec("custom", 1920, 20, 85), h.agent.currentStreamSpec())
-        assertEquals(StreamSpec("custom", 1920, 20, 85), h.nonRoot.configures.last())
+        assertEquals(StreamSpec("custom", 1920, 60, 85, 25000), h.agent.currentStreamSpec())
+        assertEquals(StreamSpec("custom", 1920, 60, 85, 25000), h.nonRoot.configures.last())
 
-        // cadence is now 1000 / 20 = 50 ms
-        h.sched.advance(50)
+        // cadence is now 1000 / 60 = 16 ms
+        h.sched.advance(16)
         assertEquals(1, h.transport.sentBinary.size)
 
         // preset-only configure keeps the preset name
@@ -1305,9 +1320,10 @@ class HostAgentTest {
         ss = h.transport.lastOf(MessageType.STREAM_STATE)
         assertEquals("h-reply", ss.id)
         assertEquals("low", ss.payload.string("preset"))
-        assertEquals(8, ss.payload.int("fps"))
+        assertEquals(30, ss.payload.int("fps"))
         assertEquals(640, ss.payload.int("long_edge"))
-        assertEquals(55, ss.payload.int("quality"))
+        assertEquals(50, ss.payload.int("quality"))
+        assertEquals(4000, ss.payload.int("max_bitrate_kbps"))
         assertEquals(Preset.LOW.spec, h.agent.currentStreamSpec())
 
         // unknown preset → INVALID_REQUEST
@@ -1324,6 +1340,52 @@ class HostAgentTest {
         assertEquals("stream.fps must be an integer", err.payload.string("message"))
         assertEquals("e-sc4", err.payload.string("ref"))
         assertEquals(Preset.LOW.spec, h.agent.currentStreamSpec())
+    }
+
+    @Test
+    fun t37_bitrateBudgetReencodesOnceThenDropsOversizeFrames() {
+        val h = Harness()
+        h.connect()
+        h.send(inviteEnvelope())
+        h.send(openedEnvelope())
+        // balanced @ 60 fps with a 1 kbps budget → 1*1000/8/60 = 2 bytes per frame
+        h.send(streamConfigureEnvelope(Json.obj("fps" to Json.num(60), "max_bitrate_kbps" to Json.num(1)), id = "e-br"))
+        assertEquals(1, h.agent.currentStreamSpec().maxBitrateKbps)
+        assertEquals("custom", h.agent.currentStreamSpec().preset)
+
+        // re-encode returns nothing usable → the 7-byte frame is dropped, one retry per frame at quality 45
+        h.nonRoot.reencodeResult = null
+        h.sched.advance(1_000)
+        assertEquals(0, h.transport.sentBinary.size)
+        assertTrue(h.nonRoot.reencodeCalls.isNotEmpty())
+        assertTrue(h.nonRoot.reencodeCalls.all { it == (45 to JPEG.size) })
+        var ss = h.transport.lastOf(MessageType.STREAM_STATE)
+        assertEquals(1, ss.payload.int("max_bitrate_kbps"))
+        assertTrue(ss.payload.long("dropped")!! >= 60L)
+        assertEquals(0L, ss.payload.long("frame_seq")!!)
+
+        // a re-encoded frame within the 1.5x allowance (2 bytes * 1.5 = 3) is sent
+        h.nonRoot.reencodeResult = EncodedFrame(64, 32, byteArrayOf(0xFF.toByte(), 0xD8.toByte(), 0xD9.toByte()))
+        h.nonRoot.reencodeCalls.clear()
+        h.sched.advance(16)
+        assertEquals(1, h.transport.sentBinary.size)
+        assertEquals(listOf(45 to JPEG.size), h.nonRoot.reencodeCalls)
+    }
+
+    @Test
+    fun t38_actualKbpsReportsRecentSendRate() {
+        val h = Harness()
+        h.connect()
+        h.send(inviteEnvelope())
+        h.send(openedEnvelope())
+        // balanced: 12000 kbps @ 60 fps → 25000 bytes per frame; the 7-byte fake frame is never trimmed
+        h.sched.advance(1_000)
+        assertTrue(h.nonRoot.reencodeCalls.isEmpty())
+        assertTrue(h.transport.sentBinary.size >= 60)
+        val ss = h.transport.lastOf(MessageType.STREAM_STATE)
+        assertEquals(12000, ss.payload.int("max_bitrate_kbps"))
+        assertTrue(ss.payload.int("actual_kbps")!! > 0)
+        assertEquals(0L, ss.payload.long("dropped")!!)
     }
 
     @Test

@@ -6,6 +6,11 @@ struct SessionView: View {
     @ObservedObject var model: ControllerAppModel
 
     @State private var preset: StreamPreset = .balanced
+    @State private var fpsSelection: Int = -1      // -1 = 跟随预设
+    @State private var qualitySelection: Int = -1  // -1 = 跟随预设
+    @State private var bitrateSelection: Int = -1  // -1 = 跟随预设；0 = 不限
+    @State private var showSettings: Bool = false
+    @State private var lastAppliedSpecKey: String = ""
     @State private var textInput: String = ""
     @State private var dragging: Bool = false
     @State private var dragStart: CGPoint = .zero
@@ -51,6 +56,22 @@ struct SessionView: View {
             }
         }
         .statusBarHidden(true)
+        .sheet(isPresented: $showSettings) {
+            StreamSettingsSheet(
+                preset: $preset,
+                fpsSelection: $fpsSelection,
+                qualitySelection: $qualitySelection,
+                bitrateSelection: $bitrateSelection,
+                fpsLimit: fpsLimit,
+                onPresetChange: {
+                    fpsSelection = -1
+                    qualitySelection = -1
+                    bitrateSelection = -1
+                    applyStreamSettings()
+                },
+                onApply: applyStreamSettings
+            )
+        }
         .onAppear {
             model.clearError()
         }
@@ -107,11 +128,21 @@ struct SessionView: View {
                 ForEach(StreamPreset.allCases) { p in
                     Button(p.title + (p == preset ? " ✓" : "")) {
                         preset = p
-                        model.configureStream(p)
+                        fpsSelection = -1
+                        qualitySelection = -1
+                        bitrateSelection = -1
+                        applyStreamSettings()
                     }
                 }
             } label: {
                 Label("画质", systemImage: "slider.horizontal.3")
+                    .labelStyle(.titleAndIcon)
+                    .font(.footnote)
+            }
+            Button {
+                showSettings = true
+            } label: {
+                Label("帧率/画质/码率", systemImage: "gearshape")
                     .labelStyle(.titleAndIcon)
                     .font(.footnote)
             }
@@ -184,11 +215,35 @@ struct SessionView: View {
         }
     }
 
+    /// 被控端可接受的最高帧率：中继 `limits.max_stream_fps` 与采集能力 `capture.max_fps` 的较小值。
+    private var fpsLimit: Int {
+        let relayLimit = model.snapshot.maxStreamFps > 0 ? model.snapshot.maxStreamFps : StreamSpec.fpsMax
+        if let cap = model.snapshot.capabilities?.capture.maxFps, cap > 0 {
+            return min(relayLimit, cap)
+        }
+        return relayLimit
+    }
+
+    /// 变更即发送完整 spec：跟随预设的项取当前预设默认值，其余取用户选择。
+    private func applyStreamSettings() {
+        let base = preset.spec
+        let fps = fpsSelection > 0 ? fpsSelection : base.fps
+        let quality = qualitySelection > 0 ? qualitySelection : base.quality
+        let bitrate = bitrateSelection >= 0 ? bitrateSelection : base.maxBitrateKbps
+        let key = "\(preset.rawValue)|\(fps)|\(quality)|\(bitrate)"
+        guard key != lastAppliedSpecKey else { return }
+        lastAppliedSpecKey = key
+        model.configureStream(preset, fps: fps, quality: quality, maxBitrateKbps: bitrate)
+    }
+
     private var frameSummary: String {
         let snap = model.snapshot
         var parts: [String] = []
         if let st = snap.streamState {
-            parts.append("\(st.actualFps) fps")
+            parts.append(String(format: "%.1f fps", st.actualFps))
+            if st.actualKbps > 0 {
+                parts.append(String(format: "%.1f Mbps", Double(st.actualKbps) / 1000.0))
+            }
         }
         parts.append("帧 \(snap.frameSeq)")
         if snap.dropped > 0 { parts.append("丢弃 \(snap.dropped)") }
@@ -263,6 +318,117 @@ struct SessionView: View {
         guard !value.isEmpty else { return }
         model.sendText(value)
         textInput = ""
+    }
+}
+
+/// 画面参数面板：预设 + 帧率 / 画质 / 码率 三个 Picker，任何变更立即发送完整 stream.configure。
+private struct StreamSettingsSheet: View {
+    @Environment(\.dismiss) private var dismiss
+    @Binding var preset: StreamPreset
+    @Binding var fpsSelection: Int
+    @Binding var qualitySelection: Int
+    @Binding var bitrateSelection: Int
+    let fpsLimit: Int
+    let onPresetChange: () -> Void
+    let onApply: () -> Void
+
+    private let fpsOptions: [Int] = [30, 60, 120, 144, 165]
+    private let qualityOptions: [(value: Int, label: String)] = [
+        (45, "流畅 45"),
+        (55, "标准 55"),
+        (65, "高清 65"),
+        (75, "超清 75"),
+        (85, "原画 85"),
+    ]
+    private let bitrateOptions: [(value: Int, label: String)] = [
+        (0, "不限"),
+        (2000, "2 Mbps"),
+        (4000, "4 Mbps"),
+        (8000, "8 Mbps"),
+        (12000, "12 Mbps"),
+        (20000, "20 Mbps"),
+        (30000, "30 Mbps"),
+        (50000, "50 Mbps"),
+    ]
+
+    private var presetBitrateLabel: String {
+        let kbps = preset.spec.maxBitrateKbps
+        if kbps <= 0 { return "不限" }
+        return String(format: "%.1f Mbps", Double(kbps) / 1000.0)
+    }
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                Section {
+                    Picker("预设", selection: $preset) {
+                        ForEach(StreamPreset.allCases) { p in
+                            Text(p.title).tag(p)
+                        }
+                    }
+                    .onChange(of: preset) { _ in
+                        onPresetChange()
+                    }
+                } footer: {
+                    Text("预设决定长边分辨率（流畅 640 / 均衡 960 / 高清 1280）与默认帧率、画质、码率。切换预设后其余三项回到「跟随预设」。")
+                }
+
+                Section {
+                    Picker("帧率", selection: $fpsSelection) {
+                        Text("跟随预设（\(preset.spec.fps) fps）").tag(-1)
+                        ForEach(fpsOptions, id: \.self) { fps in
+                            Text(fps > fpsLimit ? "\(fps) fps（超出上限）" : "\(fps) fps")
+                                .tag(fps)
+                                .disabled(fps > fpsLimit)
+                        }
+                    }
+                    .onChange(of: fpsSelection) { newValue in
+                        if newValue > fpsLimit {
+                            fpsSelection = -1
+                            return
+                        }
+                        onApply()
+                    }
+                } footer: {
+                    Text("被控端最高 \(fpsLimit) fps（取中继 limits.max_stream_fps 与采集 max_fps 的较小值），超出的档位不可选。")
+                }
+
+                Section {
+                    Picker("画质", selection: $qualitySelection) {
+                        Text("跟随预设（\(preset.spec.quality)）").tag(-1)
+                        ForEach(qualityOptions, id: \.value) { item in
+                            Text(item.label).tag(item.value)
+                        }
+                    }
+                    .onChange(of: qualitySelection) { _ in
+                        onApply()
+                    }
+                } footer: {
+                    Text("画质是 JPEG 编码质量（40–85）：数值越高细节越多，带宽与解码开销也越大。")
+                }
+
+                Section {
+                    Picker("码率", selection: $bitrateSelection) {
+                        Text("跟随预设（\(presetBitrateLabel)）").tag(-1)
+                        ForEach(bitrateOptions, id: \.value) { item in
+                            Text(item.label).tag(item.value)
+                        }
+                    }
+                    .onChange(of: bitrateSelection) { _ in
+                        onApply()
+                    }
+                } footer: {
+                    Text("码率是编码器目标上限（kbps），0 表示不限；实际码率由被控端编码与自适应降档决定。")
+                }
+            }
+            .navigationTitle("画面参数")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("完成") { dismiss() }
+                }
+            }
+        }
     }
 }
 

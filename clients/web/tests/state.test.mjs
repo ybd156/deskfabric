@@ -209,6 +209,45 @@ test('state: stream.state merges into stream; notices set/clear', () => {
   assert.equal(S.reducer(s, { type: 'notice.clear' }), s);
 });
 
+test('state: stream.state accepts v1.5 bitrate fields and coerces numeric strings', () => {
+  let s = S.initialState({ phase: 'streaming', stream: { ...STREAM, max_bitrate_kbps: 12000 } });
+  s = S.reducer(s, { type: 'stream.state', payload: { fps: '120', actual_fps: '118.4', actual_kbps: '23500', max_bitrate_kbps: 25000, quality: 75, long_edge: 1280 } });
+  assert.equal(s.stream.fps, 120);
+  assert.equal(s.stream.actual_fps, 118.4);
+  assert.equal(s.stream.actual_kbps, 23500);
+  assert.equal(s.stream.max_bitrate_kbps, 25000);
+  assert.equal(s.stream.quality, 75);
+  assert.equal(s.stream.long_edge, 1280);
+  assert.equal(s.stream.preset, 'balanced', 'existing fields preserved');
+  assert.equal(s.stream.adaptive, 'none');
+  // max_bitrate_kbps 0 means unlimited and must stay 0
+  s = S.reducer(s, { type: 'stream.state', payload: { max_bitrate_kbps: 0 } });
+  assert.equal(s.stream.max_bitrate_kbps, 0);
+  // non-object payloads are ignored
+  assert.equal(S.reducer(s, { type: 'stream.state', payload: null }), s);
+  assert.equal(S.reducer(s, { type: 'stream.state', payload: [] }), s);
+});
+
+test('state: session.opened keeps stream v1.5 fields; selectors derive spec and HUD meters', () => {
+  const stream = { ...STREAM, fps: 60, long_edge: 960, quality: 60, max_bitrate_kbps: 12000, actual_kbps: 8400 };
+  let s = S.initialState({ phase: 'requesting', desired: { hostDeviceId: HOST, hostName: 'x', hostPlatform: 'windows', preset: 'balanced' } });
+  s = S.reducer(s, { type: 'session.opened', sessionId: SID, host: { device_id: HOST, name: 'PC', platform: 'windows' }, controller: null, capabilities: CAPS_FULL, stream });
+  assert.equal(s.stream.max_bitrate_kbps, 12000);
+  assert.equal(s.stream.actual_kbps, 8400);
+  assert.deepEqual(S.selectStreamSpec(s), { preset: 'balanced', fps: 60, long_edge: 960, quality: 60, max_bitrate_kbps: 12000 });
+  const m = S.selectStreamMeters(s);
+  assert.equal(m.actualFps, 11.5);
+  assert.equal(m.actualKbps, 8400);
+  assert.equal(m.quality, 60);
+  assert.equal(m.maxBitrateKbps, 12000);
+  assert.equal(m.fps, 60);
+  // without a reported stream the spec falls back to the desired preset
+  const t = S.initialState({ phase: 'streaming', desired: { hostDeviceId: HOST, hostName: 'x', hostPlatform: 'windows', preset: 'high' } });
+  assert.deepEqual(S.selectStreamSpec(t), { preset: 'high', fps: 60, long_edge: 1280, quality: 70, max_bitrate_kbps: 25000 });
+  assert.equal(S.selectStreamMeters(t).actualKbps, null);
+  assert.equal(S.selectStreamSpec(S.initialState()).preset, 'balanced');
+});
+
 test('state: watch-only host (no pointer/keys/text) — TV caps with only dpad is NOT watch-only; empty caps is', () => {
   let s = S.initialState({ phase: 'streaming' });
   s = S.reducer(s, { type: 'session.opened', sessionId: SID, capabilities: CAPS_TV, stream: STREAM });

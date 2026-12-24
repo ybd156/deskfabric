@@ -8,6 +8,7 @@ import android.app.Service
 import android.content.Context
 import android.content.Intent
 import android.graphics.Bitmap
+import android.graphics.Canvas
 import android.graphics.PixelFormat
 import android.hardware.display.DisplayManager
 import android.hardware.display.VirtualDisplay
@@ -19,6 +20,9 @@ import android.os.Build
 import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
+import android.os.SystemClock
+import java.util.concurrent.LinkedBlockingQueue
+import java.util.concurrent.TimeUnit
 
 /**
  * Foreground service hosting the MediaProjection session (ARCHITECTURE §5.3).
@@ -185,11 +189,44 @@ class ProjectionSession(
     private var display: VirtualDisplay? = null
     private var released = false
 
+    /** Signals that a new image is waiting in [pendingImage] (capacity 1: one pending wake-up is enough). */
+    private val frameSignals = LinkedBlockingQueue<Unit>(1)
+    private val imageLock = Any()
+    private var pendingImage: Image? = null
+
+    /** Reusable pixel buffers; guarded by [bufferLock] and never recycled by the encoder. */
+    private val bufferLock = Any()
+    private var padded: Bitmap? = null
+    private var cropped: Bitmap? = null
+    private var paddedW = 0
+    private var paddedH = 0
+
     /** Must be called after `registerCallback` (Android 14). */
     @Synchronized
     fun create() {
         if (released) return
         val r = ImageReader.newInstance(width, height, PixelFormat.RGBA_8888, 2)
+        // Event-driven wait: the listener immediately grabs the newest image so the producer
+        // never stalls on a full buffer queue, and wakes grabBitmap() without 30 ms polling.
+        r.setOnImageAvailableListener({ ir ->
+            val img: Image? = try {
+                ir.acquireLatestImage()
+            } catch (_: Exception) {
+                null
+            }
+            if (img != null) {
+                val old: Image?
+                synchronized(imageLock) {
+                    old = pendingImage
+                    pendingImage = img
+                }
+                try {
+                    old?.close()
+                } catch (_: Exception) {
+                }
+                frameSignals.offer(Unit)
+            }
+        }, handler)
         reader = r
         display = projection.createVirtualDisplay(
             "rd-projection",
@@ -210,10 +247,13 @@ class ProjectionSession(
         val w = even(newWidth)
         val h = even(newHeight)
         if (w == width && h == height) return
+        discardPendingImage()
+        frameSignals.clear()
         display?.release()
         display = null
         reader?.close()
         reader = null
+        resetBuffers()
         width = w
         height = h
         create()
@@ -221,7 +261,11 @@ class ProjectionSession(
 
     /**
      * Latest frame as an ARGB_8888 [Bitmap] cropped to (width, height), or null when no
-     * image is ready within ~150 ms. Caller owns the bitmap.
+     * image arrived within [GRAB_TIMEOUT_MS] and no frame was captured yet.
+     *
+     * The returned bitmap is owned by this session and reused across frames: the caller
+     * must encode it without recycling it (see [AndroidFrameEncoder.encode] `recycleSrc`).
+     * When the screen is static and no new image arrives, the previous frame is returned.
      */
     fun grabBitmap(): Bitmap? {
         val r: ImageReader
@@ -233,38 +277,119 @@ class ProjectionSession(
             w = width
             h = height
         }
-        var image: Image? = null
-        try {
-            for (attempt in 0 until 5) {
-                image = r.acquireLatestImage()
-                if (image != null) break
+        val deadline = SystemClock.uptimeMillis() + GRAB_TIMEOUT_MS
+        while (true) {
+            val remaining = deadline - SystemClock.uptimeMillis()
+            if (remaining <= 0) return lastFrame()
+            val signaled: Unit? = try {
+                frameSignals.poll(remaining, TimeUnit.MILLISECONDS)
+            } catch (_: InterruptedException) {
+                Thread.currentThread().interrupt()
+                return null
+            }
+            if (signaled == null) return lastFrame()
+            // Drain coalesced wake-ups; the pending image is always the newest one.
+            frameSignals.clear()
+            val img: Image? = synchronized(imageLock) {
+                val current = pendingImage
+                pendingImage = null
+                current
+            }
+            if (img == null) continue
+            try {
+                val bitmap = toBitmap(img, w, h)
+                if (bitmap != null) return bitmap
+            } catch (_: Exception) {
+                // fall through to wait for the next frame
+            } finally {
                 try {
-                    Thread.sleep(30)
-                } catch (_: InterruptedException) {
-                    Thread.currentThread().interrupt()
-                    return null
+                    img.close()
+                } catch (_: Exception) {
                 }
             }
-            val img = image ?: return null
-            val plane = img.planes[0]
-            val pixelStride = plane.pixelStride
-            val rowStride = plane.rowStride
-            val rowPadding = rowStride - pixelStride * w
-            val paddedWidth = w + rowPadding / pixelStride
-            val padded = Bitmap.createBitmap(paddedWidth, h, Bitmap.Config.ARGB_8888)
-            padded.copyPixelsFromBuffer(plane.buffer)
-            if (rowPadding == 0) return padded
-            val cropped = Bitmap.createBitmap(padded, 0, 0, w, h)
-            padded.recycle()
-            return cropped
-        } catch (_: Exception) {
-            return null
-        } finally {
-            try {
-                image?.close()
-            } catch (_: Exception) {
-            }
         }
+    }
+
+    /** Previous reusable frame, or null when nothing has been captured yet. */
+    private fun lastFrame(): Bitmap? = synchronized(bufferLock) {
+        val p = padded
+        if (p == null || p.isRecycled) return null
+        val c = cropped
+        if (c != null && !c.isRecycled) return c
+        return p
+    }
+
+    /** Copy [img] into the reusable bitmap buffers (no per-frame bitmap allocation). */
+    private fun toBitmap(img: Image, w: Int, h: Int): Bitmap? {
+        val plane = img.planes[0]
+        val pixelStride = plane.pixelStride
+        val rowStride = plane.rowStride
+        if (pixelStride <= 0 || rowStride <= 0) return null
+        val rowPadding = rowStride - pixelStride * w
+        if (rowPadding < 0) return null
+        val paddedWidth = w + rowPadding / pixelStride
+        synchronized(bufferLock) {
+            val existing = padded
+            val p: Bitmap
+            if (existing == null || existing.isRecycled || paddedW != paddedWidth || paddedH != h) {
+                try {
+                    existing?.recycle()
+                } catch (_: Exception) {
+                }
+                val created = Bitmap.createBitmap(paddedWidth, h, Bitmap.Config.ARGB_8888)
+                padded = created
+                paddedW = paddedWidth
+                paddedH = h
+                try {
+                    cropped?.recycle()
+                } catch (_: Exception) {
+                }
+                cropped = null
+                p = created
+            } else {
+                p = existing
+            }
+            p.copyPixelsFromBuffer(plane.buffer)
+            if (rowPadding == 0) return p
+            val existingCrop = cropped
+            val c: Bitmap
+            if (existingCrop == null || existingCrop.isRecycled) {
+                val created = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
+                cropped = created
+                c = created
+            } else {
+                c = existingCrop
+            }
+            Canvas(c).drawBitmap(p, 0f, 0f, null)
+            return c
+        }
+    }
+
+    private fun discardPendingImage() {
+        val old: Image? = synchronized(imageLock) {
+            val current = pendingImage
+            pendingImage = null
+            current
+        }
+        try {
+            old?.close()
+        } catch (_: Exception) {
+        }
+    }
+
+    private fun resetBuffers() = synchronized(bufferLock) {
+        try {
+            padded?.recycle()
+        } catch (_: Exception) {
+        }
+        try {
+            cropped?.recycle()
+        } catch (_: Exception) {
+        }
+        padded = null
+        cropped = null
+        paddedW = 0
+        paddedH = 0
     }
 
     /** Release the display and reader; does not stop the MediaProjection itself. */
@@ -272,6 +397,9 @@ class ProjectionSession(
     fun release() {
         if (released) return
         released = true
+        discardPendingImage()
+        frameSignals.clear()
+        resetBuffers()
         try {
             display?.release()
         } catch (_: Exception) {
@@ -285,4 +413,9 @@ class ProjectionSession(
     }
 
     private fun even(v: Int): Int = (v and 1.inv()).coerceAtLeast(2)
+
+    companion object {
+        /** Upper bound for one [grabBitmap] wait when no frame arrives. */
+        const val GRAB_TIMEOUT_MS = 150L
+    }
 }

@@ -94,6 +94,9 @@
     <string name="controller_hint_watch_only">当前仅可观看（主机未开放输入注入）</string>
     <string name="controller_hint_gestures">手势：%1$s；在画面上点按、拖动或上下滑动</string>
     <string name="controller_section_preset">画面预设</string>
+    <string name="controller_section_fps">帧率</string>
+    <string name="controller_section_quality">画质</string>
+    <string name="controller_section_bitrate">码率上限</string>
     <string name="controller_section_keys">屏幕按键（按主机能力自动禁用不支持的按键）</string>
     <string name="controller_hint_text">输入要发送到主机的文字</string>
     <string name="controller_action_send_text">发送文本</string>

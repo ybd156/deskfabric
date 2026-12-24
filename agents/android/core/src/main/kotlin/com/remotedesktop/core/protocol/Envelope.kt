@@ -79,6 +79,8 @@ data class HelloOk(
         val maxControlBytes: Long,
         val maxFrameBytes: Long,
         val maxInputMsgPerSec: Long,
+        /** Relay-side fps cap (protocol v1.5); defaults to the protocol hard limit. */
+        val maxStreamFps: Int = StreamSpec.FPS_MAX,
     )
 
     companion object {
@@ -103,6 +105,7 @@ data class HelloOk(
                     maxControlBytes = limLong("max_control_bytes"),
                     maxFrameBytes = limLong("max_frame_bytes"),
                     maxInputMsgPerSec = limLong("max_input_msg_per_sec"),
+                    maxStreamFps = lim.int("max_stream_fps") ?: StreamSpec.FPS_MAX,
                 ),
             )
         }
@@ -161,6 +164,7 @@ data class SessionOpened(
                     longEdge = s.int("long_edge") ?: 0,
                     fps = s.int("fps") ?: 0,
                     quality = s.int("quality") ?: 0,
+                    maxBitrateKbps = s.int("max_bitrate_kbps") ?: 0,
                 )
             }
             return SessionOpened(

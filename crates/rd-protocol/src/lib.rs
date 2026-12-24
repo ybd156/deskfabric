@@ -24,7 +24,11 @@ pub use input::{
     validate_action_value, ActionError, InputAction, KeyAction, PointerButton, KEY_CODES,
     MODIFIER_CODES,
 };
-pub use presets::{apply_stream_configure, Preset, StreamSpec};
+pub use presets::{
+    apply_stream_configure, clamp_bitrate_kbps, clamp_stream, clamp_stream_ext,
+    parse_stream_configure, Preset, StreamSpec, BITRATE_KBPS_KEY, BITRATE_KBPS_MAX,
+    BITRATE_KBPS_MIN, FPS_MAX, FPS_MIN, LONG_EDGE_MAX, LONG_EDGE_MIN, QUALITY_MAX, QUALITY_MIN,
+};
 
 /// Wire protocol version carried in `hello.payload.proto`.
 pub const PROTO_VERSION: u8 = 1;

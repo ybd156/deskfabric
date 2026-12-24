@@ -128,6 +128,9 @@ class BackendManager(
         return backend.captureFrame()
     }
 
+    /** Re-encode an already captured frame at a lower JPEG quality; null when unsupported. */
+    fun reencode(frame: EncodedFrame, quality: Int): EncodedFrame? = activeBackend()?.reencode(frame, quality)
+
     /** Apply a new stream spec to the active backend (no-op when none is active). */
     fun configureStream(spec: com.remotedesktop.core.protocol.StreamSpec) {
         activeBackend()?.configure(spec)

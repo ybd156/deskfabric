@@ -569,14 +569,19 @@ class ControllerClientTest {
         h.client.requestSession(hostId)
         h.openSession()
         assertFalse(h.client.configureStream()) // nothing to configure
-        assertTrue(h.client.configureStream(fps = 100, longEdge = 100, quality = 999))
+        assertTrue(h.client.configureStream(fps = 999, longEdge = 100, quality = 999, maxBitrateKbps = 999_999))
         val p = h.sent().last()
         assertEquals("stream.configure", p.type)
         assertEquals(sid, p.sessionId)
         assertEquals(StreamSpec.FPS_MAX, p.payload.int("fps"))
         assertEquals(StreamSpec.LONG_EDGE_MIN, p.payload.int("long_edge"))
         assertEquals(StreamSpec.QUALITY_MAX, p.payload.int("quality"))
+        assertEquals(StreamSpec.MAX_BITRATE_KBPS_MAX, p.payload.int("max_bitrate_kbps"))
         assertFalse(p.payload.has("preset"))
+
+        // standard high-refresh fps values pass through unchanged
+        assertTrue(h.client.configureStream(fps = 165))
+        assertEquals(165, h.sent().last().payload.int("fps"))
 
         assertTrue(h.client.configureStream(preset = Preset.HIGH))
         assertEquals("high", h.sent().last().payload.string("preset"))
@@ -732,10 +737,13 @@ class ControllerClientTest {
         assertEquals("in-1", input.id)
         assertEquals("pointer.click", input.payload.obj("action")!!.string("kind"))
 
-        val cfg = ControllerMessages.streamConfigure(sid, "c-2", preset = null, fps = 0, longEdge = 0, quality = 0)
+        val cfg = ControllerMessages.streamConfigure(
+            sid, "c-2", preset = null, fps = 0, longEdge = 0, quality = 0, maxBitrateKbps = -5,
+        )
         assertEquals(StreamSpec.FPS_MIN, cfg.payload.int("fps"))
         assertEquals(StreamSpec.LONG_EDGE_MIN, cfg.payload.int("long_edge"))
         assertEquals(StreamSpec.QUALITY_MIN, cfg.payload.int("quality"))
+        assertEquals(StreamSpec.MAX_BITRATE_KBPS_MIN, cfg.payload.int("max_bitrate_kbps"))
         assertThrows(IllegalArgumentException::class.java) {
             ControllerMessages.streamConfigure(sid, "c-3")
         }

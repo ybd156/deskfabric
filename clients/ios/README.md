@@ -78,7 +78,7 @@ open RDController.xcodeproj
 - 二进制帧：24 字节大端头（`magic "RD"`、version 1、flags bit0=keyframe、seq u32、capture_ts_ms u64、width u16、height u16、jpeg_bytes u32）+ JPEG；最大 524288 字节，首尾 `FFD8`/`FFD9`。
 - 输入：`pointer.click` / `pointer.drag` / `pointer.scroll` / `key` / `text`，按 `capabilities.input` 门控，60/s burst 120 限流。
 - 心跳：`ping{echo}` / `pong`，间隔 ≥1000ms（取 `hello.ok.limits.heartbeat_interval_ms`），超时 `heartbeat_timeout_ms` 断线；断线按 500ms·2^n（上限 10s）退避重连；`4001/4002/4005/4006/4011` 为致命关闭码。
-- 流控：`stream.configure {preset|fps|long_edge|quality}`，preset 与计算值一致才保留 preset 名，否则 `custom`；fps 1..20、long_edge 320..1920、quality 40..85。
+- 流控（协议 v1.5）：`stream.configure {preset|fps|long_edge|quality|max_bitrate_kbps}`，控制器每次发送完整 spec；preset 与计算值一致才保留 preset 名，否则 `custom`；预设 low 640/30/50/4000、balanced 960/60/60/12000、high 1280/60/70/25000；fps 1..240、long_edge 320..1920、quality 40..85、max_bitrate_kbps 0..200000（0=不限）；`stream.state` 带 `max_bitrate_kbps` 与 `actual_kbps`。
 
 ## ATS / HTTPS 说明
 

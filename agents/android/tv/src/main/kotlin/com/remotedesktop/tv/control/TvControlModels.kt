@@ -5,6 +5,8 @@ import com.remotedesktop.core.controller.ControllerInput
 import com.remotedesktop.core.controller.ControllerStage
 import com.remotedesktop.core.protocol.Capabilities
 import com.remotedesktop.core.protocol.Preset
+import com.remotedesktop.core.protocol.StreamOption
+import com.remotedesktop.core.protocol.StreamSpec
 
 /** Letterboxed placement of a remote frame inside the TV screen view. */
 data class TvFitRect(val left: Float, val top: Float, val width: Float, val height: Float)
@@ -124,6 +126,44 @@ object TvControlUi {
 
     fun presetFromLabel(label: String): Preset =
         Preset.values().firstOrNull { presetLabel(it) == label } ?: Preset.BALANCED
+
+    /**
+     * Next option after [current] in [options], wrapping around. Options rejected by [enabled]
+     * are skipped; returns null when nothing is selectable. A [current] value that is not in
+     * [options] advances to the first enabled option.
+     */
+    fun nextOption(
+        options: List<StreamOption>,
+        current: Int,
+        enabled: (StreamOption) -> Boolean = { true },
+    ): StreamOption? {
+        if (options.isEmpty()) return null
+        val start = options.indexOfFirst { it.value == current }
+        for (step in 1..options.size) {
+            val index = ((start + step) % options.size + options.size) % options.size
+            val option = options[index]
+            if (enabled(option)) return option
+        }
+        return null
+    }
+
+    /** Label for the cycling selector button, e.g. "帧率：跟随预设 ▾". */
+    fun optionButtonLabel(title: String, options: List<StreamOption>, value: Int): String {
+        val option = options.firstOrNull { it.value == value }
+        return "$title：${option?.label ?: "跟随预设"} ▾"
+    }
+
+    /**
+     * Stream status line for the TV: "均衡 960px 60fps (实测 58.2) · 8420kbps".
+     * Returns null when no stream state is known yet.
+     */
+    fun streamSummary(spec: StreamSpec?, actualFps: Double, actualKbps: Int): String? {
+        if (spec == null) return null
+        val presetName = Preset.fromWire(spec.preset)?.let { presetLabel(it) } ?: spec.preset
+        val actual = if (actualFps > 0.0) " (实测 %.1f)".format(actualFps) else ""
+        val rate = if (actualKbps > 0) " · ${actualKbps}kbps" else ""
+        return "$presetName ${spec.longEdge}px ${spec.fps}fps$actual$rate"
+    }
 
     fun onlineLabel(online: Boolean): String = if (online) "在线" else "离线"
 

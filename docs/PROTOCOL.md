@@ -45,7 +45,7 @@
 | 握手 | 连接建立后客户端 MUST 在 **5 000 ms** 内发送第一条文本帧 `hello`（§5.1）；否则 relay 发 `error{code:"AUTH_REQUIRED"}` 并 close `4001` |
 | 首条消息判定顺序（AWAIT_HELLO，澄清 v1.2） | ① 首条**不是文本帧**（二进制等）→ `error AUTH_REQUIRED` + close `4001`；② 文本 > 64 KiB → close `4001`；③ 文本**信封非法**（JSON 非法、缺 `type` 如 `{}`、字段类型错）→ `error`（`INVALID_REQUEST`/`PROTOCOL_ERROR`）+ close **`4003`**；④ 信封合法但 `type != "hello"` → `error AUTH_REQUIRED` + close **`4001`**；⑤ 5 000 ms 内未发首条 → close `4001`。即：**先按信封解析，信封非法 → 4003；信封合法但非 hello → 4001**。此后 `hello` 内容校验失败按 §5.1：`proto != 1` → `4005`；token/身份/平台不匹配 → `4002` |
 | Origin 校验 | 浏览器发起的 WS 必须同源或命中 `RELAY_ALLOWED_ORIGINS`，否则 HTTP 403（见 SECURITY §4） |
-| 文本帧上限 | 64 KiB（`65536` 字节，UTF-8）。超出 → `error{code:"PAYLOAD_TOO_LARGE"}`，丢弃该帧，不断开 |
+| 文本帧上限 | 默认 64 KiB（`65536` 字节，UTF-8；`RELAY_MAX_CONTROL_BYTES` 可调，下限 32 KiB 以容纳 P2P SDP，§10）。超出 → `error{code:"PAYLOAD_TOO_LARGE"}`，丢弃该帧，不断开 |
 | 二进制帧上限 | 512 KiB（`524288` 字节，含 24 字节头）。超出 → `error{code:"FRAME_TOO_LARGE"}` 并 close `4009` |
 | 传输层硬上限 | **消息 > `1048576` 字节（1 MiB）** → relay 拒绝该消息并关闭连接，该消息 **MUST NOT** 被处理/转发；客户端**通常**观察到 close `1009`。参考实现（`relay/src/ws.rs`，commit `6149b62`）：WS 读上限设 `4 MiB`，由 relay 自行判定并 `close 1009`，关闭前短暂 drain 对端残留入站数据（≤500 ms）以免 TCP RST 吞掉 close 帧。若底层 WS 库在超限后无法发出 close 帧、客户端观察到连接重置（`1006`/null），同样视为合规。**恰好 `1048576` 字节** ≤ 1 MiB → 按 §7 第 6 条为 `FRAME_TOO_LARGE` + close `4009`（仅二进制帧；文本控制消息 > 64 KiB 已在更早阶段被拦截） |
 | 转发语义（澄清 v1.2） | relay 转发 JSON 消息（controller↔host 的会话消息）时**重新序列化**：`type`/`id`/`payload` 原样，`session_id` 设为该会话 ID，`ts` 设为 relay 当前毫秒时间（入站可省略）。因此**转发后字节长度可与入站不同**（例：65536 → 65555）。接收方 MUST 按解析后的字段判断，不得按字节长度或原始字节比较；relay 不修改 `payload` |
@@ -71,7 +71,7 @@ WS 错误帧（文本帧，非致命时连接保持）：
 - `ref` 规则（澄清 v1.2）：**非必填**。若触发消息带 `id` 且 relay 已解析出它（如 `INVALID_ACTION`、`INVALID_REQUEST`、`UNSUPPORTED_TYPE`、会话/限流类错误），relay SHOULD 回填 `ref` = 该 `id`；对无法关联到具体消息的错误（信封非法、控制消息 > 64 KiB 的 `PAYLOAD_TOO_LARGE`、二进制帧的 `FRAME_TOO_LARGE`/`INVALID_FRAME` 单次提示、心跳/会话级错误）可省略 `ref`。客户端 MUST 容忍 `ref` 缺失。
 - `error` 帧的顶层 `id`/`session_id`/`ts` 均为**可选**：MVP relay 的 `error` 帧**不带顶层 `id`**（上方示例中的 `"id": "e-17"` 仅示意）；客户端 MUST 不依赖顶层 `id`。
 - 转发时 relay 会补 `ts`/`session_id` 并重新序列化（见 §2.2「转发语义」）。
-- 致命错误：发送 `error` 后按 §10 的 WS close code 关闭连接。
+- 致命错误：发送 `error` 后按 §11 的 WS close code 关闭连接。
 
 ---
 
@@ -235,7 +235,7 @@ WS 错误帧（文本帧，非致命时连接保持）：
 ```
 controller 的 `hello.ok` 用 `controller_id` 代替 `device_id`。
 
-> **AWAIT_HELLO 判定顺序**（与 relay `ws.rs` 实现一致，测试 E2E-12 按此）：非文本首帧 → `4001`；文本 > 64 KiB → `4001`；信封非法（如 `{}`、非法 JSON）→ `error INVALID_REQUEST`/`PROTOCOL_ERROR` + close **`4003`**；信封合法但 `type != "hello"` → `error AUTH_REQUIRED` + close **`4001`**（详见 §2.2 与 §10.1）。
+> **AWAIT_HELLO 判定顺序**（与 relay `ws.rs` 实现一致，测试 E2E-12 按此）：非文本首帧 → `4001`；文本 > 64 KiB → `4001`；信封非法（如 `{}`、非法 JSON）→ `error INVALID_REQUEST`/`PROTOCOL_ERROR` + close **`4003`**；信封合法但 `type != "hello"` → `error AUTH_REQUIRED` + close **`4001`**（详见 §2.2 与 §11.1）。
 
 ### 5.2 消息信封（所有 JSON 文本帧）
 
@@ -258,7 +258,7 @@ controller 的 `hello.ok` 用 `controller_id` 代替 `device_id`。
 |---|---|---|---|
 | `hello` / `hello.ok` | C/H→R / R→C/H | 否 | 握手（§5.1） |
 | `ping` / `pong` | 任意→R / R→任意 | 否 | 应用层心跳/RTT（§8） |
-| `error` | 任意方向 | 否 | 错误帧（§2.4、§10） |
+| `error` | 任意方向 | 否 | 错误帧（§2.4、§11） |
 | `session.request` | C→R | 否 | 请求会话 |
 | `session.invite` | R→H | 是 | 有 controller 请求连接本 host |
 | `session.accept` | H→R | 是 | host 接受 |
@@ -272,6 +272,10 @@ controller 的 `hello.ok` 用 `controller_id` 代替 `device_id`。
 | `mode.state` | H→R→C（转发） | 是 | host 后端模式与能力状态（host 可主动推送） |
 | `stream.configure` | C→R→H（转发） | 是 | 请求帧率/分辨率/质量 |
 | `stream.state` | H→R→C（转发） | 是 | host 实际流参数（host 可主动推送） |
+| `p2p.offer` | C→R→H（转发） | 是 | P2P SDP offer（§10） |
+| `p2p.answer` | H→R→C（转发） | 是 | P2P SDP answer（§10） |
+| `p2p.ice` | C↔R↔H（转发） | 是 | P2P ICE candidate，`candidate` 可为 `null`（§10） |
+| `p2p.failed` | C↔R↔H（转发） | 是 | 本方 P2P 失败/放弃，回退中继（§10） |
 
 > 未来扩展（非 MVP，勿实现）：`clipboard.*`、`file.*`、`audio.*`、`input.gamepad`。
 
@@ -301,7 +305,7 @@ host 必须在 **30 000 ms** 内回复 `session.accept` 或 `session.reject`；�
 #### `session.accept`（H→R）
 ```json
 {"type": "session.accept", "session_id": "ses_...",
- "payload": {"capabilities": {"...": "见 §5.5"}, "stream": {"preset": "balanced", "fps": 12, "long_edge": 960, "quality": 65}}}
+ "payload": {"capabilities": {"...": "见 §5.5"}, "stream": {"preset": "balanced", "fps": 60, "long_edge": 960, "quality": 60, "max_bitrate_kbps": 12000}}}
 ```
 - `capabilities` 必填（§5.5）；`stream` 必填（host 实际生效参数，已按 §9 钳制）。
 - host 发送 `session.accept` 后即可开始发送二进制帧（顺序保证见 §2.3）。
@@ -320,10 +324,11 @@ host 必须在 **30 000 ms** 内回复 `session.accept` 或 `session.reject`；�
  "payload": {"host": {"device_id": "dev_...", "name": "客厅电视", "platform": "android_tv"},
              "controller": {"controller_id": "ctl_...", "name": "iPhone 15", "platform": "ios"},
              "capabilities": {"...": "§5.5"},
-             "stream": {"preset": "balanced", "fps": 12, "long_edge": 960, "quality": 65, "actual_fps": 0, "frame_seq": 0, "dropped": 0, "adaptive": "none"},
-             "limits": {"max_frame_bytes": 524288, "max_stream_fps": 20, "max_input_msg_per_sec": 60}}}
+             "stream": {"preset": "balanced", "fps": 60, "long_edge": 960, "quality": 60, "max_bitrate_kbps": 12000, "actual_fps": 0, "frame_seq": 0, "dropped": 0, "adaptive": "none"},
+             "limits": {"max_frame_bytes": 524288, "max_stream_fps": 240, "max_bitrate_kbps": 200000, "max_input_msg_per_sec": 60}}}
 ```
 （发往 host 时同样包含 `host`、`controller`、`capabilities`、`stream`。）
+`limits` 字段说明：`max_frame_bytes` = 单帧上限（512 KiB，§7）；`max_stream_fps` = 帧率硬上限（240，§9）；`max_bitrate_kbps` = 码率上限（200000 kbps，§9）；`max_input_msg_per_sec` = 输入消息速率上限（60，§12）。
 
 #### `session.close`（C 或 H → R）与 `session.closed`（R→C、R→H）
 ```json
@@ -508,45 +513,99 @@ RTT(ms) = 收到 `pong` 的本地时间 − `echo`。
 
 ---
 
-## 9. 流参数策略（帧率 / 分辨率 / 质量）
+## 9. 流参数策略（帧率 / 分辨率 / 质量 / 码率）
 
-| `preset` | `long_edge`（长边像素） | `fps` | `quality`（JPEG，1–100） | 适用 |
-|---|---|---|---|---|
-| `low` | 640 | 8 | 55 | 弱网/移动蜂窝/低端手机 |
-| `balanced`（默认） | 960 | 12 | 65 | 默认 |
-| `high` | 1280 | 15 | 72 | 局域网 PC/TV 大屏 |
+| `preset` | `long_edge`（长边像素） | `fps` | `quality`（JPEG，1–100） | `max_bitrate_kbps`（kbps） | 适用 |
+|---|---|---|---|---|---|
+| `low` | 640 | 30 | 50 | 4000 | 弱网/移动蜂窝/低端手机 |
+| `balanced`（默认） | 960 | 60 | 60 | 12000 | 默认 |
+| `high` | 1280 | 60 | 70 | 25000 | 局域网 PC/TV 大屏 |
 
-- 硬上限（relay 校验 + host 钳制）：`fps ∈ [1, 20]`、`long_edge ∈ [320, 1920]`、`quality ∈ [40, 85]`。
+- 帧率支持标准刷新率档（30 / 60 / 120 / 144 / 165 … 上限 240），controller 可用 `stream.configure` 逐项覆盖。
+- 硬上限（relay 校验 + host 钳制）：`fps ∈ [1, 240]`、`long_edge ∈ [320, 1920]`、`quality ∈ [40, 85]`、`max_bitrate_kbps ∈ [0, 200000]`（整数 kbps，`0` = 不限码率）。relay 在 `session.opened.payload.limits` 中通告 `max_stream_fps: 240`、`max_bitrate_kbps: 200000`（§5.4）。
+- `max_bitrate_kbps`：编码目标码率上限（kbps）；`0` 表示不限。host 据此约束编码器码率（60 fps 1080p 可用 12000–25000；120/144/165 fps 视网络上调）。
 - 采集短边按原宽高比缩放（向下取整、最小 1）；不放大（源小于目标则用源尺寸）。`width/height` 写入帧头。
 - 多显示器：MVP 只采集 **主显示器/主屏**（PC primary monitor；Android 默认显示）。
 - `stream.configure`（C→H 转发）：
 ```json
-{"type": "stream.configure", "session_id": "ses_...", "payload": {"preset": "high", "fps": 15, "long_edge": 1280, "quality": 72}}
+{"type": "stream.configure", "session_id": "ses_...",
+ "payload": {"preset": "high", "fps": 144, "long_edge": 1280, "quality": 70, "max_bitrate_kbps": 25000}}
 ```
-  字段全部可选；给 `preset` 时以预设值覆盖，再应用显式字段，最后按硬上限钳制。host 应用后回 `stream.state`。
+  字段全部可选；给 `preset` 时以预设值覆盖，再应用显式字段（`max_bitrate_kbps` 缺省沿用当前预设/基础值），最后按硬上限钳制；与预设不一致时 `preset` 回报 `"custom"`。未给 `preset` 时以 `balanced` 为基础值。host 应用后回 `stream.state`。
+  relay 校验：`fps`、`long_edge`、`quality`、`max_bitrate_kbps` 必须为整数且落在上述区间；越界或类型错 → `error{code:"INVALID_REQUEST"}`（`payload.ref` = 原消息 `id`），不转发。
 - `stream.state`（H→C 转发），host 在 `session.opened` 后首次以及任何变化时发送（≤1 条/秒）：
 ```json
 {"type": "stream.state", "session_id": "ses_...",
- "payload": {"preset": "balanced", "fps": 12, "long_edge": 960, "quality": 65,
-             "actual_fps": 11.4, "frame_seq": 138, "dropped": 2, "adaptive": "none"}}
+ "payload": {"preset": "high", "fps": 60, "long_edge": 1280, "quality": 70,
+             "max_bitrate_kbps": 25000, "actual_fps": 59.6, "actual_kbps": 18432,
+             "frame_seq": 138, "dropped": 2, "adaptive": "none"}}
 ```
 | 字段 | 说明 |
 |---|---|
 | `preset` | 当前生效预设（自定义参数时为 `"custom"`） |
-| `fps` / `long_edge` / `quality` | 生效目标值 |
+| `fps` / `long_edge` / `quality` / `max_bitrate_kbps` | 生效目标值（`max_bitrate_kbps`：0 = 不限） |
 | `actual_fps` | host 实测最近 2 s 发送帧率（1 位小数） |
+| `actual_kbps` | host 实测最近 2 s 实际发送码率（整数 kbps） |
 | `frame_seq` | 最近已发送帧的 `seq` |
 | `dropped` | host 侧因队列满而主动跳过的帧数（累计） |
-| `adaptive` | `none` \| `stepdown`（自适应降级中） |
 
-- **自适应降级（host 侧，自动）**：若最近 3 s 内 `actual_fps < 0.6×fps`，或最近 10 帧平均「采集+编码+发送」耗时 > `1.5 × (1000/fps) ms`，则降一档预设（`high→balanced→low`），`adaptive:"stepdown"` 并推送 `stream.state`；只降不自动升，controller 可显式 `stream.configure` 重置。`low` 仍不达标时继续降 `fps`（8→6→4，不低于 4）。
+- **自适应降级（host 侧，自动）**：若最近 3 s 内 `actual_fps < 0.6×fps`，或最近 10 帧平均「采集+编码+发送」耗时 > `1.5 × (1000/fps) ms`，则降一档预设（`high→balanced→low`），`adaptive:"stepdown"` 并推送 `stream.state`；只降不自动升，controller 可显式 `stream.configure` 重置。`low` 仍不达标时 host 可继续下调 `fps`（不低于 4，各端实现细节略有差异）。
 - **暂停**：控制器切后台/断开后由心跳超时关闭会话并停止采集；MVP 不提供独立 `stream.pause`。
 
 ---
 
-## 10. 错误码总表（冻结）
+## 10. P2P 信令（`p2p.*`，v1.5 新增）
 
-### 10.1 WS close codes
+同一局域网 / 可打洞时，controller 与 host 通过 WebRTC 直连传输视频帧；打洞失败或策略禁止时**继续走 relay 中继**（§7 二进制帧格式不变）。relay 只做**会话内转发**：不解析 SDP / ICE 内容，不参与 DTLS 握手，也不感知数据面状态。
+
+| `type` | 方向 | 会话态 | 说明 |
+|---|---|---|---|
+| `p2p.offer` | C→R→H | ACTIVE | controller 发起的 SDP offer |
+| `p2p.answer` | H→R→C | ACTIVE | host 的 SDP answer |
+| `p2p.ice` | 双向 C↔R↔H | ACTIVE | ICE candidate；`candidate` 可为 `null`（end-of-candidates） |
+| `p2p.failed` | 双向 C↔R↔H | ACTIVE | 本方 P2P 失败/放弃，回退中继 |
+
+消息形状（信封 `session_id` 必填；`payload.session_id` 可选，若出现 MUST 与信封一致）：
+
+```json
+{"type": "p2p.offer", "id": "po-1", "session_id": "ses_0a1b2c3d4e5f6071",
+ "payload": {"session_id": "ses_0a1b2c3d4e5f6071", "sdp": {"type": "offer", "sdp": "v=0\r\n..."}}}
+```
+```json
+{"type": "p2p.answer", "id": "pa-1", "session_id": "ses_0a1b2c3d4e5f6071",
+ "payload": {"session_id": "ses_0a1b2c3d4e5f6071", "sdp": {"type": "answer", "sdp": "v=0\r\n..."}}}
+```
+```json
+{"type": "p2p.ice", "id": "pi-1", "session_id": "ses_0a1b2c3d4e5f6071",
+ "payload": {"session_id": "ses_0a1b2c3d4e5f6071",
+             "candidate": {"candidate": "candidate:1 1 udp 2122260223 192.168.1.2 50000 typ host",
+                           "sdpMid": "0", "sdpMLineIndex": 0, "usernameFragment": "abcd"}}}
+{"type": "p2p.ice", "id": "pi-2", "session_id": "ses_0a1b2c3d4e5f6071",
+ "payload": {"session_id": "ses_0a1b2c3d4e5f6071", "candidate": null}}
+```
+```json
+{"type": "p2p.failed", "id": "pf-1", "session_id": "ses_0a1b2c3d4e5f6071",
+ "payload": {"session_id": "ses_0a1b2c3d4e5f6071", "reason": "ice_failed"}}
+```
+
+**转发规则**（与 `input` / `mode.*` / `stream.*` 会话消息一致）：
+- relay 校验会话存在、处于 `ACTIVE` 且发送方是会话成员（controller 或 host），然后转发给**另一方**：controller 发出的只给 host，host 发出的只给 controller。
+- 方向：`p2p.offer` 只能 controller 发（→ host）；`p2p.answer` 只能 host 发（→ controller）；`p2p.ice` / `p2p.failed` 双向。
+- relay 原样转发 `payload`（仅按 §2.2 重新序列化并补 `ts` / `session_id`），**不解析** SDP / candidate。
+- 错误语义：缺信封 `session_id`，或 `payload.session_id` 与信封不一致 → `INVALID_REQUEST`；会话不存在 / 已结束 / 非 ACTIVE → `SESSION_NOT_FOUND`；非会话成员 → `FORBIDDEN` 并 close `4006`；方向不符（host 发 `p2p.offer`、controller 发 `p2p.answer`）→ `FORBIDDEN`（非致命，连接保持）。
+- 大小上限：受控制消息上限 `max_control_bytes` 约束（默认 64 KiB；`RELAY_MAX_CONTROL_BYTES` 可调，**下限 32 KiB**，配置下限在 relay 校验）。SDP 通常 2–6 KiB，足够容纳；超限按 `PAYLOAD_TOO_LARGE` 处理（§2.2）。
+
+**数据面与回退**：
+- 协商成功后建立 WebRTC `RTCPeerConnection`（DTLS-SRTP 加密）。视频帧走 DataChannel，通道名固定为 **`frames`**；每条 binary 消息 = 一个 §7 帧（24 字节头 + JPEG），与 WS 中继的二进制帧格式完全相同（§7）。控制消息（`input` / `stream.*` / `mode.*`）仍走 WS。
+- 回退：任一方发送 `p2p.failed{reason}`（如 `ice_failed`、`unsupported`、`datachannel_closed`），或 controller 在超时内未进入 `connected` 状态，则双方继续使用 WS 中继发送 §7 帧；**P2P 失败不关闭会话**，也不产生 `session.closed`。
+- 会话关闭后 `session_id` 作废，任何 `p2p.*` 消息一律 `SESSION_NOT_FOUND`；P2P 通道由双方自行关闭。
+- 安全：信令经 WSS 加密传输，relay 转发 SDP / ICE 明文（见 SECURITY §11）；P2P 数据面为 WebRTC DTLS-SRTP 加密通道。
+
+---
+
+## 11. 错误码总表（冻结）
+
+### 11.1 WS close codes
 
 | code | 名称 | 含义 |
 |---|---|---|
@@ -568,7 +627,7 @@ RTT(ms) = 收到 `pong` 的本地时间 − `echo`。
 | 4013 | `SESSION_NOT_FOUND` | `session_id` 不存在/已关闭 |
 | 4014 | `SHUTDOWN` | relay 正在关闭 |
 
-### 10.2 错误码（REST `error.code` / WS `error.payload.code`）
+### 11.2 错误码（REST `error.code` / WS `error.payload.code`）
 
 | code | HTTP | WS close（致命时） | retryable | 说明 |
 |---|---|---|---|---|
@@ -603,9 +662,9 @@ WS `error` 帧示例：`{"type":"error","payload":{"code":"RATE_LIMITED","messag
 
 ---
 
-## 11. 状态机（线上可见状态，relay 为权威）
+## 12. 状态机（线上可见状态，relay 为权威）
 
-### 11.1 WS 连接（每个连接）
+### 12.1 WS 连接（每个连接）
 
 ```mermaid
 stateDiagram-v2
@@ -616,7 +675,7 @@ stateDiagram-v2
   AUTHENTICATED --> CLOSED: 正常关闭1000 / 心跳超时4012 / 限流4004 / 协议错4003 / 被顶替4011 / relay 关闭4014
 ```
 
-### 11.2 会话（relay 权威；controller 与 host 本地镜像）
+### 12.2 会话（relay 权威；controller 与 host 本地镜像）
 
 ```mermaid
 stateDiagram-v2
@@ -626,10 +685,10 @@ stateDiagram-v2
   ACTIVE --> CLOSED: session.close / 任一方断线 / backend_lost / relay_shutdown
   CLOSED --> [*]: R→双方 session.closed{reason}
 ```
-- 只有 `ACTIVE` 状态转发 `input` / `mode.*` / `stream.*` / 二进制帧。
+- 只有 `ACTIVE` 状态转发 `input` / `mode.*` / `stream.*` / `p2p.*` / 二进制帧。
 - 一条 WS 连接同一时刻最多参与 1 个 PENDING/ACTIVE 会话；一台 host 同时最多 1 个会话（MVP）。
 
-### 11.3 后端模式（host 本地状态，经 `mode.state` 暴露线上）
+### 12.3 后端模式（host 本地状态，经 `mode.state` 暴露线上）
 
 `requested ∈ {auto, root, nonroot}`，`active ∈ {root, nonroot, none}`：
 
@@ -660,7 +719,7 @@ stateDiagram-v2
 - 「非 root 采集就绪」= `MediaProjection` 已授权（ARCHITECTURE §5.5 规则 2 裁定 R9）。`AccessibilityService` 未启用时仍可 `active="nonroot"`（仅观看）：`capabilities.input` 必须为 `pointer=[]`、`keys=[]`、`key_injection="none"`、`text="none"`，controller 只展示画面并提示在 host 上开启无障碍；host 不因缺少无障碍而关闭会话。
 - 切换导致 `active == "none"` 时：host 先发 `mode.state`，再发 `session.close{reason:"backend_lost"}`。
 
-### 11.4 controller 客户端视图（参考）
+### 12.4 controller 客户端视图（参考）
 
 ```
 DISCONNECTED → CONNECTING → AUTHENTICATING → IDLE(已选 host)
@@ -671,7 +730,7 @@ STREAMING --session.closed/断线--> IDLE 或 DISCONNECTED(自动重连退避)
 
 ---
 
-## 12. 限流与配额（relay 默认值，可由环境变量覆盖）
+## 13. 限流与配额（relay 默认值，可由环境变量覆盖）
 
 | 项 | 默认 | 范围 |
 |---|---|---|
@@ -690,7 +749,7 @@ STREAMING --session.closed/断线--> IDLE 或 DISCONNECTED(自动重连退避)
 
 ---
 
-## 13. 一致性测试向量
+## 14. 一致性测试向量
 
 各语言实现（Rust `crates/rd-protocol`、Kotlin `agents/android/core`、JS `clients/web`）MUST 用以下向量自测编解码：
 1. **帧头**：§7 Golden vector（`5244010100000001000001A2A126BC0003C0021C0000000CFFD8FFE000104A464946FFD9`），以及 §7 边界向量（`jpeg_bytes=65536` 头 `...00010000`、`jpeg_bytes=102400` 头 `...00019000` 必须被接受；`jpeg_bytes=524264` 合法、`524265` 超限）。
@@ -709,8 +768,9 @@ STREAMING --session.closed/断线--> IDLE 或 DISCONNECTED(自动重连退避)
 | 日期 | 版本 | 变更 |
 |---|---|---|
 | 2026-12-23 | v1（冻结） | 初版：REST 配对/注册、WS 握手、会话、输入白名单、24 字节帧头、错误码、心跳、流策略、测试向量 |
-| 2026-12-23 | v1.1（勘误，实现前裁定，`proto` 仍为 1） | §7 帧头 `jpeg_bytes` 由 u16 改 **u32 BE（偏移 20..23）**，取消 `reserved` 字段（原约束 1..524264 与 u16 上限 65535 自相矛盾，>65535 字节的合法帧无法编码）；头长仍 24 字节；Golden vector 与 §13 正反例同步更新。裁定人 architect，提出人 relay-dev（t14）。 |
-| 2026-12-23 | v1.1（澄清，无线上格式变化，`proto` 仍为 1） | §11.3 明确「非 root 采集就绪」= `MediaProjection` 已授权；`AccessibilityService` 未启用时仍可 `active="nonroot"`（仅观看，`capabilities.input.*` 为空/`none`）。§6.2 映射表：TV/手机非 root 的 D-pad 按 API 31+ `GLOBAL_ACTION_DPAD_*` / API 28–30 节点启发式（不得声明 `Dpad*`）；`network_adb` 为预留枚举，MVP 不上报。同步 ARCHITECTURE §5.4/§5.5 与 §10 R5/R9。裁定人 architect（t3 + t5 反证）。 |
-| 2026-12-23 | v1.2（澄清，无线上格式变化，`proto` 仍为 1；QA t12 E2E 实测提出） | ① **AWAIT_HELLO 判定顺序**：首条帧先按信封解析——非文本/文本 > 64 KiB/信封合法但 `type != "hello"` → `4001`；信封非法（如 `{}` 缺 `type`）→ `4003`（§2.2、§5.1、§10.1、§11.1）。② **WS `error.ref` 可选**：仅当触发消息带 `id` 且 relay 解析出时回填；信封非法、控制消息超长、帧错误提示等可省略；`error` 顶层 `id` 可选（MVP relay 不发），客户端 MUST 容忍缺失（§2.4）。③ **转发语义**：relay 转发 JSON 消息时重新序列化并补 `ts`（relay 毫秒）与 `session_id`，`payload` 不变；转发后字节长度可不同于入站，接收方按解析后字段断言（§2.2、§2.4）。④ **> 1 MiB 帧**：relay 拒绝并关闭，该消息 MUST NOT 被转发/处理；客户端通常见 close `1009`，底层无法发 close 帧时表现为连接重置（`1006`），两者均合规（参考实现：WS 读上限 4 MiB + relay 自判 >1 MiB → 优雅 close `1009`、关闭前 drain ≤500 ms；恰好 1 MiB 仍为 `FRAME_TOO_LARGE`+`4009`）（§2.2、§7、§10.1）。⑤ 复核：`INVALID_FRAME` 的 `retryable` 在 §7 第 5 条与 §10.2 均为 `true`，无矛盾（QA 旧笔记误记，已撤销）。裁定人 architect，提出人 qa（t12）。 |
+| 2026-12-23 | v1.1（勘误，实现前裁定，`proto` 仍为 1） | §7 帧头 `jpeg_bytes` 由 u16 改 **u32 BE（偏移 20..23）**，取消 `reserved` 字段（原约束 1..524264 与 u16 上限 65535 自相矛盾，>65535 字节的合法帧无法编码）；头长仍 24 字节；Golden vector 与 §14 正反例同步更新。裁定人 architect，提出人 relay-dev（t14）。 |
+| 2026-12-23 | v1.1（澄清，无线上格式变化，`proto` 仍为 1） | §12.3 明确「非 root 采集就绪」= `MediaProjection` 已授权；`AccessibilityService` 未启用时仍可 `active="nonroot"`（仅观看，`capabilities.input.*` 为空/`none`）。§6.2 映射表：TV/手机非 root 的 D-pad 按 API 31+ `GLOBAL_ACTION_DPAD_*` / API 28–30 节点启发式（不得声明 `Dpad*`）；`network_adb` 为预留枚举，MVP 不上报。同步 ARCHITECTURE §5.4/§5.5 与 §10 R5/R9。裁定人 architect（t3 + t5 反证）。 |
+| 2026-12-23 | v1.2（澄清，无线上格式变化，`proto` 仍为 1；QA t12 E2E 实测提出） | ① **AWAIT_HELLO 判定顺序**：首条帧先按信封解析——非文本/文本 > 64 KiB/信封合法但 `type != "hello"` → `4001`；信封非法（如 `{}` 缺 `type`）→ `4003`（§2.2、§5.1、§11.1、§12.1）。② **WS `error.ref` 可选**：仅当触发消息带 `id` 且 relay 解析出时回填；信封非法、控制消息超长、帧错误提示等可省略；`error` 顶层 `id` 可选（MVP relay 不发），客户端 MUST 容忍缺失（§2.4）。③ **转发语义**：relay 转发 JSON 消息时重新序列化并补 `ts`（relay 毫秒）与 `session_id`，`payload` 不变；转发后字节长度可不同于入站，接收方按解析后字段断言（§2.2、§2.4）。④ **> 1 MiB 帧**：relay 拒绝并关闭，该消息 MUST NOT 被转发/处理；客户端通常见 close `1009`，底层无法发 close 帧时表现为连接重置（`1006`），两者均合规（参考实现：WS 读上限 4 MiB + relay 自判 >1 MiB → 优雅 close `1009`、关闭前 drain ≤500 ms；恰好 1 MiB 仍为 `FRAME_TOO_LARGE`+`4009`）（§2.2、§7、§11.1）。⑤ 复核：`INVALID_FRAME` 的 `retryable` 在 §7 第 5 条与 §11.2 均为 `true`，无矛盾（QA 旧笔记误记，已撤销）。裁定人 architect，提出人 qa（t12）。 |
 | 2026-12-23 | v1.3（扩展枚举，向后兼容，`proto` 仍为 1；原生 TV 控制端需要） | controller `client.platform` / `pair/claim controller.platform` 增加 `android_tv`；host 侧不变（`windows`/`android_phone`/`android_tv`）。relay 的 REST 与 WS 校验同步接受 `android_tv`；旧 SQLite 库启动时重建 `controllers` 表以扩展 CHECK 约束并保留原数据。裁定人 lead，提出人用户（四端原生互相控制需求）。 |
-| 2026-12-24 | v1.4（新增接口，向后兼容，`proto` 仍为 1；用户要求「只装应用、应用内搞定」） | 新增 §4.7 账号接口 `/api/v1/auth/{register,login,me,logout}`；§4.2 `register` 与 §4.5 `claim` 在 `RELAY_REQUIRE_ACCOUNT=1`（默认）时须带 `Authorization: Bearer rdu_...`，host 归属账号、claim 仅限本账号 host；`RELAY_REQUIRE_ACCOUNT=0` 保留旧匿名行为；§12 增加 `auth` 限流。 |
+| 2026-12-24 | v1.4（新增接口，向后兼容，`proto` 仍为 1；用户要求「只装应用、应用内搞定」） | 新增 §4.7 账号接口 `/api/v1/auth/{register,login,me,logout}`；§4.2 `register` 与 §4.5 `claim` 在 `RELAY_REQUIRE_ACCOUNT=1`（默认）时须带 `Authorization: Bearer rdu_...`，host 归属账号、claim 仅限本账号 host；`RELAY_REQUIRE_ACCOUNT=0` 保留旧匿名行为；§13 增加 `auth` 限流。 |
+| 2026-12-24 | v1.5（新增字段与消息类型，向后兼容，`proto` 仍为 1；用户要求高帧率 / 码率画质可选 / P2P 直连） | ① 帧率硬上限 20 → **240**（`FPS_MAX`，`limits.max_stream_fps=240`）。② §9 预设更新：`low` 640/30/50/4000、`balanced` 960/60/60/12000、`high` 1280/60/70/25000。③ 新增 `max_bitrate_kbps`（整数 kbps，0 = 不限，硬上限 200000）：`stream.configure` 可选项（越界/类型错 → `INVALID_REQUEST`）、`stream.state` 新增 `max_bitrate_kbps` 与 `actual_kbps`、`session.opened.limits` 新增 `max_bitrate_kbps: 200000`。④ 新增 §10 P2P 信令 `p2p.offer` / `p2p.answer` / `p2p.ice` / `p2p.failed`（relay 会话内转发，不解析 SDP；DataChannel 名 `frames`，回退继续走 WS 中继）；控制消息上限下限 32 KiB 以容纳 SDP。⑤ relay 静态资源（非 `/api`、非 `/ws`、非 `/healthz` 的 GET/HEAD）响应加 `Cache-Control: no-cache`。⑥ 原 §10–§13 顺延为 §11–§14。 |

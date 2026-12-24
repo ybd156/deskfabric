@@ -74,7 +74,7 @@ $env:RELAY_STATIC_DIR="clients/web"   # 可选；未设置时自动在 ./clients
 | `RELAY_STATIC_DIR` | 自动探测 | 含 `index.html` 的 PWA 目录；缺失时禁用静态托管并告警 |
 | `RELAY_LOG_LEVEL` | `info` | `error\|warn\|info\|debug`（`RUST_LOG` 优先） |
 | `RELAY_AUDIT_RETENTION_DAYS` | `30` | 启动时清理更早的审计/过期配对码 |
-| `RELAY_MAX_CONTROL_BYTES` | `65536` | 单条文本控制消息上限（超限 `PAYLOAD_TOO_LARGE`，连续 >10 次 close `4008`） |
+| `RELAY_MAX_CONTROL_BYTES` | `65536` | 单条文本控制消息上限（范围 32768..1048576；超限 `PAYLOAD_TOO_LARGE`，连续 >10 次 close `4008`）。下限 32 KiB 以容纳 P2P 信令的 SDP/ICE（PROTOCOL §10） |
 | `RELAY_MAX_FRAME_BYTES` | `524288` | 单帧上限（协议常量；超出 `FRAME_TOO_LARGE` + close `4009`） |
 | `RELAY_SESSION_QUEUE_FRAMES` | `8` | controller 出站帧队列长度；满时丢弃最旧帧（drop-oldest）并计 `dropped` |
 | `RELAY_REGISTER_PER_MIN` | `5` | 每 IP 每分钟注册次数（`RATE_LIMITED` 429） |

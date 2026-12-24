@@ -121,7 +121,10 @@ class HostAgent(
     private var dropped: Long = 0L
     private var adaptive: String = "none"
     private var actualFps: Double = 0.0
+    private var actualKbps: Int = 0
     private val sentTimes = ArrayDeque<Long>()
+    private val byteTimes = ArrayDeque<Long>()
+    private val byteSizes = ArrayDeque<Long>()
     private var streamStartedAt: Long = 0L
     private var lastStreamStateAt: Long = 0L
     private var lastAdaptiveCheckAt: Long = 0L
@@ -326,7 +329,10 @@ class HostAgent(
         dropped = 0L
         adaptive = "none"
         actualFps = 0.0
+        actualKbps = 0
         sentTimes.clear()
+        byteTimes.clear()
+        byteSizes.clear()
         streamStartedAt = now
         lastStreamStateAt = 0L
         lastAdaptiveCheckAt = now
@@ -476,8 +482,19 @@ class HostAgent(
         captureGen++
         val gen = captureGen
         if (!captureRunning) return
-        val period = (1000L / streamSpec.fps.coerceAtLeast(1)).coerceAtLeast(MIN_TICK_MS)
+        val period = (1000L / effectiveCaptureFpsLocked()).coerceAtLeast(MIN_TICK_MS)
         captureTask = scheduler.scheduleAtFixedRate(period) { captureTick(gen) }
+    }
+
+    /**
+     * fps the active backend can actually sustain: the requested fps bounded by the
+     * backend's `capture.max_fps` (e.g. root screencap stays at 15 even when the
+     * controller asked for 60). Keeps the cadence and the adaptive threshold honest.
+     */
+    private fun effectiveCaptureFpsLocked(): Int {
+        val requested = streamSpec.fps.coerceAtLeast(1)
+        val cap = backend.capabilities().capture.maxFps
+        return if (cap > 0) minOf(requested, cap) else requested
     }
 
     private fun stopCaptureLocked() {
@@ -492,7 +509,10 @@ class HostAgent(
         sessionId = null
         sessionActive = false
         sentTimes.clear()
+        byteTimes.clear()
+        byteSizes.clear()
         actualFps = 0.0
+        actualKbps = 0
         frameInFlight = false
     }
 
@@ -518,30 +538,44 @@ class HostAgent(
 
     private fun captureOnce(gen: Int) {
         var bytes: ByteArray? = null
+        var frameBytes: Int = 0
         var failure: BackendError? = null
+        var budgetDropEffects: Effects? = null
         try {
             synchronized(stateLock) {
                 if (gen != captureGen || !captureRunning || !sessionActive) return
                 sessionId ?: return
-                val frame: EncodedFrame? = try {
+                val raw: EncodedFrame? = try {
                     backend.captureFrame()
                 } catch (e: BackendError) {
                     failure = e
                     null
                 }
+                val frame: EncodedFrame? = if (raw != null) fitToBudgetLocked(raw) else null
+                if (raw != null && frame == null) {
+                    // Over bitrate budget even after one re-encode: drop the frame, but keep
+                    // stream.state flowing (throttled) so the controller sees dropped/actual_kbps.
+                    dropped++
+                    val dropFx = Effects()
+                    emitStreamStateLocked(clock(), dropFx, force = false)
+                    budgetDropEffects = dropFx
+                }
                 if (frame != null) {
                     val seq = ++frameSeq
+                    frameBytes = frame.jpeg.size
                     bytes = FrameCodec.build(seq, frame.tsMs, frame.width, frame.height, frame.jpeg)
                 }
             }
+            budgetDropEffects?.let { flush(it) }
             val data = bytes
             val err = failure
+            val sentBytes = frameBytes
             if (data != null) {
                 val sent = client.sendFrame(data) // outside stateLock: never call the client under our lock
                 val now = clock()
                 val effects = Effects()
                 synchronized(stateLock) {
-                    if (sent) recordSentLocked(now, effects) else dropped++
+                    if (sent) recordSentLocked(now, sentBytes, effects) else dropped++
                 }
                 flush(effects)
             } else if (err != null) {
@@ -559,17 +593,43 @@ class HostAgent(
         }
     }
 
-    private fun recordSentLocked(now: Long, effects: Effects) {
+    /**
+     * Apply the host-side bitrate budget to a freshly captured frame.
+     * Returns the frame to send, a re-encoded smaller frame, or null when it must be dropped.
+     */
+    private fun fitToBudgetLocked(frame: EncodedFrame): EncodedFrame? {
+        val kbps = streamSpec.maxBitrateKbps
+        if (kbps <= 0) return frame
+        if (!BitrateBudget.overBudget(frame.jpeg.size, kbps, streamSpec.fps)) return frame
+        val retryQuality = BitrateBudget.retryQuality(streamSpec.quality) ?: return null
+        val smaller = try {
+            backend.reencode(frame, retryQuality)
+        } catch (_: Throwable) {
+            null
+        } ?: return null
+        if (BitrateBudget.overBudget(smaller.jpeg.size, kbps, streamSpec.fps)) return null
+        return smaller
+    }
+
+    private fun recordSentLocked(now: Long, bytesSent: Int, effects: Effects) {
         sentTimes.addLast(now)
         while (sentTimes.isNotEmpty() && now - sentTimes.first() > FPS_WINDOW_MS) sentTimes.removeFirst()
+        byteTimes.addLast(now)
+        byteSizes.addLast(bytesSent.toLong())
+        while (byteTimes.isNotEmpty() && now - byteTimes.first() > BITRATE_WINDOW_MS) {
+            byteTimes.removeFirst()
+            byteSizes.removeFirst()
+        }
         val elapsed = now - streamStartedAt
         val window = minOf(FPS_WINDOW_MS, elapsed.coerceAtLeast(1L))
         actualFps = sentTimes.size * 1000.0 / window
+        val byteWindow = minOf(BITRATE_WINDOW_MS, elapsed.coerceAtLeast(1L))
+        actualKbps = BitrateBudget.kbps(byteSizes.sum(), byteWindow)
         if (!sessionActive) return
         // Adaptive step-down (PROTOCOL §9): evaluated on a full 3 s window, down only.
         if (elapsed >= FPS_WINDOW_MS && now - lastAdaptiveCheckAt >= FPS_WINDOW_MS) {
             lastAdaptiveCheckAt = now
-            if (AdaptivePolicy.shouldStepDown(actualFps, streamSpec)) {
+            if (AdaptivePolicy.shouldStepDown(actualFps, streamSpec.copy(fps = effectiveCaptureFpsLocked()))) {
                 val next = AdaptivePolicy.stepDown(streamSpec)
                 if (next != null) {
                     streamSpec = next
@@ -595,7 +655,15 @@ class HostAgent(
     }
 
     private fun snapshotStreamStateLocked(): StreamState =
-        StreamState(spec = streamSpec, actualFps = actualFps, frameSeq = frameSeq, dropped = dropped, adaptive = adaptive)
+        StreamState(
+            spec = streamSpec,
+            actualFps = actualFps,
+            frameSeq = frameSeq,
+            dropped = dropped,
+            adaptive = adaptive,
+            maxBitrateKbps = streamSpec.maxBitrateKbps,
+            actualKbps = actualKbps,
+        )
 
     // ---- effect flushing (outside stateLock) --------------------------------------------
 
@@ -612,10 +680,14 @@ class HostAgent(
         /** Sliding window used for `actual_fps` and the adaptive step-down rule (PROTOCOL §9). */
         const val FPS_WINDOW_MS = 3_000L
 
+        /** Sliding window used for the measured `actual_kbps` (protocol v1.5). */
+        const val BITRATE_WINDOW_MS = 2_000L
+
         /** Minimum interval between pushed `stream.state` envelopes (PROTOCOL §9). */
         const val STREAM_STATE_MIN_INTERVAL_MS = 1_000L
 
-        const val MIN_TICK_MS = 20L
+        /** Smallest capture tick; allows 1000 / fps down to 240 fps without clamping the cadence. */
+        const val MIN_TICK_MS = 4L
 
         private fun defaultCaptureExecutor(): Executor =
             Executors.newSingleThreadExecutor { r ->

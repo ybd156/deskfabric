@@ -189,17 +189,20 @@ struct StreamSpec: Equatable {
     let longEdge: Int
     let fps: Int
     let quality: Int
+    let maxBitrateKbps: Int
 
     static let fpsMin = 1
-    static let fpsMax = 20
+    static let fpsMax = 240
     static let longEdgeMin = 320
     static let longEdgeMax = 1920
     static let qualityMin = 40
     static let qualityMax = 85
+    static let maxBitrateKbpsMin = 0
+    static let maxBitrateKbpsMax = 200_000
 
-    static let low = StreamSpec(preset: "low", longEdge: 640, fps: 8, quality: 55)
-    static let balanced = StreamSpec(preset: "balanced", longEdge: 960, fps: 12, quality: 65)
-    static let high = StreamSpec(preset: "high", longEdge: 1280, fps: 15, quality: 72)
+    static let low = StreamSpec(preset: "low", longEdge: 640, fps: 30, quality: 50, maxBitrateKbps: 4000)
+    static let balanced = StreamSpec(preset: "balanced", longEdge: 960, fps: 60, quality: 60, maxBitrateKbps: 12000)
+    static let high = StreamSpec(preset: "high", longEdge: 1280, fps: 60, quality: 70, maxBitrateKbps: 25000)
 
     static func presetSpec(_ name: String) -> StreamSpec? {
         switch name {
@@ -211,40 +214,62 @@ struct StreamSpec: Equatable {
     }
 
     var dict: JSONDict {
-        ["preset": preset, "fps": fps, "long_edge": longEdge, "quality": quality]
+        [
+            "preset": preset,
+            "fps": fps,
+            "long_edge": longEdge,
+            "quality": quality,
+            "max_bitrate_kbps": maxBitrateKbps,
+        ]
     }
 
     static func from(_ d: JSONDict) -> StreamSpec? {
         guard let fps = d.int("fps"), let longEdge = d.int("long_edge"), let quality = d.int("quality") else {
             return nil
         }
+        let bitrate = min(
+            max(d.int("max_bitrate_kbps") ?? 0, maxBitrateKbpsMin),
+            maxBitrateKbpsMax
+        )
         return StreamSpec(
             preset: d.str("preset") ?? "custom",
             longEdge: longEdge,
             fps: fps,
-            quality: quality
+            quality: quality,
+            maxBitrateKbps: bitrate
         )
     }
 
     /// Resolve a `stream.configure` payload: preset first, then explicit overrides, then clamp.
     /// Returns nil when an explicit preset name is unknown.
-    static func applyConfigure(preset: String?, fps: Int?, longEdge: Int?, quality: Int?) -> StreamSpec? {
-        var base = StreamSpec.balanced
+    /// When `preset` is nil the optional `base` spec is used as the starting point (default balanced).
+    static func applyConfigure(
+        preset: String?,
+        fps: Int?,
+        longEdge: Int?,
+        quality: Int?,
+        maxBitrateKbps: Int? = nil,
+        base: StreamSpec? = nil
+    ) -> StreamSpec? {
+        var baseSpec = StreamSpec.balanced
         if let preset = preset {
             guard let spec = presetSpec(preset) else { return nil }
-            base = spec
+            baseSpec = spec
+        } else if let base = base {
+            baseSpec = base
         }
-        let f = min(max(fps ?? base.fps, fpsMin), fpsMax)
-        let le = min(max(longEdge ?? base.longEdge, longEdgeMin), longEdgeMax)
-        let q = min(max(quality ?? base.quality, qualityMin), qualityMax)
+        let f = min(max(fps ?? baseSpec.fps, fpsMin), fpsMax)
+        let le = min(max(longEdge ?? baseSpec.longEdge, longEdgeMin), longEdgeMax)
+        let q = min(max(quality ?? baseSpec.quality, qualityMin), qualityMax)
+        let br = min(max(maxBitrateKbps ?? baseSpec.maxBitrateKbps, maxBitrateKbpsMin), maxBitrateKbpsMax)
         let name: String
         if let preset = preset, let spec = presetSpec(preset),
-           spec.fps == f, spec.longEdge == le, spec.quality == q {
+           spec.fps == f, spec.longEdge == le, spec.quality == q, spec.maxBitrateKbps == br {
             name = preset
         } else {
             name = "custom"
         }
-        return StreamSpec(preset: name, longEdge: le, fps: f, quality: q)
+        return StreamSpec(preset: name, longEdge: le, fps: f, quality: q, maxBitrateKbps: br)
     }
 }
 
@@ -254,20 +279,29 @@ struct StreamState: Equatable {
     let frameSeq: Int64
     let dropped: Int64
     let adaptive: String
+    let maxBitrateKbps: Int
+    let actualKbps: Int
 
     static func parse(_ payload: JSONDict) -> StreamState {
+        let bitrate = min(
+            max(payload.int("max_bitrate_kbps") ?? 0, StreamSpec.maxBitrateKbpsMin),
+            StreamSpec.maxBitrateKbpsMax
+        )
         let spec = StreamSpec(
             preset: payload.str("preset") ?? "custom",
             longEdge: payload.int("long_edge") ?? 0,
             fps: payload.int("fps") ?? 0,
-            quality: payload.int("quality") ?? 0
+            quality: payload.int("quality") ?? 0,
+            maxBitrateKbps: bitrate
         )
         return StreamState(
             spec: spec,
             actualFps: payload.double("actual_fps") ?? 0.0,
             frameSeq: payload.int64("frame_seq") ?? 0,
             dropped: payload.int64("dropped") ?? 0,
-            adaptive: payload.str("adaptive") ?? "none"
+            adaptive: payload.str("adaptive") ?? "none",
+            maxBitrateKbps: bitrate,
+            actualKbps: max(payload.int("actual_kbps") ?? 0, 0)
         )
     }
 }
@@ -448,6 +482,8 @@ struct SessionOpened: Equatable {
     let controllerPlatform: String
     let capabilities: Capabilities?
     let stream: StreamSpec?
+    let maxStreamFps: Int
+    let maxBitrateKbps: Int?
 
     static func from(_ env: Envelope) -> SessionOpened? {
         guard env.type == MessageType.sessionOpened, let sid = env.sessionId else { return nil }
@@ -464,6 +500,9 @@ struct SessionOpened: Equatable {
             guard let parsed = StreamSpec.from(rawStream) else { return nil }
             stream = parsed
         }
+        let limits = p.dict("limits")
+        let maxStreamFps = limits?.int("max_stream_fps") ?? StreamSpec.fpsMax
+        let maxBitrateKbps = limits?.int("max_bitrate_kbps")
         return SessionOpened(
             sessionId: sid,
             hostName: host?.str("name") ?? "",
@@ -471,7 +510,9 @@ struct SessionOpened: Equatable {
             controllerName: controller?.str("name") ?? "",
             controllerPlatform: controller?.str("platform") ?? "",
             capabilities: caps,
-            stream: stream
+            stream: stream,
+            maxStreamFps: maxStreamFps,
+            maxBitrateKbps: maxBitrateKbps
         )
     }
 }
@@ -564,7 +605,8 @@ enum ControllerMessages {
         preset: String? = nil,
         fps: Int? = nil,
         longEdge: Int? = nil,
-        quality: Int? = nil
+        quality: Int? = nil,
+        maxBitrateKbps: Int? = nil
     ) -> Envelope? {
         var fields: JSONDict = [:]
         if let preset = preset { fields["preset"] = preset }
@@ -574,6 +616,12 @@ enum ControllerMessages {
         }
         if let quality = quality {
             fields["quality"] = min(max(quality, StreamSpec.qualityMin), StreamSpec.qualityMax)
+        }
+        if let maxBitrateKbps = maxBitrateKbps {
+            fields["max_bitrate_kbps"] = min(
+                max(maxBitrateKbps, StreamSpec.maxBitrateKbpsMin),
+                StreamSpec.maxBitrateKbpsMax
+            )
         }
         guard !fields.isEmpty else { return nil }
         return Envelope(

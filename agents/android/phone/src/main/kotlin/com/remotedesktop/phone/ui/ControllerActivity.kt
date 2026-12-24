@@ -38,6 +38,9 @@ import com.remotedesktop.core.controller.EncryptedAccountCredentialStore
 import com.remotedesktop.core.protocol.ErrorCode
 import com.remotedesktop.core.protocol.Preset
 import com.remotedesktop.core.protocol.ProtocolException
+import com.remotedesktop.core.protocol.StreamOption
+import com.remotedesktop.core.protocol.StreamOptions
+import com.remotedesktop.core.protocol.StreamSpec
 import com.remotedesktop.phone.BuildConfig
 import com.remotedesktop.phone.ControllerGesture
 import com.remotedesktop.phone.RemoteControlUi
@@ -74,6 +77,9 @@ class ControllerActivity : AppCompatActivity() {
     private var hosts: List<ControllerHost> = emptyList()
     private var activeHostId: String? = null
     private var selectedPreset: Preset = Preset.BALANCED
+    private var selectedFps: Int = StreamOptions.FOLLOW_PRESET
+    private var selectedQuality: Int = StreamOptions.FOLLOW_PRESET
+    private var selectedBitrateKbps: Int = StreamOptions.FOLLOW_PRESET
     private var renderedHostsSignature: String? = null
     private var busy = false
     private var lastSnapshot: ControllerSnapshot = ControllerSnapshot()
@@ -90,6 +96,9 @@ class ControllerActivity : AppCompatActivity() {
 
     private val keyButtons = ArrayList<Pair<Button, String>>()
     private val presetButtons = LinkedHashMap<Preset, Button>()
+    private val fpsButtons = LinkedHashMap<StreamOption, Button>()
+    private val qualityButtons = LinkedHashMap<StreamOption, Button>()
+    private val bitrateButtons = LinkedHashMap<StreamOption, Button>()
 
     private lateinit var tvStatus: TextView
     private lateinit var tvError: TextView
@@ -330,6 +339,26 @@ class ControllerActivity : AppCompatActivity() {
         }
         content.addView(presetRow)
 
+        // --- fps / quality / bitrate (protocol v1.5) ------------------------------------------
+        addOptionRows(
+            content,
+            getString(R.string.controller_section_fps),
+            StreamOptions.FPS,
+            fpsButtons,
+        ) { option -> onFpsSelected(option) }
+        addOptionRows(
+            content,
+            getString(R.string.controller_section_quality),
+            StreamOptions.QUALITY,
+            qualityButtons,
+        ) { option -> onQualitySelected(option) }
+        addOptionRows(
+            content,
+            getString(R.string.controller_section_bitrate),
+            StreamOptions.BITRATE,
+            bitrateButtons,
+        ) { option -> onBitrateSelected(option) }
+
         // --- on-screen keys + D-pad -----------------------------------------------------------
         content.addView(sectionTitle(getString(R.string.controller_section_keys)))
         val keyRow1 = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
@@ -394,6 +423,33 @@ class ControllerActivity : AppCompatActivity() {
         keyButtons.add(b to code)
     }
 
+    /** Adds one titled block of selectable stream options, three buttons per row. */
+    private fun addOptionRows(
+        content: LinearLayout,
+        title: String,
+        options: List<StreamOption>,
+        buttons: LinkedHashMap<StreamOption, Button>,
+        onPick: (StreamOption) -> Unit,
+    ) {
+        content.addView(sectionTitle(title))
+        val rows = ArrayList<LinearLayout>()
+        for (i in options.indices) {
+            if (i % 3 == 0) {
+                val row = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+                content.addView(row)
+                rows.add(row)
+            }
+            val option = options[i]
+            val b = actionButton(option.label) { onPick(option) }
+            b.textSize = 12f
+            b.layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
+                setMargins(dp(2), dp(2), dp(2), dp(2))
+            }
+            rows[rows.size - 1].addView(b)
+            buttons[option] = b
+        }
+    }
+
     // ---- UI wiring ---------------------------------------------------------------------------
 
     private fun bindUi() {
@@ -415,6 +471,7 @@ class ControllerActivity : AppCompatActivity() {
             }
         }
         updatePresetButtons()
+        updateStreamOptionButtons()
     }
 
     private fun handleScreenTouch(c: ControllerClient, view: View, event: MotionEvent) {
@@ -745,14 +802,67 @@ class ControllerActivity : AppCompatActivity() {
     private fun onPresetSelected(preset: Preset) {
         selectedPreset = preset
         updatePresetButtons()
+        applyStreamChange("画面预设：${RemoteControlUi.presetLabel(preset)}")
+    }
+
+    private fun onFpsSelected(option: StreamOption) {
+        if (!StreamOptions.fpsEnabled(option, lastSnapshot.capabilities, helloLimitsFps())) {
+            showStatus("当前主机不支持 ${option.label}")
+            return
+        }
+        selectedFps = option.value
+        applyStreamChange("帧率：${option.label}")
+    }
+
+    private fun onQualitySelected(option: StreamOption) {
+        selectedQuality = option.value
+        applyStreamChange("画质：${option.label}")
+    }
+
+    private fun onBitrateSelected(option: StreamOption) {
+        selectedBitrateKbps = option.value
+        applyStreamChange("码率：${option.label}")
+    }
+
+    private fun helloLimitsFps(): Int = client?.helloLimits()?.maxStreamFps ?: StreamSpec.FPS_MAX
+
+    /**
+     * Applies the current selection. A live session always receives a complete spec
+     * (preset + fps + long_edge + quality + max_bitrate_kbps) because every configure
+     * resolves missing fields from the preset base.
+     */
+    private fun applyStreamChange(label: String) {
+        updateStreamOptionButtons()
         val c = client
         val inSession = c != null && c.currentState.inSession
         if (c != null && inSession) {
-            val ok = c.configureStream(preset = preset)
-            showStatus(if (ok) "已切换画面预设：${RemoteControlUi.presetLabel(preset)}" else "切换预设失败")
+            val ok = pushFullSpec()
+            showStatus(if (ok) "已切换$label" else "切换失败")
         } else {
-            showStatus("已选择画面预设：${RemoteControlUi.presetLabel(preset)}（连接后生效）")
+            showStatus("已选择$label（连接后生效）")
         }
+    }
+
+    /** True when any fps/quality/bitrate choice differs from "follow preset". */
+    private fun hasStreamOverrides(): Boolean =
+        selectedFps != StreamOptions.FOLLOW_PRESET ||
+            selectedQuality != StreamOptions.FOLLOW_PRESET ||
+            selectedBitrateKbps != StreamOptions.FOLLOW_PRESET
+
+    /** Sends a complete `stream.configure` spec for the current selection. */
+    private fun pushFullSpec(): Boolean {
+        val c = client ?: return false
+        val maxFps = StreamOptions.effectiveMaxFps(lastSnapshot.capabilities, helloLimitsFps())
+        val spec = StreamOptions.resolveSpec(
+            selectedPreset, selectedFps, selectedQuality, selectedBitrateKbps, maxFps,
+        )
+        return c.configureStream(
+            preset = selectedPreset,
+            fps = spec.fps,
+            longEdge = spec.longEdge,
+            quality = spec.quality,
+            maxBitrateKbps = spec.maxBitrateKbps,
+        )
     }
 
     private fun onSendTextClicked() {
@@ -772,7 +882,9 @@ class ControllerActivity : AppCompatActivity() {
     private fun onSnapshot(state: ControllerSnapshot) {
         runOnUiThread {
             if (isFinishing || isDestroyed) return@runOnUiThread
+            val enteredSession = state.inSession && !lastSnapshot.inSession
             lastSnapshot = state
+            if (enteredSession && hasStreamOverrides()) pushFullSpec()
             showStatus(statusText(state))
             updateControlGating(state)
             val sig = hostsSignature(state)
@@ -823,7 +935,11 @@ class ControllerActivity : AppCompatActivity() {
         if (spec != null) {
             parts.add(
                 RemoteControlUi.streamSummary(
-                    spec.preset, spec.longEdge, spec.fps, s.streamState?.actualFps ?: 0.0,
+                    spec.preset,
+                    spec.longEdge,
+                    spec.fps,
+                    s.streamState?.actualFps ?: 0.0,
+                    s.streamState?.actualKbps ?: 0,
                 ),
             )
         }
@@ -862,11 +978,53 @@ class ControllerActivity : AppCompatActivity() {
                 getString(R.string.controller_hint_gestures, mode)
             }
         }
+        updateStreamOptionButtons()
     }
 
     private fun updatePresetButtons() {
         for ((preset, button) in presetButtons) {
             val selected = preset == selectedPreset
+            button.backgroundTintList = ColorStateList.valueOf(
+                color(if (selected) R.color.rd_success else R.color.rd_primary),
+            )
+            button.alpha = if (selected) 1f else 0.75f
+        }
+    }
+
+    /** Refreshes fps/quality/bitrate buttons: selection colour, and fps disabled above host cap. */
+    private fun updateStreamOptionButtons() {
+        val caps = lastSnapshot.capabilities
+        val limitFps = helloLimitsFps()
+        var fpsBlocked = false
+        for ((option, button) in fpsButtons) {
+            val enabled = StreamOptions.fpsEnabled(option, caps, limitFps)
+            if (option.value == selectedFps && !enabled) fpsBlocked = true
+            val selected = option.value == selectedFps && enabled
+            button.isEnabled = enabled
+            button.backgroundTintList = ColorStateList.valueOf(
+                color(if (selected) R.color.rd_success else R.color.rd_primary),
+            )
+            button.alpha = when {
+                !enabled -> 0.35f
+                selected -> 1f
+                else -> 0.75f
+            }
+        }
+        if (fpsBlocked) {
+            // Host capability dropped (e.g. switched to root backend): fall back to the preset fps.
+            selectedFps = StreamOptions.FOLLOW_PRESET
+            updateStreamOptionButtons()
+            return
+        }
+        for ((option, button) in qualityButtons) {
+            val selected = option.value == selectedQuality
+            button.backgroundTintList = ColorStateList.valueOf(
+                color(if (selected) R.color.rd_success else R.color.rd_primary),
+            )
+            button.alpha = if (selected) 1f else 0.75f
+        }
+        for ((option, button) in bitrateButtons) {
+            val selected = option.value == selectedBitrateKbps
             button.backgroundTintList = ColorStateList.valueOf(
                 color(if (selected) R.color.rd_success else R.color.rd_primary),
             )

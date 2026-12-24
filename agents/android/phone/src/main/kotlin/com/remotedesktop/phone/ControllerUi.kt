@@ -121,10 +121,11 @@ object RemoteControlUi {
 
     fun onlineLabel(online: Boolean): String = if (online) "在线" else "离线"
 
-    /** Stream summary shown in the status line, e.g. "均衡 960px 12fps". */
-    fun streamSummary(preset: String?, longEdge: Int, fps: Int, actualFps: Double): String {
+    /** Stream summary shown in the status line, e.g. "均衡 960px 60fps (实测 58.2) · 8420kbps". */
+    fun streamSummary(preset: String?, longEdge: Int, fps: Int, actualFps: Double, actualKbps: Int = 0): String {
         val name = Preset.fromWire(preset)?.let { presetLabel(it) } ?: (preset ?: "custom")
         val actual = if (actualFps > 0.0) " (实测 %.1f)".format(actualFps) else ""
-        return "$name ${longEdge}px ${fps}fps$actual"
+        val rate = if (actualKbps > 0) " · ${actualKbps}kbps" else ""
+        return "$name ${longEdge}px ${fps}fps$actual$rate"
     }
 }

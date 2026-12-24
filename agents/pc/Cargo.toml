@@ -18,6 +18,9 @@ getrandom = "0.2"
 eframe = { version = "0.31.1", default-features = false, features = ["glow", "default_fonts"] }
 url = "2"
 
+[target.'cfg(windows)'.dependencies]
+scrap = "0.5"
+
 [dependencies.windows]
 version = "0.101"
 features = [

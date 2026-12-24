@@ -37,6 +37,8 @@ import com.remotedesktop.core.controller.EncryptedAccountCredentialStore
 import com.remotedesktop.core.protocol.ErrorCode
 import com.remotedesktop.core.protocol.Preset
 import com.remotedesktop.core.protocol.ProtocolException
+import com.remotedesktop.core.protocol.StreamOptions
+import com.remotedesktop.core.protocol.StreamSpec
 import com.remotedesktop.tv.BuildConfig
 import com.remotedesktop.tv.R
 import com.remotedesktop.tv.ui.TvUiModel
@@ -70,6 +72,9 @@ class TvControlActivity : Activity() {
     private var hosts: List<ControllerHost> = emptyList()
     private var activeHostId: String? = null
     private var selectedPreset: Preset = Preset.BALANCED
+    private var selectedFps: Int = StreamOptions.FOLLOW_PRESET
+    private var selectedQuality: Int = StreamOptions.FOLLOW_PRESET
+    private var selectedBitrateKbps: Int = StreamOptions.FOLLOW_PRESET
     private var busy = false
     private var lastSnapshot = ControllerSnapshot()
     private var renderedHostsSignature: String? = null
@@ -103,6 +108,9 @@ class TvControlActivity : Activity() {
     private lateinit var btnRefresh: Button
     private lateinit var btnForget: Button
     private lateinit var btnLeave: Button
+    private lateinit var btnFps: Button
+    private lateinit var btnQuality: Button
+    private lateinit var btnBitrate: Button
 
     private val keyButtons = ArrayList<Pair<Button, String>>()
     private val presetButtons = LinkedHashMap<Preset, Button>()
@@ -341,6 +349,32 @@ class TvControlActivity : Activity() {
             ).apply { topMargin = dp(4) },
         )
 
+        // Stream fine-tuning (protocol v1.5): each button cycles through its options with OK,
+        // so the whole selector stays D-pad reachable in one compact row.
+        val optionRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        btnFps = tvButton(TvControlUi.optionButtonLabel("帧率", StreamOptions.FPS, selectedFps)) { onFpsCycle() }
+        btnQuality = tvButton(TvControlUi.optionButtonLabel("画质", StreamOptions.QUALITY, selectedQuality)) {
+            onQualityCycle()
+        }
+        btnBitrate = tvButton(TvControlUi.optionButtonLabel("码率", StreamOptions.BITRATE, selectedBitrateKbps)) {
+            onBitrateCycle()
+        }
+        for (b in listOf(btnFps, btnQuality, btnBitrate)) {
+            b.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
+            b.minimumHeight = dp(44)
+            b.layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
+                marginStart = dp(3)
+                marginEnd = dp(3)
+            }
+            optionRow.addView(b)
+        }
+        left.addView(
+            optionRow,
+            LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT,
+            ).apply { topMargin = dp(4) },
+        )
+
         tvMessage = textView("", 14f, getColor(R.color.rd_warn)).apply {
             visibility = View.GONE
             setPadding(0, dp(6), 0, 0)
@@ -436,6 +470,7 @@ class TvControlActivity : Activity() {
     }
 
     private fun bindUi() {
+        updateOptionButtons()
         // Screen view focus changes: keep hint/notice consistent with the current mode.
         ivScreen.setOnFocusChangeListener { _, hasFocus ->
             if (hasFocus) {
@@ -746,12 +781,71 @@ class TvControlActivity : Activity() {
     private fun onPresetSelected(preset: Preset) {
         selectedPreset = preset
         updatePresetButtons()
+        applyStreamChange("画面预设：${TvControlUi.presetLabel(preset)}")
+    }
+
+    private fun onFpsCycle() {
+        val caps = lastSnapshot.capabilities
+        val limit = helloLimitsFps()
+        val next = TvControlUi.nextOption(StreamOptions.FPS, selectedFps) {
+            StreamOptions.fpsEnabled(it, caps, limit)
+        }
+        if (next == null) {
+            showMessage("当前主机不支持可选帧率", warn = true)
+            return
+        }
+        selectedFps = next.value
+        applyStreamChange("帧率：${next.label}")
+    }
+
+    private fun onQualityCycle() {
+        val next = TvControlUi.nextOption(StreamOptions.QUALITY, selectedQuality) ?: return
+        selectedQuality = next.value
+        applyStreamChange("画质：${next.label}")
+    }
+
+    private fun onBitrateCycle() {
+        val next = TvControlUi.nextOption(StreamOptions.BITRATE, selectedBitrateKbps) ?: return
+        selectedBitrateKbps = next.value
+        applyStreamChange("码率：${next.label}")
+    }
+
+    private fun helloLimitsFps(): Int = client?.helloLimits()?.maxStreamFps ?: StreamSpec.FPS_MAX
+
+    private fun hasStreamOverrides(): Boolean =
+        selectedFps != StreamOptions.FOLLOW_PRESET ||
+            selectedQuality != StreamOptions.FOLLOW_PRESET ||
+            selectedBitrateKbps != StreamOptions.FOLLOW_PRESET
+
+    /** Sends a complete `stream.configure` spec for the current selection. */
+    private fun pushFullSpec(): Boolean {
+        val c = client ?: return false
+        val maxFps = StreamOptions.effectiveMaxFps(lastSnapshot.capabilities, helloLimitsFps())
+        val spec = StreamOptions.resolveSpec(
+            selectedPreset, selectedFps, selectedQuality, selectedBitrateKbps, maxFps,
+        )
+        return c.configureStream(
+            preset = selectedPreset,
+            fps = spec.fps,
+            longEdge = spec.longEdge,
+            quality = spec.quality,
+            maxBitrateKbps = spec.maxBitrateKbps,
+        )
+    }
+
+    /**
+     * Applies the current selection. A live session always receives a complete spec
+     * (preset + fps + long_edge + quality + max_bitrate_kbps) because every configure
+     * resolves missing fields from the preset base.
+     */
+    private fun applyStreamChange(label: String) {
+        updateOptionButtons()
         val c = client
         if (c != null && c.currentState.inSession) {
-            val ok = c.configureStream(preset = preset)
-            showMessage(if (ok) "已切换画面预设：${TvControlUi.presetLabel(preset)}" else "切换预设失败", warn = !ok)
+            val ok = pushFullSpec()
+            showMessage(if (ok) "已切换$label" else "切换失败", warn = !ok)
         } else {
-            showMessage("已选择画面预设：${TvControlUi.presetLabel(preset)}（连接后生效）", warn = false)
+            showMessage("已选择$label（连接后生效）", warn = false)
         }
     }
 
@@ -801,9 +895,12 @@ class TvControlActivity : Activity() {
     // ---- controller events -------------------------------------------------------------------
 
     private fun onSnapshot(state: ControllerSnapshot) {
+        val enteredSession = state.inSession && !lastSnapshot.inSession
         lastSnapshot = state
+        if (enteredSession && hasStreamOverrides()) pushFullSpec()
         tvStatus.text = statusText(state)
         updateGating(state)
+        updateOptionButtons()
         val sig = hostsSignature(state)
         if (sig != renderedHostsSignature) {
             renderedHostsSignature = sig
@@ -858,10 +955,8 @@ class TvControlActivity : Activity() {
         parts.add(base)
         s.hostName?.let { parts.add(it) }
         val spec = s.streamState?.spec
-        if (spec != null) {
-            val presetName = Preset.fromWire(spec.preset)?.let { TvControlUi.presetLabel(it) } ?: (spec.preset ?: "custom")
-            parts.add("$presetName ${spec.longEdge}px ${spec.fps}fps")
-        }
+        TvControlUi.streamSummary(spec, s.streamState?.actualFps ?: 0.0, s.streamState?.actualKbps ?: 0)
+            ?.let { parts.add(it) }
         if (s.frameSeq > 0) parts.add("帧 ${s.frameSeq}")
         if (s.dropped > 0) parts.add("丢帧 ${s.dropped}")
         return parts.joinToString(" · ")
@@ -888,6 +983,25 @@ class TvControlActivity : Activity() {
             val selected = preset == selectedPreset
             button.text = (if (selected) "● " else "") + TvControlUi.presetLabel(preset)
             button.alpha = if (selected) 1f else 0.65f
+        }
+    }
+
+    /** Refreshes the fps/quality/bitrate selector labels (and dims fps when the host is capped). */
+    private fun updateOptionButtons() {
+        if (!::btnFps.isInitialized) return
+        btnFps.text = TvControlUi.optionButtonLabel("帧率", StreamOptions.FPS, selectedFps)
+        btnQuality.text = TvControlUi.optionButtonLabel("画质", StreamOptions.QUALITY, selectedQuality)
+        btnBitrate.text = TvControlUi.optionButtonLabel("码率", StreamOptions.BITRATE, selectedBitrateKbps)
+        val caps = lastSnapshot.capabilities
+        val limit = helloLimitsFps()
+        val fpsSelectable = StreamOptions.FPS.any { it.value != selectedFps && StreamOptions.fpsEnabled(it, caps, limit) }
+        btnFps.alpha = if (fpsSelectable) 1f else 0.5f
+        val selectedOption = StreamOptions.FPS.firstOrNull { it.value == selectedFps }
+        val selectedFpsEnabled = selectedOption == null || StreamOptions.fpsEnabled(selectedOption, caps, limit)
+        if (!selectedFpsEnabled && selectedFps != StreamOptions.FOLLOW_PRESET) {
+            // Host capability dropped (e.g. root backend): fall back to the preset fps.
+            selectedFps = StreamOptions.FOLLOW_PRESET
+            btnFps.text = TvControlUi.optionButtonLabel("帧率", StreamOptions.FPS, selectedFps)
         }
     }
 

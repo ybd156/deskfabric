@@ -18,7 +18,7 @@
 | `protocol` | `Errors.kt` | `ErrorCode`（25 个线协议错误码，含 `httpStatus`/`wsClose`/`retryable`）、`CloseCode`（含 4001–4014）、`ProtocolException`、`BackendError`、`ActionError` |
 | `protocol` | `Envelope.kt` | 消息信封（`id/type/session_id/ts/payload`）与消息构造/校验：`hello`、`hello.ok`、`register`、`session.invite/accept/reject/opened/close/closed`、`input`、`mode.get/set/state`、`stream.configure/state`、`error`、`ping/pong` |
 | `protocol` | `Capabilities.kt` | `Mode`（auto/root/nonroot）、`BackendKind`（none/root/nonroot）、`FallbackReason`（wire 枚举）、`BackendCapabilities`、`CaptureCapabilities`、`InputCapabilities`、`Capabilities.toJson/fromJson` |
-| `protocol` | `StreamConfig.kt` | `Preset`（`low` 640@8 q55 / `balanced` 960@12 q65 / `high` 1280@15 q72）、`StreamSpec`（`long_edge/fps/quality` 范围 320–1920 / 1–20 / 40–85，覆盖任一显式参数后 preset 记为 `custom`）、`StreamState`、`AdaptivePolicy`（3 s 窗口 `actual_fps < 0.6×target` 降档：high→balanced→low，low 下 fps 8→6→4 封底，只降不升） |
+| `protocol` | `StreamConfig.kt` | `Preset`（v1.5：`low` 640@30 q50 4000kbps / `balanced` 960@60 q60 12000kbps / `high` 1280@60 q70 25000kbps）、`StreamSpec`（`long_edge/fps/quality/max_bitrate_kbps` 范围 320–1920 / 1–240 / 40–85 / 0–200000，覆盖任一显式参数后 preset 记为 `custom`）、`StreamState`（含 `max_bitrate_kbps`、`actual_kbps`）、`AdaptivePolicy`（3 s 窗口 `actual_fps < 0.6×target` 降档：high→balanced→low，low 下 fps 6→4 封底，只降不升）、`StreamOption`/`StreamOptions`（控制器帧率/画质/码率选项、`effectiveMaxFps`、`fpsEnabled`、`resolveSpec`） |
 | `protocol` | `InputAction.kt` | `InputAction` 密封类（`PointerMove/Down/Up/Click/Scroll/Drag`、`Key`、`Text`、`NodeClick`、`NodeText`、`ClipboardPaste`）+ 严格 JSON 解析（未知键/越界/类型错 → `INVALID_ACTION`） |
 | `protocol` | `FrameCodec.kt` | 二进制帧：24 字节头（`magic` 0x52 0x44 `"RD"`、`version` 0x01、`seq` u32 BE、`capture_ts_ms`、`width`、`height`、`jpeg_bytes`、`flags` bit0=keyframe）+ JPEG；上限 `MAX_FRAME_BYTES=524288`、`MAX_FRAME_DIMENSION=7680`；`FrameHeader.encode/decode`、`FrameCodec.validate/encodeFrame` |
 | `ws` | `Transport.kt` | `Transport` 接口（`connect(url, listener)`、`sendText/sendBinary/close/cancel`）、`TransportListener`、`Scheduler`（`ExecutorScheduler` 生产 / `ManualScheduler` 测试） |
@@ -177,7 +177,8 @@ $g='D:\AItool\gradle-8.14.6\bin\gradle.bat'; $p='C:\Users\Z\AppData\Local\Temp\r
 - WS 握手：`hello`（`role:"host"`, `proto:1`, `device_token`, `device_id`, `capabilities`）→ `hello.ok`（`proto/role/server_time/limits`）；token 只在 `hello` payload，不进 URL（SECURITY §7.1）。
 - 帧：24 B 头 + JPEG；`magic` = `"RD"`（0x52 0x44），`version=1`，`seq` 自增，`flags` bit0 = keyframe；上限 512 KiB / 7680 px。
 - 错误码：`INVALID_REQUEST`、`UNSUPPORTED_TYPE`、`UNSUPPORTED_VERSION`、`AUTH_REQUIRED`、`AUTH_FAILED`、`FORBIDDEN`、`NOT_FOUND`、`HOST_OFFLINE`、`SESSION_BUSY`、`SESSION_NOT_FOUND`、`PAYLOAD_TOO_LARGE`、`FRAME_TOO_LARGE`、`INVALID_FRAME`、`INVALID_ACTION`、`UNSUPPORTED_ACTION`、`ACTION_FAILED`、`PAIR_CODE_INVALID`、`PAIR_CODE_EXPIRED`、`PAIR_CODE_USED`、`PAIR_ATTEMPTS_EXCEEDED`、`RATE_LIMITED`、`DEVICE_REPLACED`、`HEARTBEAT_TIMEOUT`、`SHUTDOWN`、`INTERNAL`。
-- 流策略：`low` 640 长边@8fps q55 / `balanced` 960@12 q65 / `high` 1280@15 q72；3 s 窗口 `actual_fps < 0.6×target` → 降一档；`low` 下 fps 8→6→4；只降不升，显式 `stream.configure` 重置。
+- 流策略（v1.5）：`low` 640 长边@30fps q50 4000kbps / `balanced` 960@60 q60 12000kbps / `high` 1280@60 q70 25000kbps；3 s 窗口 `actual_fps < 0.6×target` → 降一档；`low` 下 fps 6→4；只降不升，显式 `stream.configure` 重置。
+- 帧率/码率：fps 硬上限 240；非 root（MediaProjection）`capture.max_fps=60`，root（screencap）`15`；`max_bitrate_kbps>0` 时每帧预算 = kbps×1000/8/fps（允许 1.5×），超预算降 quality 重编码一次（最低 40），仍超则丢帧；`actual_kbps` 为近 2 s 发送速率。
 
 ---
 

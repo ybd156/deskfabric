@@ -1081,7 +1081,8 @@ fn handle_text(
                     "stream": stream_out,
                     "limits": {
                         "max_frame_bytes": MAX_FRAME_BYTES,
-                        "max_stream_fps": 20,
+                        "max_stream_fps": FPS_MAX,
+                        "max_bitrate_kbps": BITRATE_KBPS_MAX,
                         "max_input_msg_per_sec": state.config.input_max_per_sec,
                     },
                 }),
@@ -1353,17 +1354,24 @@ fn handle_text(
                 }
                 "stream.configure" => {
                     if let Some(p) = env.payload.get("preset") {
-                        if !matches!(p.as_str(), Some("low" | "balanced" | "high")) {
+                        // "custom" is accepted for parity with rd_protocol::parse_stream_configure
+                        // (clients echo the computed preset name when the values match no preset).
+                        if !matches!(p.as_str(), Some("low" | "balanced" | "high" | "custom")) {
                             hub::send_error(
                                 conn,
                                 ErrorCode::InvalidRequest,
-                                "preset must be low|balanced|high",
+                                "preset must be low|balanced|high|custom",
                                 ref_id,
                             );
                             return None;
                         }
                     }
-                    for (field, lo, hi) in [("fps", 1, 20), ("long_edge", 320, 1920), ("quality", 40, 85)] {
+                    for (field, lo, hi) in [
+                        ("fps", FPS_MIN as i64, FPS_MAX as i64),
+                        ("long_edge", LONG_EDGE_MIN as i64, LONG_EDGE_MAX as i64),
+                        ("quality", QUALITY_MIN as i64, QUALITY_MAX as i64),
+                        (BITRATE_KBPS_KEY, BITRATE_KBPS_MIN as i64, BITRATE_KBPS_MAX as i64),
+                    ] {
                         if let Some(v) = env.payload.get(field) {
                             match v.as_i64() {
                                 Some(n) if n >= lo && n <= hi => {}
@@ -1482,6 +1490,15 @@ fn handle_text(
             }
         }
 
+        // P2P signalling (PROTOCOL.md §10 P2P 信令): the relay is a dumb pipe.
+        // It validates session membership and direction, then forwards the
+        // payload (SDP / ICE / failure reason) unchanged to the other member.
+        "p2p.offer" | "p2p.answer" | "p2p.ice" | "p2p.failed" => {
+            if let Some(close) = relay_p2p(state, conn, env, now) {
+                return Some(close);
+            }
+        }
+
         "hello" | "hello.ok" => {
             hub::send_error(conn, ErrorCode::UnsupportedType, "unexpected hello after auth", ref_id);
         }
@@ -1494,6 +1511,102 @@ fn handle_text(
                 ref_id,
             );
         }
+    }
+    None
+}
+
+/// Forward one `p2p.*` signalling message to the other member of the session
+/// (docs/PROTOCOL.md §10).
+///
+/// The relay never parses SDP or ICE candidates; it only checks that the
+/// envelope names an existing, active session the sender belongs to and that
+/// the direction matches the message type:
+///
+/// * `p2p.offer`   controller → host
+/// * `p2p.answer`  host → controller
+/// * `p2p.ice`     both directions
+/// * `p2p.failed`  both directions
+///
+/// Errors use the same semantics as the other session messages: missing
+/// `session_id` → `INVALID_REQUEST`, unknown session → `SESSION_NOT_FOUND`,
+/// non-member → `FORBIDDEN` (+ close 4006), inactive session →
+/// `SESSION_NOT_FOUND`. A `payload.session_id`, when present, must equal the
+/// envelope `session_id`. Returns `Some((close_code, reason))` when the
+/// connection must be closed.
+fn relay_p2p(
+    state: &Arc<AppState>,
+    conn: &Arc<Conn>,
+    env: &Envelope,
+    now: u64,
+) -> Option<(u16, &'static str)> {
+    let hub = &state.hub;
+    let ref_id = env.id.as_deref();
+    let msg_type = env.msg_type.as_str();
+    let sid = match env.session_id.as_deref() {
+        Some(s) => s,
+        None => {
+            hub::send_error(conn, ErrorCode::InvalidRequest, "session_id required", ref_id);
+            return None;
+        }
+    };
+    if let Some(payload_sid) = env.payload.get("session_id") {
+        if payload_sid.as_str() != Some(sid) {
+            hub::send_error(
+                conn,
+                ErrorCode::InvalidRequest,
+                "payload.session_id must match the envelope session_id",
+                ref_id,
+            );
+            return None;
+        }
+    }
+    let session = match session_ref(hub, sid, conn) {
+        SessionRef::Session(s) => s,
+        SessionRef::NotFound => {
+            hub::send_error(conn, ErrorCode::SessionNotFound, "session not found", ref_id);
+            return None;
+        }
+        SessionRef::NotMember => {
+            audit_forbidden(state, conn, msg_type, json!({"session_id": sid}));
+            hub::send_error(conn, ErrorCode::Forbidden, "not a member of this session", ref_id);
+            return Some((close_code::FORBIDDEN, "FORBIDDEN"));
+        }
+    };
+    // Direction rules (offer is controller→host, answer is host→controller).
+    match (msg_type, conn.role) {
+        ("p2p.offer", Role::Host) => {
+            audit_forbidden(state, conn, msg_type, json!({"role": "host"}));
+            hub::send_error(
+                conn,
+                ErrorCode::Forbidden,
+                "only controllers may send p2p.offer",
+                ref_id,
+            );
+            return None;
+        }
+        ("p2p.answer", Role::Controller) => {
+            audit_forbidden(state, conn, msg_type, json!({"role": "controller"}));
+            hub::send_error(
+                conn,
+                ErrorCode::Forbidden,
+                "only hosts may send p2p.answer",
+                ref_id,
+            );
+            return None;
+        }
+        _ => {}
+    }
+    if session.state() != SessionState::Active {
+        hub::send_error(conn, ErrorCode::SessionNotFound, "session is not active", ref_id);
+        return None;
+    }
+    let peer_id = if conn.role == Role::Host {
+        &session.controller_id
+    } else {
+        &session.host_id
+    };
+    if let Some(peer) = hub.conn(peer_id) {
+        hub::send_env(&peer, &forward(env, &session, now));
     }
     None
 }

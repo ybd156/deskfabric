@@ -358,8 +358,21 @@ final class ControllerAppModel: ObservableObject {
         client?.sendText(value)
     }
 
-    func configureStream(_ preset: StreamPreset) {
-        client?.configureStream(preset: preset)
+    /// 发送完整流配置：未指定的字段回落到所选预设的默认值（协议 v1.5：每次 configure 都以预设为 base）。
+    func configureStream(
+        _ preset: StreamPreset,
+        fps: Int? = nil,
+        quality: Int? = nil,
+        maxBitrateKbps: Int? = nil
+    ) {
+        let base = preset.spec
+        client?.configureStream(
+            preset: preset,
+            fps: fps ?? base.fps,
+            longEdge: base.longEdge,
+            quality: quality ?? base.quality,
+            maxBitrateKbps: maxBitrateKbps ?? base.maxBitrateKbps
+        )
     }
 
     static func describe(_ error: Error) -> String {

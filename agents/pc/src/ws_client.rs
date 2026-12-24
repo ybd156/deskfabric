@@ -57,12 +57,15 @@ pub struct WsOptions {
 /// Commands accepted from the UI while the worker is running.
 #[derive(Debug, Clone)]
 pub enum Command {
-    /// `stream.configure` with a preset (optionally explicit fps/long_edge/quality).
+    /// `stream.configure` with a preset (optionally explicit
+    /// fps/long_edge/quality/max_bitrate_kbps). The controller always fills
+    /// every field: the protocol resets omitted fields to the preset base.
     Configure {
         preset: String,
         fps: Option<u32>,
         long_edge: Option<u32>,
         quality: Option<u32>,
+        max_bitrate_kbps: Option<u32>,
     },
     /// Raw validated input action object (`pointer.click`, `key`, `text`, ...).
     Action(Value),
@@ -95,7 +98,13 @@ pub struct Capabilities {
     pub keys: Vec<String>,
     pub key_injection: bool,
     pub text: bool,
+    /// `capabilities.backend.active` (or the legacy string form).
     pub backend: String,
+    /// `capabilities.capture.backend` — active capture backend (`dxgi` | `gdi`).
+    pub capture_backend: String,
+    /// `capabilities.capture.max_fps` — capture ceiling advertised by the host
+    /// (DXGI 60 / GDI 30; 0 = unknown).
+    pub max_fps: u32,
 }
 
 impl Capabilities {
@@ -117,6 +126,8 @@ impl Capabilities {
             key_injection: true,
             text: true,
             backend: String::new(),
+            capture_backend: String::new(),
+            max_fps: 0,
         }
     }
     pub fn has_capabilities(&self) -> bool {
@@ -131,7 +142,11 @@ pub struct StreamSpec {
     pub fps: u32,
     pub long_edge: u32,
     pub quality: u32,
+    /// Bitrate cap in kbps (`0` = unlimited).
+    pub max_bitrate_kbps: u32,
     pub actual_fps: u32,
+    /// Measured wire rate in kbps (host-side, last 2 s).
+    pub actual_kbps: u32,
 }
 
 fn str_vec(v: Option<&Value>, key: &str) -> Vec<String> {
@@ -153,7 +168,9 @@ impl StreamSpec {
             fps: v.get("fps").and_then(|x| x.as_u64()).unwrap_or(0) as u32,
             long_edge: v.get("long_edge").and_then(|x| x.as_u64()).unwrap_or(0) as u32,
             quality: v.get("quality").and_then(|x| x.as_u64()).unwrap_or(0) as u32,
+            max_bitrate_kbps: v.get("max_bitrate_kbps").and_then(|x| x.as_u64()).unwrap_or(0) as u32,
             actual_fps: v.get("actual_fps").and_then(|x| x.as_u64()).unwrap_or(0) as u32,
+            actual_kbps: v.get("actual_kbps").and_then(|x| x.as_u64()).unwrap_or(0) as u32,
         }
     }
 }
@@ -169,6 +186,8 @@ pub struct SessionInfo {
     pub capabilities: Capabilities,
     pub stream: StreamSpec,
     pub max_frame_bytes: u64,
+    /// `limits.max_stream_fps` from the relay (0 = unknown).
+    pub max_stream_fps: u32,
 }
 
 /// A decoded protocol-level frame (header validated, JPEG still compressed).
@@ -285,12 +304,20 @@ impl WsHandle {
     }
 
     /// Send `stream.configure`.
-    pub fn configure(&self, preset: &str, fps: Option<u32>, long_edge: Option<u32>, quality: Option<u32>) -> bool {
+    pub fn configure(
+        &self,
+        preset: &str,
+        fps: Option<u32>,
+        long_edge: Option<u32>,
+        quality: Option<u32>,
+        max_bitrate_kbps: Option<u32>,
+    ) -> bool {
         self.send_cmd(Command::Configure {
             preset: preset.to_string(),
             fps,
             long_edge,
             quality,
+            max_bitrate_kbps,
         })
     }
 
@@ -371,11 +398,28 @@ pub fn parse_session_opened(envelope: &Value) -> Result<SessionInfo, String> {
     let caps_val = payload.get("capabilities");
     let mut capabilities = Capabilities::default();
     if let Some(c) = caps_val {
-        capabilities.backend = c
-            .get("backend")
-            .and_then(|x| x.as_str())
-            .unwrap_or("")
-            .to_string();
+        // `backend` is an object {requested, active, ...} on current hosts; the
+        // legacy shape was a plain string.
+        capabilities.backend = match c.get("backend") {
+            Some(Value::String(s)) => s.clone(),
+            Some(obj) => obj
+                .get("active")
+                .and_then(|x| x.as_str())
+                .unwrap_or("")
+                .to_string(),
+            None => String::new(),
+        };
+        if let Some(capture) = c.get("capture") {
+            capabilities.capture_backend = capture
+                .get("backend")
+                .and_then(|x| x.as_str())
+                .unwrap_or("")
+                .to_string();
+            capabilities.max_fps = capture
+                .get("max_fps")
+                .and_then(|x| x.as_u64())
+                .unwrap_or(0) as u32;
+        }
         if let Some(input) = c.get("input") {
             capabilities.pointer = str_vec(Some(input), "pointer");
             capabilities.keys = str_vec(Some(input), "keys");
@@ -400,6 +444,11 @@ pub fn parse_session_opened(envelope: &Value) -> Result<SessionInfo, String> {
         .and_then(|l| l.get("max_frame_bytes"))
         .and_then(|x| x.as_u64())
         .unwrap_or(MAX_FRAME_BYTES as u64);
+    let max_stream_fps = payload
+        .get("limits")
+        .and_then(|l| l.get("max_stream_fps"))
+        .and_then(|x| x.as_u64())
+        .unwrap_or(0) as u32;
     let proto = payload
         .get("proto")
         .and_then(|x| x.as_u64())
@@ -413,7 +462,36 @@ pub fn parse_session_opened(envelope: &Value) -> Result<SessionInfo, String> {
         capabilities,
         stream,
         max_frame_bytes,
+        max_stream_fps,
     })
+}
+
+/// Build the `stream.configure` payload. The controller always sends the
+/// complete spec (`preset` + `fps` + `long_edge` + `quality` +
+/// `max_bitrate_kbps`): the protocol treats the payload's `preset` as the
+/// base and resets every omitted field, so a partial payload would silently
+/// discard the user's fps/quality/bitrate choices.
+pub fn configure_payload(
+    preset: &str,
+    fps: Option<u32>,
+    long_edge: Option<u32>,
+    quality: Option<u32>,
+    max_bitrate_kbps: Option<u32>,
+) -> Value {
+    let mut payload = json!({ "preset": preset });
+    if let Some(v) = fps {
+        payload["fps"] = json!(v);
+    }
+    if let Some(v) = long_edge {
+        payload["long_edge"] = json!(v);
+    }
+    if let Some(v) = quality {
+        payload["quality"] = json!(v);
+    }
+    if let Some(v) = max_bitrate_kbps {
+        payload["max_bitrate_kbps"] = json!(v);
+    }
+    payload
 }
 
 /// Parse an `error` envelope into `(code, message, retryable)`.
@@ -739,14 +817,17 @@ async fn connect_once(
                     let _ = sink.flush().await;
                     return Outcome::Closed { reason: "已断开".to_string() };
                 }
-                Some(Command::Configure { preset, fps, long_edge, quality }) => {
+                Some(Command::Configure { preset, fps, long_edge, quality, max_bitrate_kbps }) => {
                     if !session_open {
                         continue;
                     }
-                    let mut payload = json!({ "preset": preset });
-                    if let Some(v) = fps { payload["fps"] = json!(v); }
-                    if let Some(v) = long_edge { payload["long_edge"] = json!(v); }
-                    if let Some(v) = quality { payload["quality"] = json!(v); }
+                    let payload = configure_payload(
+                        &preset,
+                        fps,
+                        long_edge,
+                        quality,
+                        max_bitrate_kbps,
+                    );
                     let mut env = json!({
                         "type": "stream.configure",
                         "id": format!("cfg-{}", next_id()),
@@ -840,10 +921,11 @@ mod tests {
             "payload":{
                 "proto":1,
                 "host":{"device_id":"dev_1","name":"客厅电视","platform":"android_tv"},
-                "capabilities":{"capture":"gdi","backend":"win",
+                "capabilities":{"backend":{"requested":"auto","active":"win"},
+                    "capture":{"backend":"dxgi","max_fps":60},
                     "input":{"pointer":["move","click","scroll"],"keys":["Enter","Escape"],"key_injection":true,"text":true}},
-                "stream":{"preset":"balanced","fps":12,"long_edge":960,"quality":65,"actual_fps":10,"frame_seq":3,"dropped":0,"adaptive":false},
-                "limits":{"max_frame_bytes":524288,"max_stream_fps":15,"max_input_msg_per_sec":60}
+                "stream":{"preset":"balanced","fps":60,"long_edge":960,"quality":60,"max_bitrate_kbps":12000,"actual_fps":58,"actual_kbps":9000,"frame_seq":3,"dropped":0,"adaptive":false},
+                "limits":{"max_frame_bytes":524288,"max_stream_fps":240,"max_input_msg_per_sec":60}
             }
         }"#).unwrap();
         let info = parse_session_opened(&env).unwrap();
@@ -852,10 +934,16 @@ mod tests {
         assert_eq!(info.host_name, "客厅电视");
         assert_eq!(info.host_platform, "android_tv");
         assert_eq!(info.stream.preset, "balanced");
-        assert_eq!(info.stream.fps, 12);
+        assert_eq!(info.stream.fps, 60);
         assert_eq!(info.stream.long_edge, 960);
-        assert_eq!(info.stream.actual_fps, 10);
+        assert_eq!(info.stream.actual_fps, 58);
+        assert_eq!(info.stream.max_bitrate_kbps, 12000);
+        assert_eq!(info.stream.actual_kbps, 9000);
         assert_eq!(info.max_frame_bytes, 524288);
+        assert_eq!(info.max_stream_fps, 240);
+        assert_eq!(info.capabilities.backend, "win");
+        assert_eq!(info.capabilities.capture_backend, "dxgi");
+        assert_eq!(info.capabilities.max_fps, 60);
         assert!(info.capabilities.pointer.contains(&"scroll".to_string()));
         assert!(info.capabilities.supports_pointer("click"));
         assert!(!info.capabilities.supports_pointer("drag"));
@@ -873,11 +961,61 @@ mod tests {
         assert_eq!(info.capabilities.keys.len(), rd_protocol::KEY_CODES.len());
         assert_eq!(info.max_frame_bytes, MAX_FRAME_BYTES as u64);
         assert_eq!(info.stream.preset, "balanced");
+        assert_eq!(info.stream.max_bitrate_kbps, 0);
+        assert_eq!(info.stream.actual_kbps, 0);
+        assert_eq!(info.max_stream_fps, 0);
+        assert_eq!(info.capabilities.max_fps, 0);
         // session_id may also live in the payload
         let env = json!({"type":"session.opened","payload":{"session_id":"ses_2"}});
         assert_eq!(parse_session_opened(&env).unwrap().session_id, "ses_2");
         // missing both is an error
         assert!(parse_session_opened(&json!({"type":"session.opened","payload":{}})).is_err());
+    }
+
+    #[test]
+    fn legacy_string_backend_and_capture_shape_still_parse() {
+        let env = json!({"type":"session.opened","session_id":"ses_1","payload":{
+            "capabilities":{"capture":"gdi","backend":"win",
+                "input":{"pointer":["move"],"keys":["Enter"],"key_injection":true,"text":true}},
+            "stream":{"preset":"low","fps":30,"long_edge":640,"quality":50}
+        }});
+        let info = parse_session_opened(&env).unwrap();
+        assert_eq!(info.capabilities.backend, "win");
+        assert_eq!(info.capabilities.capture_backend, "");
+        assert_eq!(info.capabilities.max_fps, 0);
+        assert_eq!(info.stream.max_bitrate_kbps, 0);
+    }
+
+    #[test]
+    fn stream_state_parses_bitrate_fields() {
+        let spec = StreamSpec::from_value(&json!({
+            "preset":"custom","fps":144,"long_edge":1280,"quality":75,
+            "max_bitrate_kbps":20000,"actual_fps":120,"actual_kbps":15000
+        }));
+        assert_eq!(spec.preset, "custom");
+        assert_eq!(spec.fps, 144);
+        assert_eq!(spec.long_edge, 1280);
+        assert_eq!(spec.quality, 75);
+        assert_eq!(spec.max_bitrate_kbps, 20000);
+        assert_eq!(spec.actual_fps, 120);
+        assert_eq!(spec.actual_kbps, 15000);
+    }
+
+    #[test]
+    fn configure_payload_carries_full_spec_and_omits_unset_fields() {
+        let full = configure_payload("high", Some(144), Some(1280), Some(75), Some(20000));
+        assert_eq!(full["preset"], "high");
+        assert_eq!(full["fps"], 144);
+        assert_eq!(full["long_edge"], 1280);
+        assert_eq!(full["quality"], 75);
+        assert_eq!(full["max_bitrate_kbps"], 20000);
+
+        // 0 kbps = "follow preset" is sent explicitly, not omitted.
+        let zero = configure_payload("low", Some(30), Some(640), Some(50), Some(0));
+        assert_eq!(zero["max_bitrate_kbps"], 0);
+
+        let bare = configure_payload("balanced", None, None, None, None);
+        assert_eq!(bare, json!({"preset":"balanced"}));
     }
 
     #[test]

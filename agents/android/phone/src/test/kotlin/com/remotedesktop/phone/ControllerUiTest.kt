@@ -1,8 +1,18 @@
 package com.remotedesktop.phone
 
 import com.remotedesktop.core.controller.ControllerStage
+import com.remotedesktop.core.protocol.BackendCapabilities
+import com.remotedesktop.core.protocol.BackendKind
+import com.remotedesktop.core.protocol.Capabilities
+import com.remotedesktop.core.protocol.CaptureBackendKind
+import com.remotedesktop.core.protocol.CaptureCapabilities
+import com.remotedesktop.core.protocol.InputCapabilities
+import com.remotedesktop.core.protocol.Mode
 import com.remotedesktop.core.protocol.Preset
+import com.remotedesktop.core.protocol.StreamOptions
+import com.remotedesktop.core.protocol.StreamSpec
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -155,14 +165,90 @@ class RemoteControlUiTest {
 
     @Test
     fun streamSummary_includesPresetResolutionAndFps() {
-        val s = RemoteControlUi.streamSummary("balanced", 960, 12, 0.0)
+        val s = RemoteControlUi.streamSummary("balanced", 960, 60, 0.0, 0)
         assertTrue(s.contains("均衡"))
         assertTrue(s.contains("960px"))
-        assertTrue(s.contains("12fps"))
-        val live = RemoteControlUi.streamSummary("low", 640, 10, 9.46)
-        assertTrue(live.contains("9.5"))
+        assertTrue(s.contains("60fps"))
+        assertFalse(s.contains("kbps"))
+        val live = RemoteControlUi.streamSummary("low", 640, 30, 29.46, 3500)
+        assertTrue(live.contains("29.5"))
+        assertTrue(live.contains("3500kbps"))
         val custom = RemoteControlUi.streamSummary("custom", 800, 5, 0.0)
         assertTrue(custom.startsWith("custom"))
+    }
+
+    @Test
+    fun streamOptions_offerStandardFpsQualityAndBitrateChoices() {
+        assertEquals(0, StreamOptions.FOLLOW_PRESET)
+        assertEquals(
+            listOf(0, 30, 60, 120, 144, 165),
+            StreamOptions.FPS.map { it.value },
+        )
+        assertEquals(
+            listOf(0, 45, 55, 65, 75, 85),
+            StreamOptions.QUALITY.map { it.value },
+        )
+        assertEquals(
+            listOf(0, 2000, 4000, 8000, 12000, 20000, 30000, 50000),
+            StreamOptions.BITRATE.map { it.value },
+        )
+        assertEquals(StreamSpec.FPS_MAX, 240)
+        assertEquals(640, Preset.LOW.spec.longEdge)
+        assertEquals(30, Preset.LOW.spec.fps)
+        assertEquals(50, Preset.LOW.spec.quality)
+        assertEquals(4000, Preset.LOW.spec.maxBitrateKbps)
+        assertEquals(960, Preset.BALANCED.spec.longEdge)
+        assertEquals(60, Preset.BALANCED.spec.fps)
+        assertEquals(60, Preset.BALANCED.spec.quality)
+        assertEquals(12000, Preset.BALANCED.spec.maxBitrateKbps)
+        assertEquals(1280, Preset.HIGH.spec.longEdge)
+        assertEquals(60, Preset.HIGH.spec.fps)
+        assertEquals(70, Preset.HIGH.spec.quality)
+        assertEquals(25000, Preset.HIGH.spec.maxBitrateKbps)
+    }
+
+    @Test
+    fun streamOptions_resolveSpecCoversPresetOverridesAndCaps() {
+        // follow-preset → the preset spec itself
+        val base = StreamOptions.resolveSpec(Preset.BALANCED, 0, 0, 0)
+        assertEquals(Preset.BALANCED.spec, base)
+        // explicit values override the preset
+        val tuned = StreamOptions.resolveSpec(Preset.BALANCED, 165, 75, 20000)
+        assertEquals("custom", tuned.preset)
+        assertEquals(165, tuned.fps)
+        assertEquals(75, tuned.quality)
+        assertEquals(20000, tuned.maxBitrateKbps)
+        assertEquals(960, tuned.longEdge)
+        // fps is capped by the host capture backend (root screencap = 15 fps)
+        val capped = StreamOptions.resolveSpec(Preset.BALANCED, 144, 0, 0, maxFps = 15)
+        assertEquals(15, capped.fps)
+        assertEquals("custom", capped.preset)
+        // a non-root host capped at 60 fps refuses 144
+        val nonRoot = StreamOptions.resolveSpec(Preset.BALANCED, 144, 0, 0, maxFps = 60)
+        assertEquals(60, nonRoot.fps)
+    }
+
+    private fun capsWithMaxFps(maxFps: Int): Capabilities = Capabilities(
+        backend = BackendCapabilities(Mode.AUTO, BackendKind.NONROOT, false, null, true),
+        capture = CaptureCapabilities(CaptureBackendKind.MEDIA_PROJECTION, maxFps, 1920, false),
+        input = InputCapabilities.NONE,
+    )
+
+    @Test
+    fun streamOptions_fpsAvailabilityTracksCaptureCapability() {
+        val root = capsWithMaxFps(15)
+        val nonRoot = capsWithMaxFps(60)
+        val highEnd = capsWithMaxFps(240)
+        assertTrue(StreamOptions.fpsEnabled(StreamOptions.FPS.first(), nonRoot))
+        assertFalse(StreamOptions.fpsEnabled(StreamOptions.FPS.first { it.value == 30 }, root))
+        assertTrue(StreamOptions.fpsEnabled(StreamOptions.FPS.first { it.value == 30 }, nonRoot))
+        assertTrue(StreamOptions.fpsEnabled(StreamOptions.FPS.first { it.value == 60 }, nonRoot))
+        assertFalse(StreamOptions.fpsEnabled(StreamOptions.FPS.first { it.value == 120 }, nonRoot))
+        assertTrue(StreamOptions.fpsEnabled(StreamOptions.FPS.first { it.value == 165 }, highEnd))
+        // the relay limit (limits.max_stream_fps) also caps what the UI offers
+        assertEquals(120, StreamOptions.effectiveMaxFps(highEnd, 120))
+        assertFalse(StreamOptions.fpsEnabled(StreamOptions.FPS.first { it.value == 144 }, highEnd, 120))
+        assertTrue(StreamOptions.fpsEnabled(StreamOptions.FPS.first { it.value == 120 }, highEnd, 120))
     }
 
     @Test

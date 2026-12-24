@@ -456,7 +456,8 @@ async fn open_session(_s: &TestServer, p: &Paired, host: &mut Ws, ctrl: &mut Ws)
         assert_eq!(opened["payload"]["host"]["platform"], "windows");
         assert_eq!(opened["payload"]["controller"]["controller_id"], p.ctrl_id);
         assert_eq!(opened["payload"]["limits"]["max_frame_bytes"], 524_288);
-        assert_eq!(opened["payload"]["limits"]["max_stream_fps"], 20);
+        assert_eq!(opened["payload"]["limits"]["max_stream_fps"], 240);
+        assert_eq!(opened["payload"]["limits"]["max_bitrate_kbps"], 200_000);
         assert_eq!(opened["payload"]["limits"]["max_input_msg_per_sec"], 60);
         assert_eq!(opened["payload"]["stream"]["preset"], "balanced");
         assert_eq!(opened["payload"]["stream"]["fps"], 10);
@@ -531,21 +532,26 @@ async fn static_hosting_spa_fallback_and_api_404() {
         .header("content-security-policy")
         .unwrap()
         .contains("default-src 'self'"));
+    // Static PWA responses must never be cached by the browser / Cloudflare edge.
+    assert_eq!(r.header("cache-control"), Some("no-cache"));
 
     // SPA deep link → index.html fallback
     let r = http(s.addr, "GET", "/pair/ABC123", &[], None).await;
     assert_eq!(r.status, 200);
     assert!(r.body.contains("id=\"app\""));
+    assert_eq!(r.header("cache-control"), Some("no-cache"));
 
     let r = http(s.addr, "GET", "/app.js", &[], None).await;
     assert_eq!(r.status, 200);
     assert!(r.body.contains("console.log"));
+    assert_eq!(r.header("cache-control"), Some("no-cache"));
 
-    // Unknown API route → JSON 404, never SPA fallback
+    // Unknown API route → JSON 404, never SPA fallback (and no no-cache override)
     let r = http(s.addr, "GET", "/api/v1/nope", &[], None).await;
     assert_eq!(r.status, 404);
     assert_eq!(r.json()["error"]["code"], "NOT_FOUND");
     assert!(r.header("content-security-policy").is_some());
+    assert!(r.header("cache-control").is_none());
 
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -1693,14 +1699,17 @@ async fn mode_set_and_stream_configure_validation() {
     let e = ctrl.expect_error("INVALID_REQUEST").await;
     assert_eq!(e["payload"]["ref"], "m-bad");
 
-    // stream.configure validation failures → INVALID_REQUEST
+    // stream.configure validation failures → INVALID_REQUEST (PROTOCOL.md §9 v1.5 ranges)
     for (id, payload) in [
-        ("sc-fps", json!({"fps": 21, "long_edge": 1280, "quality": 70})),
+        ("sc-fps", json!({"fps": 241, "long_edge": 1280, "quality": 70})),
         ("sc-fps0", json!({"fps": 0, "long_edge": 1280, "quality": 70})),
         ("sc-edge", json!({"fps": 10, "long_edge": 100, "quality": 70})),
         ("sc-q", json!({"fps": 10, "long_edge": 1280, "quality": 90})),
         ("sc-preset", json!({"fps": 10, "long_edge": 1280, "quality": 70, "preset": "ultra"})),
         ("sc-type", json!({"fps": "fast", "long_edge": 1280, "quality": 70})),
+        ("sc-br-hi", json!({"fps": 60, "long_edge": 1280, "quality": 70, "max_bitrate_kbps": 200_001})),
+        ("sc-br-neg", json!({"fps": 60, "long_edge": 1280, "quality": 70, "max_bitrate_kbps": -1})),
+        ("sc-br-type", json!({"fps": 60, "long_edge": 1280, "quality": 70, "max_bitrate_kbps": "12M"})),
     ] {
         ctrl.send_json(&json!({"type": "stream.configure", "id": id, "session_id": sid, "payload": payload}))
             .await;
@@ -1708,18 +1717,24 @@ async fn mode_set_and_stream_configure_validation() {
         assert_eq!(e["payload"]["ref"], id);
     }
 
-    // 5 stream.configure per second per session → 6th is RATE_LIMITED
-    for i in 0..5 {
+    // 5 stream.configure per second per session → 6th is RATE_LIMITED.
+    // High-refresh fps (120/144/165) and the bitrate cap are forwarded verbatim.
+    for (i, (fps, kbps)) in [(120, 8000), (144, 18_000), (165, 0), (60, 200_000), (240, 12_000)]
+        .into_iter()
+        .enumerate()
+    {
         ctrl.send_json(&json!({
             "type": "stream.configure", "id": format!("sc-{i}"), "session_id": sid,
-            "payload": {"fps": 12, "long_edge": 1280, "quality": 65}
+            "payload": {"fps": fps, "long_edge": 1280, "quality": 65, "max_bitrate_kbps": kbps}
         }))
         .await;
-        host.expect("stream.configure").await;
+        let fwd = host.expect("stream.configure").await;
+        assert_eq!(fwd["payload"]["fps"], fps);
+        assert_eq!(fwd["payload"]["max_bitrate_kbps"], kbps);
     }
     ctrl.send_json(&json!({
         "type": "stream.configure", "id": "sc-over", "session_id": sid,
-        "payload": {"fps": 12, "long_edge": 1280, "quality": 65}
+        "payload": {"fps": 60, "long_edge": 1280, "quality": 65, "max_bitrate_kbps": 12000}
     }))
     .await;
     let e = ctrl.expect_error("RATE_LIMITED").await;
@@ -2597,4 +2612,180 @@ async fn optional_accounts_bind_ownership_when_presented() {
         .audit("pair_code_claim_ok")
         .iter()
         .any(|e| e.detail["user_id"] == user_a.as_str()));
+}
+
+// ---------------------------------------------------------------------------
+// P2P signalling (PROTOCOL.md §10, v1.5)
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn p2p_signalling_forwarded_and_guarded() {
+    let s = TestServer::start(Config::for_tests()).await;
+    let p = paired(&s, "10.9.0.1").await;
+    let p2 = paired(&s, "10.9.0.2").await;
+    let mut host = ws_host(&s, &p).await;
+    let mut ctrl = ws_ctrl(&s, &p).await;
+    let sid = open_session(&s, &p, &mut host, &mut ctrl).await;
+
+    // controller → host: p2p.offer, SDP body forwarded verbatim (~7 KB, above the
+    // old 8 KB intuition but below the 64 KiB control limit).
+    let sdp = "v=0\r\no=- 1 2 IN IP4 127.0.0.1\r\ns=-\r\nt=0 0\r\n".repeat(200);
+    assert!(sdp.len() > 4096 && sdp.len() < 65_536, "sdp len {}", sdp.len());
+    ctrl.send_json(&json!({
+        "type": "p2p.offer", "id": "po-1", "session_id": sid,
+        "payload": {"session_id": sid, "sdp": {"type": "offer", "sdp": sdp}}
+    }))
+    .await;
+    let offer = host.expect("p2p.offer").await;
+    assert_eq!(offer["id"], "po-1");
+    assert_eq!(offer["session_id"], sid);
+    assert_eq!(offer["payload"]["session_id"], sid);
+    assert_eq!(offer["payload"]["sdp"]["type"], "offer");
+    assert_eq!(offer["payload"]["sdp"]["sdp"], sdp);
+    assert!(offer["ts"].as_i64().is_some());
+
+    // host → controller: p2p.answer
+    host.send_json(&json!({
+        "type": "p2p.answer", "id": "pa-1", "session_id": sid,
+        "payload": {"session_id": sid, "sdp": {"type": "answer", "sdp": "v=0\r\nanswer"}}
+    }))
+    .await;
+    let answer = ctrl.expect("p2p.answer").await;
+    assert_eq!(answer["id"], "pa-1");
+    assert_eq!(answer["session_id"], sid);
+    assert_eq!(answer["payload"]["sdp"]["type"], "answer");
+
+    // p2p.ice both directions; candidate may be null (end-of-candidates)
+    ctrl.send_json(&json!({
+        "type": "p2p.ice", "id": "pi-1", "session_id": sid,
+        "payload": {"session_id": sid, "candidate": {
+            "candidate": "candidate:1 1 udp 2122260223 192.168.1.2 50000 typ host",
+            "sdpMid": "0", "sdpMLineIndex": 0, "usernameFragment": "abcd"
+        }}
+    }))
+    .await;
+    let ice_c = host.expect("p2p.ice").await;
+    assert_eq!(ice_c["payload"]["candidate"]["sdpMid"], "0");
+    assert_eq!(ice_c["payload"]["candidate"]["sdpMLineIndex"], 0);
+    assert_eq!(ice_c["payload"]["candidate"]["usernameFragment"], "abcd");
+
+    host.send_json(&json!({
+        "type": "p2p.ice", "id": "pi-2", "session_id": sid,
+        "payload": {"session_id": sid, "candidate": null}
+    }))
+    .await;
+    let ice_h = ctrl.expect("p2p.ice").await;
+    assert!(ice_h["payload"]["candidate"].is_null());
+
+    // p2p.failed both directions
+    host.send_json(&json!({
+        "type": "p2p.failed", "id": "pf-1", "session_id": sid,
+        "payload": {"session_id": sid, "reason": "ice_failed"}
+    }))
+    .await;
+    let failed = ctrl.expect("p2p.failed").await;
+    assert_eq!(failed["payload"]["reason"], "ice_failed");
+
+    // wrong direction: host may not send p2p.offer, controller may not send p2p.answer
+    host.send_json(&json!({
+        "type": "p2p.offer", "id": "po-h", "session_id": sid,
+        "payload": {"session_id": sid, "sdp": {"type": "offer", "sdp": "v=0"}}
+    }))
+    .await;
+    let e = host.expect_error("FORBIDDEN").await;
+    assert_eq!(e["payload"]["ref"], "po-h");
+    ctrl.send_json(&json!({
+        "type": "p2p.answer", "id": "pa-c", "session_id": sid,
+        "payload": {"session_id": sid, "sdp": {"type": "answer", "sdp": "v=0"}}
+    }))
+    .await;
+    let e = ctrl.expect_error("FORBIDDEN").await;
+    assert_eq!(e["payload"]["ref"], "pa-c");
+
+    // missing session_id → INVALID_REQUEST
+    ctrl.send_json(&json!({
+        "type": "p2p.offer", "id": "po-x",
+        "payload": {"sdp": {"type": "offer", "sdp": "v=0"}}
+    }))
+    .await;
+    let e = ctrl.expect_error("INVALID_REQUEST").await;
+    assert_eq!(e["payload"]["ref"], "po-x");
+
+    // payload.session_id disagreeing with the envelope → INVALID_REQUEST
+    ctrl.send_json(&json!({
+        "type": "p2p.offer", "id": "po-m", "session_id": sid,
+        "payload": {"session_id": "ses_0000000000000000", "sdp": {"type": "offer", "sdp": "v=0"}}
+    }))
+    .await;
+    let e = ctrl.expect_error("INVALID_REQUEST").await;
+    assert_eq!(e["payload"]["ref"], "po-m");
+
+    // unknown session → SESSION_NOT_FOUND
+    ctrl.send_json(&json!({
+        "type": "p2p.offer", "id": "po-y", "session_id": "ses_0000000000000000",
+        "payload": {"session_id": "ses_0000000000000000", "sdp": {"type": "offer", "sdp": "v=0"}}
+    }))
+    .await;
+    let e = ctrl.expect_error("SESSION_NOT_FOUND").await;
+    assert_eq!(e["payload"]["ref"], "po-y");
+
+    // non-member (another paired controller) → FORBIDDEN + close 4006
+    let mut outsider = ws_ctrl(&s, &p2).await;
+    outsider
+        .send_json(&json!({
+            "type": "p2p.offer", "id": "po-o", "session_id": sid,
+            "payload": {"session_id": sid, "sdp": {"type": "offer", "sdp": "v=0"}}
+        }))
+        .await;
+    let e = outsider.expect_error("FORBIDDEN").await;
+    assert_eq!(e["payload"]["ref"], "po-o");
+    outsider.expect_close(4006).await;
+    assert!(s
+        .audit("forbidden_route")
+        .iter()
+        .any(|x| x.detail["scope"] == "p2p.offer"));
+
+    // the rejected messages did not disturb the session: signalling still flows
+    ctrl.send_json(&json!({
+        "type": "p2p.failed", "id": "pf-2", "session_id": sid,
+        "payload": {"session_id": sid, "reason": "closed"}
+    }))
+    .await;
+    let f = host.expect("p2p.failed").await;
+    assert_eq!(f["payload"]["reason"], "closed");
+}
+
+#[tokio::test]
+async fn stream_state_and_configure_keep_bitrate_fields() {
+    let s = TestServer::start(Config::for_tests()).await;
+    let p = paired(&s, "10.9.1.1").await;
+    let mut host = ws_host(&s, &p).await;
+    let mut ctrl = ws_ctrl(&s, &p).await;
+    let sid = open_session(&s, &p, &mut host, &mut ctrl).await;
+
+    // stream.configure carries max_bitrate_kbps through to the host
+    ctrl.send_json(&json!({
+        "type": "stream.configure", "id": "sc-br", "session_id": sid,
+        "payload": {"preset": "high", "max_bitrate_kbps": 25000}
+    }))
+    .await;
+    let fwd = host.expect("stream.configure").await;
+    assert_eq!(fwd["payload"]["preset"], "high");
+    assert_eq!(fwd["payload"]["max_bitrate_kbps"], 25000);
+
+    // stream.state with the new v1.5 fields reaches the controller intact
+    host.send_json(&json!({
+        "type": "stream.state", "id": "ss-1", "session_id": sid,
+        "payload": {
+            "preset": "high", "long_edge": 1280, "fps": 60, "quality": 70,
+            "actual_fps": 59, "actual_kbps": 18432, "max_bitrate_kbps": 25000,
+            "frame_seq": 120, "dropped": 2, "adaptive": "none"
+        }
+    }))
+    .await;
+    let st = ctrl.expect("stream.state").await;
+    assert_eq!(st["payload"]["actual_fps"], 59);
+    assert_eq!(st["payload"]["actual_kbps"], 18_432);
+    assert_eq!(st["payload"]["max_bitrate_kbps"], 25_000);
+    assert_eq!(st["payload"]["fps"], 60);
 }

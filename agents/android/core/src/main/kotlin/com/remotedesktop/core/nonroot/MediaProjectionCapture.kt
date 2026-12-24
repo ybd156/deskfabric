@@ -4,6 +4,7 @@ import android.content.Context
 import com.remotedesktop.core.backend.CaptureBackend
 import com.remotedesktop.core.protocol.CaptureCapabilities
 import com.remotedesktop.core.backend.EncodedFrame
+import com.remotedesktop.core.backend.JpegReencoder
 import com.remotedesktop.core.backend.NonRootCapabilities
 import com.remotedesktop.core.protocol.BackendError
 import com.remotedesktop.core.protocol.CaptureBackendKind
@@ -60,11 +61,14 @@ class MediaProjectionCapture(
         val bmp = session.grabBitmap()
             ?: throw BackendError("capture_failed", "no MediaProjection frame available", null)
         return try {
-            encoder.encode(bmp, spec.longEdge, spec.quality)
+            // The session reuses its capture buffers across frames, so do not recycle them here.
+            encoder.encode(bmp, spec.longEdge, spec.quality, recycleSrc = false)
         } catch (e: Exception) {
             throw BackendError("capture_failed", "JPEG encode failed: ${e.message}", null)
         }
     }
+
+    override fun reencode(frame: EncodedFrame, quality: Int): EncodedFrame? = JpegReencoder.reencode(frame, quality)
 
     override fun capabilities(): CaptureCapabilities = NonRootCapabilities.CAPTURE
 

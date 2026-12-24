@@ -12,7 +12,7 @@ use rd_protocol::frame::{build_frame, validate_frame};
 use rd_protocol::input::PointerButton;
 use serde_json::{json, Value};
 
-use crate::capture::{fit_long_edge, CaptureBackend, GdiCapture};
+use crate::capture::{self, fit_long_edge};
 use crate::display;
 use crate::dpi;
 use crate::encode::encode_jpeg_bgra;
@@ -136,7 +136,7 @@ pub fn run_selftest(opts: &SelftestOpts) -> i32 {
     let mut capture_stats = Value::Null;
     let mut encode_stats = Value::Null;
     let mut last_bgra: Option<(u32, u32, Vec<u8>)> = None;
-    match GdiCapture::new(opts.long_edge) {
+    match capture::create_best(opts.long_edge) {
         Err(e) => {
             checks.push(Check {
                 name: "capture_open",
@@ -144,17 +144,22 @@ pub fn run_selftest(opts: &SelftestOpts) -> i32 {
                 detail: e,
             });
         }
-        Ok(mut cap) => {
+        Ok((mut cap, fallback)) => {
             checks.push(Check {
                 name: "capture_open",
                 ok: true,
                 detail: format!(
-                    "backend={} source={}x{} output={}x{}",
+                    "backend={} source={}x{} output={}x{} max_fps={}{}",
                     cap.name(),
                     cap.source_size().0,
                     cap.source_size().1,
                     cap.output_size().0,
-                    cap.output_size().1
+                    cap.output_size().1,
+                    capture::max_fps_for(cap.name()),
+                    fallback
+                        .as_ref()
+                        .map(|r| format!(" (gdi fallback: {r})"))
+                        .unwrap_or_default()
                 ),
             });
             // warm-up frame (first GDI capture can be slow)
@@ -165,14 +170,17 @@ pub fn run_selftest(opts: &SelftestOpts) -> i32 {
             let mut frame_bytes: Vec<usize> = Vec::new();
             let mut frames_ok = 0u32;
             let mut frames_bad: Vec<String> = Vec::new();
-            let mut dims = (0u32, 0u32);
+            let mut dims = cap.output_size();
             let mut seq: u32 = 0;
+            let mut unchanged = 0u32;
+            let mut capture_errors = 0u32;
 
             for _ in 0..opts.frames.max(1) {
                 let t0 = Instant::now();
                 let src = match cap.capture() {
                     Ok(s) => s,
                     Err(e) => {
+                        capture_errors += 1;
                         frames_bad.push(format!("capture: {e}"));
                         continue;
                     }
@@ -181,7 +189,9 @@ pub fn run_selftest(opts: &SelftestOpts) -> i32 {
                 let (w, h, bgra) = match src {
                     crate::capture::FrameSource::Fresh { width, height, bgra } => (width, height, bgra),
                     crate::capture::FrameSource::Unchanged => {
-                        frames_bad.push("capture returned Unchanged".into());
+                        // DXGI reports Unchanged on a static desktop: not an error.
+                        unchanged += 1;
+                        std::thread::sleep(std::time::Duration::from_millis(16));
                         continue;
                     }
                 };
@@ -218,12 +228,16 @@ pub fn run_selftest(opts: &SelftestOpts) -> i32 {
                 opts.long_edge,
             );
             let dims_ok = dims == expected || dims == (metrics.primary_width, metrics.primary_height);
-            let all_valid = frames_ok as usize == capture_ms.len() && !capture_ms.is_empty();
+            let all_valid = (frames_ok as usize == capture_ms.len() && !capture_ms.is_empty())
+                || (frames_ok == 0
+                    && capture_ms.is_empty()
+                    && capture_errors == 0
+                    && unchanged > 0);
             checks.push(Check {
                 name: "capture_frames",
                 ok: all_valid,
                 detail: format!(
-                    "{frames_ok}/{} frames built+validated, dims={}x{}, jpeg avg={} bytes",
+                    "{frames_ok}/{} frames built+validated, unchanged_ticks={unchanged}, dims={}x{}, jpeg avg={} bytes",
                     capture_ms.len(),
                     dims.0,
                     dims.1,
@@ -258,6 +272,9 @@ pub fn run_selftest(opts: &SelftestOpts) -> i32 {
                 "jpeg_bytes_avg": frame_bytes.iter().sum::<usize>() / frame_bytes.len().max(1),
                 "jpeg_bytes_min": frame_bytes.iter().min().copied().unwrap_or(0),
                 "jpeg_bytes_max": frame_bytes.iter().max().copied().unwrap_or(0),
+                "unchanged_ticks": unchanged,
+                "backend": cap.name(),
+                "max_fps": capture::max_fps_for(cap.name()),
             });
 
             // Encode-only timing on the last captured frame (5 runs, best-of).

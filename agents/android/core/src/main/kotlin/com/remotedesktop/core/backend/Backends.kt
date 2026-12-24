@@ -60,6 +60,12 @@ interface CaptureBackend {
     /** One frame; throws [BackendError] when the frame could not be produced. */
     fun captureFrame(): EncodedFrame
 
+    /**
+     * Re-encode an already captured frame at a lower JPEG [quality] (bitrate budget).
+     * Returns null when the backend cannot re-encode or the encode failed.
+     */
+    fun reencode(frame: EncodedFrame, quality: Int): EncodedFrame? = null
+
     fun capabilities(): CaptureCapabilities
 }
 
@@ -85,6 +91,9 @@ interface HostBackend {
 
     fun captureFrame(): EncodedFrame
 
+    /** Re-encode an already captured frame at a lower JPEG [quality]; null when unsupported. */
+    fun reencode(frame: EncodedFrame, quality: Int): EncodedFrame? = null
+
     fun dispatch(action: InputAction)
 
     val captureCapabilities: CaptureCapabilities
@@ -98,7 +107,9 @@ interface FrameEncoder {
 
 /** Root capability table (ARCHITECTURE §5.4 / PROTOCOL §6.2; matches the t3 reference model). */
 object RootCapabilities {
-    const val MAX_FPS = 15
+    /** Root `screencap` capture is slow (one PNG per command), so it stays at 15 fps. */
+    const val ROOT_MAX_FPS = 15
+    const val MAX_FPS = ROOT_MAX_FPS
     const val MAX_LONG_EDGE = 1280
 
     val POINTER: List<String> = listOf("click", "scroll", "drag")
@@ -129,7 +140,9 @@ object RootCapabilities {
  * - No AccessibilityService → no input at all (`input` = none), capture stays MediaProjection.
  */
 object NonRootCapabilities {
-    const val MAX_FPS = 15
+    /** MediaProjection capture can sustain 60 fps (protocol v1.5). */
+    const val NONROOT_MAX_FPS = 60
+    const val MAX_FPS = NONROOT_MAX_FPS
     const val MAX_LONG_EDGE = 1280
     const val MIN_API_FOR_DPAD = 31
     const val MIN_API_LEVEL = 28

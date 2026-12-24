@@ -91,7 +91,10 @@ test('session-scoped envelopes carry session_id', () => {
 
   const sc = P.streamConfigureEnvelope(sid, { preset: 'low' }, 's1');
   assert.equal(sc.type, 'stream.configure');
-  assert.deepEqual(sc.payload, { preset: 'low' });
+  // Every configure carries the COMPLETE spec (preset base + all fields).
+  assert.deepEqual(sc.payload, { preset: 'low', fps: 30, long_edge: 640, quality: 50, max_bitrate_kbps: 4000 });
+  const sc2 = P.streamConfigureEnvelope(sid, { preset: 'balanced', fps: 120, quality: 85, max_bitrate_kbps: 0 }, 's2');
+  assert.deepEqual(sc2.payload, { preset: 'balanced', fps: 120, long_edge: 960, quality: 85, max_bitrate_kbps: 0 });
 });
 
 test('pingEnvelope keeps echo for RTT', () => {
@@ -170,4 +173,54 @@ test('protocol constants: input rate + text limits are within relay limits', () 
   assert.equal(P.LIMITS.maxFrameBytes, 524288);
   assert.equal(P.LIMITS.maxControlBytes, 65536);
   assert.equal(P.LIMITS.helloTimeoutMs, 5000);
+});
+
+test('stream v1.5 presets: low/balanced/high carry fps, long_edge, quality, max_bitrate_kbps', () => {
+  assert.deepEqual({ ...P.PRESETS.low }, { preset: 'low', fps: 30, long_edge: 640, quality: 50, max_bitrate_kbps: 4000 });
+  assert.deepEqual({ ...P.PRESETS.balanced }, { preset: 'balanced', fps: 60, long_edge: 960, quality: 60, max_bitrate_kbps: 12000 });
+  assert.deepEqual({ ...P.PRESETS.high }, { preset: 'high', fps: 60, long_edge: 1280, quality: 70, max_bitrate_kbps: 25000 });
+  assert.equal(P.PRESET_LABELS.low, '流畅 640p·30fps');
+  assert.equal(P.PRESET_LABELS.balanced, '均衡 960p·60fps');
+  assert.equal(P.PRESET_LABELS.high, '清晰 1280p·60fps');
+  assert.deepEqual({ ...P.presetFor('nope') }, { ...P.PRESETS.balanced });
+  assert.equal(P.LIMITS.maxStreamFps, 240);
+  assert.equal(P.LIMITS.maxBitrateKbps, 200000);
+});
+
+test('stream v1.5 options: standard fps list, quality list, bitrate list (0 = unlimited)', () => {
+  assert.deepEqual([...P.FPS_OPTIONS], [30, 60, 120, 144, 165]);
+  assert.deepEqual(P.QUALITY_OPTIONS.map((o) => o.value), [45, 55, 65, 75, 85]);
+  for (const o of P.QUALITY_OPTIONS) assert.ok(o.label.includes(String(o.value)), o.label);
+  assert.deepEqual(P.BITRATE_OPTIONS.map((o) => o.value), [0, 2000, 4000, 8000, 12000, 20000, 30000, 50000]);
+  assert.equal(P.BITRATE_OPTIONS[0].label, '不限');
+});
+
+test('buildStreamSpec: preset base, explicit overrides, clamping, unknown preset → balanced', () => {
+  assert.deepEqual(P.buildStreamSpec(), { preset: 'balanced', fps: 60, long_edge: 960, quality: 60, max_bitrate_kbps: 12000 });
+  assert.deepEqual(P.buildStreamSpec({ preset: 'high', fps: 165 }), { preset: 'high', fps: 165, long_edge: 1280, quality: 70, max_bitrate_kbps: 25000 });
+  assert.deepEqual(P.buildStreamSpec({ preset: 'weird' }), { preset: 'balanced', fps: 60, long_edge: 960, quality: 60, max_bitrate_kbps: 12000 });
+  // clamps: fps 1..240, long_edge 320..1920, quality 40..85, bitrate 0..200000
+  assert.deepEqual(P.buildStreamSpec({ fps: 999, long_edge: 4000, quality: 200, max_bitrate_kbps: 999999 }), { preset: 'balanced', fps: 240, long_edge: 1920, quality: 85, max_bitrate_kbps: 200000 });
+  assert.deepEqual(P.buildStreamSpec({ fps: 0, long_edge: 10, quality: 1, max_bitrate_kbps: -5 }), { preset: 'balanced', fps: 1, long_edge: 320, quality: 40, max_bitrate_kbps: 0 });
+  // wire strings are coerced; empty/garbage falls back to the preset value
+  assert.deepEqual(P.buildStreamSpec({ preset: 'low', fps: '120', quality: '', max_bitrate_kbps: null }), { preset: 'low', fps: 120, long_edge: 640, quality: 50, max_bitrate_kbps: 4000 });
+  assert.deepEqual(P.buildStreamSpec({ preset: 'low', fps: 'abc', quality: 'x' }), { preset: 'low', fps: 30, long_edge: 640, quality: 50, max_bitrate_kbps: 4000 });
+  // 0 bitrate means unlimited and is NOT replaced by the preset default
+  assert.equal(P.buildStreamSpec({ preset: 'high', max_bitrate_kbps: 0 }).max_bitrate_kbps, 0);
+});
+
+test('maxFpsFor / maxBitrateFor / formatBitrate / describeStreamSpec', () => {
+  assert.equal(P.maxFpsFor({ max_stream_fps: 240 }, { capture: { max_fps: 60 } }), 60);
+  assert.equal(P.maxFpsFor({ max_stream_fps: 120 }, { capture: { max_fps: 165 } }), 120);
+  assert.equal(P.maxFpsFor(null, null), 240);
+  assert.equal(P.maxFpsFor({ max_stream_fps: 240 }, { capture: {} }), 240);
+  assert.equal(P.maxBitrateFor({ max_bitrate_kbps: 50000 }), 50000);
+  assert.equal(P.maxBitrateFor(null), 200000);
+  assert.equal(P.formatBitrate(12000), '12.0 Mbps');
+  assert.equal(P.formatBitrate(800), '800 kbps');
+  assert.equal(P.formatBitrate(0), '0 kbps');
+  assert.equal(P.formatBitrate(null), '—');
+  const d = P.describeStreamSpec({ preset: 'high', fps: 120 });
+  assert.ok(d.includes('120 fps') && d.includes('1280') && d.includes('25 Mbps'), d);
+  assert.ok(P.describeStreamSpec({ preset: 'low', max_bitrate_kbps: 0 }).includes('不限'));
 });

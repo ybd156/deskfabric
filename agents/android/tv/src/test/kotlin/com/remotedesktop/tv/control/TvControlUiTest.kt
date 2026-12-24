@@ -11,6 +11,9 @@ import com.remotedesktop.core.protocol.InputCapabilities
 import com.remotedesktop.core.protocol.KeyInjection
 import com.remotedesktop.core.protocol.Mode
 import com.remotedesktop.core.protocol.Preset
+import com.remotedesktop.core.protocol.StreamOption
+import com.remotedesktop.core.protocol.StreamOptions
+import com.remotedesktop.core.protocol.StreamSpec
 import com.remotedesktop.core.protocol.TextInjection
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -187,6 +190,52 @@ class TvControlUiTest {
     fun onlineLabel_distinguishesOnline() {
         assertEquals("在线", TvControlUi.onlineLabel(true))
         assertEquals("离线", TvControlUi.onlineLabel(false))
+    }
+
+    // ---- stream option selectors -----------------------------------------------------------
+
+    @Test
+    fun nextOption_cyclesAndSkipsDisabledOptions() {
+        val options = StreamOptions.FPS
+        // "follow preset" → next enabled option
+        assertEquals(30, TvControlUi.nextOption(options, 0)!!.value)
+        // last option wraps around to the first one
+        assertEquals(0, TvControlUi.nextOption(options, 165)!!.value)
+        // host capture caps at 15 fps → only "follow preset" stays selectable
+        assertEquals(0, TvControlUi.nextOption(options, 0) { it.value <= 15 }!!.value)
+        // host capture caps at 60 fps → 120/144/165 are skipped
+        assertEquals(30, TvControlUi.nextOption(options, 0) { it.value <= 60 }!!.value)
+        assertEquals(60, TvControlUi.nextOption(options, 30) { it.value <= 60 }!!.value)
+        assertEquals(0, TvControlUi.nextOption(options, 60) { it.value <= 60 }!!.value)
+        // nothing selectable → null
+        assertNull(TvControlUi.nextOption(options, 0) { false })
+        assertNull(TvControlUi.nextOption(emptyList<StreamOption>(), 0))
+    }
+
+    @Test
+    fun optionButtonLabel_showsCurrentChoice() {
+        assertEquals(
+            "帧率：跟随预设 ▾",
+            TvControlUi.optionButtonLabel("帧率", StreamOptions.FPS, StreamOptions.FOLLOW_PRESET),
+        )
+        assertEquals("帧率：60 fps ▾", TvControlUi.optionButtonLabel("帧率", StreamOptions.FPS, 60))
+        assertEquals("画质：高清 65 ▾", TvControlUi.optionButtonLabel("画质", StreamOptions.QUALITY, 65))
+        assertEquals("码率：12 Mbps ▾", TvControlUi.optionButtonLabel("码率", StreamOptions.BITRATE, 12000))
+    }
+
+    @Test
+    fun streamSummary_includesResolutionFpsAndKbps() {
+        assertNull(TvControlUi.streamSummary(null, 0.0, 0))
+        val s = TvControlUi.streamSummary(StreamSpec("balanced", 960, 60, 60, 12000), 58.2, 8420)!!
+        assertTrue(s.contains("均衡"))
+        assertTrue(s.contains("960px"))
+        assertTrue(s.contains("60fps"))
+        assertTrue(s.contains("58.2"))
+        assertTrue(s.contains("8420kbps"))
+        val idle = TvControlUi.streamSummary(StreamSpec("custom", 1280, 120, 75, 0), 0.0, 0)!!
+        assertTrue(idle.startsWith("custom"))
+        assertTrue(idle.contains("120fps"))
+        assertFalse(idle.contains("kbps"))
     }
 
     @Test

@@ -44,7 +44,7 @@
 | 越权路由 | controller B 访问 A 的 host；controller 发二进制帧 | relay 基于配对关系+会话表强制校验方向与成员（§6） |
 | 会话劫持 | 复用旧 `session_id` 或伪造 `controller_id` | `session_id` 由 relay CSPRNG 生成且绑定 WS 身份；关闭即作废；hello 的 `controller_id` 必须与 token 绑定（PROTOCOL §5.1、§5.4） |
 | 输入注入滥用 | 非法坐标/未知动作/超大文本/字段注入 root 命令 | 协议白名单 + 范围校验（relay 与 host 双重）；root 后端 argv 级白名单，禁止 shell 拼接（§7、ARCHITECTURE §5.2） |
-| DoS | 巨型帧、消息洪泛、无限缓冲、配对码刷取 | 64 KiB/512 KiB/1 MiB 上限；令牌桶限流（input 60/s）；drop-oldest 有界队列；REST 限流（PROTOCOL §12） |
+| DoS | 巨型帧、消息洪泛、无限缓冲、配对码刷取 | 64 KiB/512 KiB/1 MiB 上限；帧率硬上限 240 fps、码率上限 200000 kbps（`stream.configure` 越界 → `INVALID_REQUEST`，PROTOCOL §9）；令牌桶限流（input 60/s）；drop-oldest 有界队列；REST 限流（PROTOCOL §13） |
 | 跨源劫持（CSWSH） | 恶意网页在用户浏览器向 relay 建 WS | WS 握手校验 `Origin`：默认仅同源，额外源由 `RELAY_ALLOWED_ORIGINS` 显式配置；token 不放 cookie，攻击页拿不到 token（§4.4） |
 | XSS（PWA） | 设备名/错误信息注入 HTML | DOM 只用 `textContent`/属性赋值，禁止 `innerHTML` 拼接外部字符串；无第三方脚本/无 CDN；CSP（§9.3） |
 | 恶意 host | 发送畸形帧耗尽 controller 内存 | 帧头校验 + 上限；controller 渲染前校验尺寸；`createImageBitmap` 失败丢弃 |
@@ -231,7 +231,7 @@ relay 在每个入站消息上按 `(role, 连接身份, session 表中该 sessio
 
 ---
 
-## 10. 安全验收清单（QA 必须逐项 PASS/FAIL 记录，对应 PROTOCOL §13 / ARCHITECTURE §9.2）
+## 10. 安全验收清单（QA 必须逐项 PASS/FAIL 记录，对应 PROTOCOL §14 / ARCHITECTURE §9.2）
 
 | # | 检查 | 期望 |
 |---|---|---|
@@ -256,6 +256,7 @@ relay 在每个入站消息上按 `(role, 连接身份, session 表中该 sessio
 | S-19 | PWA CSP 头存在；无 `innerHTML` 外部数据；SW 不缓存 `/api`、`/ws` | 代码审查 + 响应头检查 PASS |
 | S-20 | 仓库卫生：`git status` / 提交树不含 `.agent-teams/`、`.env`、`target/`、`*.apk`、`data/`、`*.db`、`deploy/cloudflared/run/`、`~/.cloudflared` 凭据、token 模式 | PASS |
 | S-21 | 公网接入（ADR-002）：`RELAY_BIND` 默认 `127.0.0.1`；`RELAY_TRUST_PROXY=1` 只在回环绑定时使用且限流按 XFF 首跳生效；`RELAY_PUBLIC_URL=https://<tunnel-host>` 后 Origin 白名单仍拒非白名单源（403）；`config.yml` 无真实凭据、兜底 404；`run/` 未入库 | 配置/代码审查 + 隧道冒烟（DEPLOY §7.3）PASS；无账号环境记 `TUNNEL_UNAVAILABLE` |
+| S-22 | P2P 信令（`p2p.offer/answer/ice/failed`，PROTOCOL §10）：非会话成员发送；host 发 `p2p.offer` / controller 发 `p2p.answer`；未知或已关闭会话；`payload.session_id` 与信封不一致；SDP 超过控制消息上限 | 非成员 `FORBIDDEN` + close 4006；方向不符 `FORBIDDEN`（连接保持）；会话不存在 `SESSION_NOT_FOUND`；不一致 `INVALID_REQUEST`；超限 `PAYLOAD_TOO_LARGE`；relay 不解析/不改写 SDP 内容（`payload` 原样转发） |
 
 ---
 
@@ -263,6 +264,7 @@ relay 在每个入站消息上按 `(role, 连接身份, session 表中该 sessio
 
 | 限制 | 影响 | 后续 |
 |---|---|---|
+| **P2P 直连（v1.5）**：信令 `p2p.*` 经 WSS 由 relay 转发，relay 看到 SDP / ICE 明文（含候选地址：局域网 IP、STUN 映射的公网地址）；P2P 数据面（DataChannel `frames`）为 **WebRTC DTLS-SRTP 加密**通道，relay 看不到 P2P 流量；是否走 P2P 由两端协商，失败自动回退 WS 中继（中继明文边界同下条） | 本机候选地址会暴露给对端（仅限同一 ACTIVE 会话内的已配对 host/controller）；relay 运营者可见信令元数据（IP/端口）但看不到 P2P 帧内容 | 需要更强隐私时只配置 relay 中继（禁用 P2P）或自建 TURN；后续与 ADR-004 E2E 一起评估 |
 | MVP **无端到端加密**：relay 可见明文帧与输入；默认公网接入（Cloudflare Tunnel）下 **Cloudflare 边缘也能看到明文**（TLS 在边缘终止） | 需信任 relay 运营者与 Cloudflare 边缘；敏感部署用自托管 TLS 反代 | ROADMAP：ADR-004 E2E（噪声协议/X25519 + 帧加密），relay 只做密文路由；ADR-002 §5 |
 | 6 位码 + 300 s TTL 仅适合受信网络 | 公网暴露面需额外接入控制（VPN/反代 IP 白名单/Cloudflare Access/WAF 限流） | DEPLOY §6；后续可加 relay 侧接入码/SSO |
 | quick tunnel（trycloudflare.com）无 SLA、URL 随机、可能 429 | 只适合演示与冒烟 | 正式演示用 named tunnel（DEPLOY §5.2） |

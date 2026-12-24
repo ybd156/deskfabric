@@ -249,19 +249,21 @@ async function main() {
       'session.opened',
       /^ses_[0-9a-f]{16}$/.test(sid) &&
         stream.preset === 'high' &&
-        stream.fps === 15 &&
+        stream.fps === 60 &&
         stream.long_edge === 1280 &&
-        stream.quality === 72,
-      `sid=${sid} stream=${stream.preset}/${stream.fps}fps/${stream.long_edge}px/q${stream.quality}`
+        stream.quality === 70 &&
+        stream.max_bitrate_kbps === 25000,
+      `sid=${sid} stream=${stream.preset}/${stream.fps}fps/${stream.long_edge}px/q${stream.quality}/cap${stream.max_bitrate_kbps}kbps`
     );
     check(
       'session.capabilities',
       caps.input?.keys?.includes('Enter') &&
         caps.input?.pointer?.includes('click') &&
         caps.input?.text === 'sendinput' &&
-        caps.capture?.backend === 'gdi' &&
+        ['dxgi', 'gdi'].includes(caps.capture?.backend) &&
+        [30, 60].includes(caps.capture?.max_fps) &&
         caps.backend?.active === 'nonroot',
-      `capture=${caps.capture?.backend} text=${caps.input?.text} keys=${caps.input?.keys?.length} pointer=${caps.input?.pointer?.join(',')}`
+      `capture=${caps.capture?.backend} max_fps=${caps.capture?.max_fps} text=${caps.input?.text} keys=${caps.input?.keys?.length} pointer=${caps.input?.pointer?.join(',')}`
     );
 
     // ---- 6. frames at 'high' (1280 long edge) ----
@@ -272,7 +274,7 @@ async function main() {
       ? Math.round(highFrames.reduce((a, f) => a + f.h.jpegBytes, 0) / highFrames.length)
       : 0;
     check('frames.valid_high', validateFrames(highFrames), `${highFrames.length} frames ${widthsHigh.join('/')} avg ${jpegAvgHigh} B jpeg, seq ${highFrames[0]?.h.seq}..${highFrames.at(-1)?.h.seq}`);
-    check('frames.fps_high', highFrames.length >= 8, `~${fpsHigh} fps in 2.5 s (target 15)`);
+    check('frames.fps_high', highFrames.length >= 8, `~${fpsHigh} fps in 2.5 s (target 60)`);
     const longEdgeHigh = Math.max(highFrames[0]?.h.width || 0, highFrames[0]?.h.height || 0);
     check('frames.dims_high', longEdgeHigh === 1280, `long edge=${longEdgeHigh}`);
     // §9 adaptive step-down: 1280x800 capture+encode costs ~110 ms here, above
@@ -289,8 +291,11 @@ async function main() {
     const stateHigh = await ctlWs.waitJson('stream.state', { timeoutMs: 4000 });
     check(
       'stream.state_pushed',
-      stateHigh.json.session_id === sid && stateHigh.json.payload.preset === 'high' && typeof stateHigh.json.payload.actual_fps === 'number',
-      `preset=${stateHigh.json.payload.preset} actual_fps=${stateHigh.json.payload.actual_fps} frame_seq=${stateHigh.json.payload.frame_seq} dropped=${stateHigh.json.payload.dropped}`
+      stateHigh.json.session_id === sid &&
+        typeof stateHigh.json.payload.actual_fps === 'number' &&
+        typeof stateHigh.json.payload.actual_kbps === 'number' &&
+        typeof stateHigh.json.payload.max_bitrate_kbps === 'number',
+      `preset=${stateHigh.json.payload.preset} actual_fps=${stateHigh.json.payload.actual_fps} actual_kbps=${stateHigh.json.payload.actual_kbps} max_kbps=${stateHigh.json.payload.max_bitrate_kbps} frame_seq=${stateHigh.json.payload.frame_seq} dropped=${stateHigh.json.payload.dropped}`
     );
 
     // ---- 7. stream.configure → low preset ----
@@ -301,8 +306,11 @@ async function main() {
     });
     check(
       'stream.configure_low',
-      stateLow.json.payload.fps === 8 && stateLow.json.payload.long_edge === 640 && stateLow.json.payload.quality === 55,
-      `fps=${stateLow.json.payload.fps} long_edge=${stateLow.json.payload.long_edge} q=${stateLow.json.payload.quality}`
+      stateLow.json.payload.fps === 30 &&
+        stateLow.json.payload.long_edge === 640 &&
+        stateLow.json.payload.quality === 50 &&
+        stateLow.json.payload.max_bitrate_kbps === 4000,
+      `fps=${stateLow.json.payload.fps} long_edge=${stateLow.json.payload.long_edge} q=${stateLow.json.payload.quality} max_kbps=${stateLow.json.payload.max_bitrate_kbps}`
     );
     // give the pump a moment to switch; drop frames already queued from the
     // previous spec, then collect only frames at the new long edge (640).

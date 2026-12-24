@@ -80,6 +80,8 @@ class NonRootBackend(
 
     override fun captureFrame(): EncodedFrame = capture.captureFrame()
 
+    override fun reencode(frame: EncodedFrame, quality: Int): EncodedFrame? = capture.reencode(frame, quality)
+
     override fun dispatch(action: InputAction) {
         if (!a11y.isEnabled()) {
             throw ActionError(ErrorCode.UNSUPPORTED_ACTION, "accessibility service is not enabled")

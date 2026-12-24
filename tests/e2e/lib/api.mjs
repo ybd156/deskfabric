@@ -161,7 +161,7 @@ export const DEFAULT_CAPS = {
   },
 };
 
-export const DEFAULT_STREAM = { preset: 'balanced', fps: 12, long_edge: 960, quality: 65 };
+export const DEFAULT_STREAM = { preset: 'balanced', fps: 60, long_edge: 960, quality: 60, max_bitrate_kbps: 12000 };
 
 /** Connect WS and perform `hello`. Resolves with the RawWS after hello.ok. */
 export async function wsHello(base, { role, id, token, client, proto = 1, headers, timeoutMs = 5000, path = '/ws', helloId = 'h-1' } = {}) {

@@ -59,15 +59,17 @@ export default [
       assert.equal(p.controller.platform, 'web');
       assert.deepEqual(p.capabilities, DEFAULT_CAPS);
       assert.equal(p.stream.preset, 'balanced');
-      assert.equal(p.stream.fps, 12);
+      assert.equal(p.stream.fps, 60);
       assert.equal(p.stream.long_edge, 960);
-      assert.equal(p.stream.quality, 65);
+      assert.equal(p.stream.quality, 60);
+      assert.equal(p.stream.max_bitrate_kbps, 12000);
       assert.equal(p.stream.actual_fps, 0);
       assert.equal(p.stream.frame_seq, 0);
       assert.equal(p.stream.dropped, 0);
       assert.equal(p.stream.adaptive, 'none');
       assert.equal(p.limits.max_frame_bytes, 524288);
-      assert.equal(p.limits.max_stream_fps, 20);
+      assert.equal(p.limits.max_stream_fps, 240);
+      assert.equal(p.limits.max_bitrate_kbps, 200000);
       assert.equal(p.limits.max_input_msg_per_sec, 60);
       assert.equal(openedH.payload.session_id, undefined); // session_id lives on the envelope
 

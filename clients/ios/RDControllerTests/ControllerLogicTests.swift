@@ -63,32 +63,101 @@ final class ControllerLogicTests: XCTestCase {
     // MARK: - StreamSpec
 
     func testStreamSpecApplyConfigure() {
+        // 协议 v1.5 预设：low 640/30/50/4000，balanced 960/60/60/12000，high 1280/60/70/25000。
+        XCTAssertEqual(StreamSpec.low, StreamSpec(preset: "low", longEdge: 640, fps: 30, quality: 50, maxBitrateKbps: 4000))
+        XCTAssertEqual(StreamSpec.balanced, StreamSpec(preset: "balanced", longEdge: 960, fps: 60, quality: 60, maxBitrateKbps: 12000))
+        XCTAssertEqual(StreamSpec.high, StreamSpec(preset: "high", longEdge: 1280, fps: 60, quality: 70, maxBitrateKbps: 25000))
+        XCTAssertEqual(StreamSpec.fpsMax, 240)
+
         XCTAssertEqual(
             StreamSpec.applyConfigure(preset: "high", fps: nil, longEdge: nil, quality: nil),
             StreamSpec.high
         )
-        let overridden = StreamSpec.applyConfigure(preset: "high", fps: 10, longEdge: nil, quality: nil)
+        let overridden = StreamSpec.applyConfigure(preset: "high", fps: 120, longEdge: nil, quality: nil)
         XCTAssertEqual(overridden?.preset, "custom")
-        XCTAssertEqual(overridden?.fps, 10)
+        XCTAssertEqual(overridden?.fps, 120)
         XCTAssertEqual(overridden?.longEdge, 1280)
+        XCTAssertEqual(overridden?.maxBitrateKbps, 25000)
+
+        let bitrateOverride = StreamSpec.applyConfigure(
+            preset: "low", fps: nil, longEdge: nil, quality: nil, maxBitrateKbps: 8000
+        )
+        XCTAssertEqual(bitrateOverride?.preset, "custom")
+        XCTAssertEqual(bitrateOverride?.maxBitrateKbps, 8000)
+        XCTAssertEqual(bitrateOverride?.fps, 30)
+        XCTAssertEqual(bitrateOverride?.longEdge, 640)
 
         let clamped = StreamSpec.applyConfigure(preset: nil, fps: 999, longEdge: 10, quality: 1)
         XCTAssertEqual(clamped?.fps, StreamSpec.fpsMax)
         XCTAssertEqual(clamped?.longEdge, StreamSpec.longEdgeMin)
         XCTAssertEqual(clamped?.quality, StreamSpec.qualityMin)
+        XCTAssertEqual(clamped?.maxBitrateKbps, StreamSpec.balanced.maxBitrateKbps)
+
+        let clampedBitrate = StreamSpec.applyConfigure(
+            preset: nil, fps: 165, longEdge: nil, quality: nil, maxBitrateKbps: 999_999
+        )
+        XCTAssertEqual(clampedBitrate?.fps, 165)
+        XCTAssertEqual(clampedBitrate?.maxBitrateKbps, StreamSpec.maxBitrateKbpsMax)
 
         XCTAssertNil(StreamSpec.applyConfigure(preset: "ultra", fps: nil, longEdge: nil, quality: nil))
     }
 
+    func testStreamSpecMaxBitrateJSON() {
+        let dict = StreamSpec.high.dict
+        XCTAssertEqual(dict["max_bitrate_kbps"] as? Int, 25000)
+        XCTAssertEqual(dict["fps"] as? Int, 60)
+
+        let parsed = StreamSpec.from([
+            "preset": "custom", "fps": 144, "long_edge": 1280, "quality": 75,
+            "max_bitrate_kbps": 30000,
+        ])
+        XCTAssertEqual(parsed?.fps, 144)
+        XCTAssertEqual(parsed?.quality, 75)
+        XCTAssertEqual(parsed?.maxBitrateKbps, 30000)
+
+        // 旧版 host 不带 max_bitrate_kbps 时缺省为 0（不限）。
+        let legacy = StreamSpec.from(["preset": "balanced", "fps": 60, "long_edge": 960, "quality": 60])
+        XCTAssertEqual(legacy?.maxBitrateKbps, 0)
+    }
+
     func testStreamStateParse() {
         let state = StreamState.parse([
-            "preset": "balanced", "fps": 12, "long_edge": 960, "quality": 65,
-            "actual_fps": 11.5, "frame_seq": 42, "dropped": 3, "adaptive": "none",
+            "preset": "balanced", "fps": 60, "long_edge": 960, "quality": 60,
+            "max_bitrate_kbps": 12000, "actual_kbps": 9500,
+            "actual_fps": 59.5, "frame_seq": 42, "dropped": 3, "adaptive": "none",
         ])
         XCTAssertEqual(state.spec, StreamSpec.balanced)
-        XCTAssertEqual(state.actualFps, 11.5, accuracy: 0.001)
+        XCTAssertEqual(state.actualFps, 59.5, accuracy: 0.001)
         XCTAssertEqual(state.frameSeq, 42)
         XCTAssertEqual(state.dropped, 3)
+        XCTAssertEqual(state.maxBitrateKbps, 12000)
+        XCTAssertEqual(state.actualKbps, 9500)
+
+        // 旧版 host 缺省字段为 0。
+        let legacy = StreamState.parse(["preset": "low", "fps": 30, "long_edge": 640, "quality": 50])
+        XCTAssertEqual(legacy.maxBitrateKbps, 0)
+        XCTAssertEqual(legacy.actualKbps, 0)
+    }
+
+    func testSessionOpenedLimits() {
+        let payload: JSONDict = [
+            "host": ["name": "PC", "platform": "windows"],
+            "controller": ["name": "iOS", "platform": "ios"],
+            "stream": ["preset": "high", "fps": 60, "long_edge": 1280, "quality": 70, "max_bitrate_kbps": 25000],
+            "limits": ["max_frame_bytes": 524288, "max_stream_fps": 240, "max_bitrate_kbps": 100000],
+        ]
+        let env = Envelope(type: MessageType.sessionOpened, sessionId: "ses_1", payload: payload)
+        guard let opened = SessionOpened.from(env) else {
+            return XCTFail("session.opened must parse")
+        }
+        XCTAssertEqual(opened.maxStreamFps, 240)
+        XCTAssertEqual(opened.maxBitrateKbps, 100000)
+        XCTAssertEqual(opened.stream, StreamSpec.high)
+
+        // 缺 limits 时回落 fpsMax。
+        let bare = Envelope(type: MessageType.sessionOpened, sessionId: "ses_2", payload: ["stream": StreamSpec.low.dict])
+        XCTAssertEqual(SessionOpened.from(bare)?.maxStreamFps, StreamSpec.fpsMax)
+        XCTAssertNil(SessionOpened.from(bare)?.maxBitrateKbps)
     }
 
     // MARK: - Envelope / messages
@@ -139,6 +208,24 @@ final class ControllerLogicTests: XCTestCase {
         let configure = ControllerMessages.streamConfigure(sessionId: "s1", id: "c-2", preset: "low")
         XCTAssertEqual(configure?.payload["preset"] as? String, "low")
         XCTAssertEqual(configure?.sessionId, "s1")
+
+        // 完整 spec + 码率字段（协议 v1.5）。
+        let full = ControllerMessages.streamConfigure(
+            sessionId: "s1", id: "s-3", preset: "balanced",
+            fps: 120, longEdge: 960, quality: 65, maxBitrateKbps: 20000
+        )
+        XCTAssertEqual(full?.payload["preset"] as? String, "balanced")
+        XCTAssertEqual(full?.payload["fps"] as? Int, 120)
+        XCTAssertEqual(full?.payload["long_edge"] as? Int, 960)
+        XCTAssertEqual(full?.payload["quality"] as? Int, 65)
+        XCTAssertEqual(full?.payload["max_bitrate_kbps"] as? Int, 20000)
+
+        // 硬上限钳制：fps 240、max_bitrate_kbps 200000。
+        let clamped = ControllerMessages.streamConfigure(
+            sessionId: "s1", id: "s-4", fps: 999, maxBitrateKbps: 999_999
+        )
+        XCTAssertEqual(clamped?.payload["fps"] as? Int, 240)
+        XCTAssertEqual(clamped?.payload["max_bitrate_kbps"] as? Int, 200_000)
     }
 
     func testCredentialsValidation() {

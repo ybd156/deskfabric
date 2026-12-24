@@ -10,6 +10,11 @@ use rd_protocol::{
 /// Hard upper bound for the per-session frame size (512 KiB, protocol constant).
 pub const MAX_FRAME_BYTES_HARD: usize = 524_288;
 
+/// Lower bound accepted for `RELAY_MAX_CONTROL_BYTES`: P2P signalling carries
+/// SDP/ICE payloads (typically 2–6 KiB, sometimes larger), so the control
+/// message limit can never be configured below 32 KiB (docs/PROTOCOL.md §10).
+pub const MIN_CONTROL_BYTES: usize = 32_768;
+
 #[derive(Debug, Clone)]
 pub struct Config {
     pub bind: String,
@@ -176,7 +181,7 @@ impl Config {
         }
         cfg.audit_retention_days = parse_num(&get, "RELAY_AUDIT_RETENTION_DAYS", 30, 1, 3650, &mut warnings);
 
-        let max_control = parse_num(&get, "RELAY_MAX_CONTROL_BYTES", MAX_CONTROL_BYTES as u64, 1024, WS_MESSAGE_LIMIT_BYTES as u64, &mut warnings);
+        let max_control = parse_num(&get, "RELAY_MAX_CONTROL_BYTES", MAX_CONTROL_BYTES as u64, MIN_CONTROL_BYTES as u64, WS_MESSAGE_LIMIT_BYTES as u64, &mut warnings);
         cfg.max_control_bytes = max_control as usize;
         let max_frame = parse_num(&get, "RELAY_MAX_FRAME_BYTES", MAX_FRAME_BYTES_HARD as u64, 4096, WS_MESSAGE_LIMIT_BYTES as u64, &mut warnings);
         cfg.max_frame_bytes = max_frame as usize;

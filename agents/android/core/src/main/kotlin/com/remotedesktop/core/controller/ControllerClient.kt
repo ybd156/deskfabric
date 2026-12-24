@@ -75,6 +75,9 @@ class ControllerClient(
 
     val currentState: ControllerSnapshot get() = _state.value
 
+    /** Limits advertised by the relay in `hello.ok`, or null before the handshake completed. */
+    fun helloLimits(): HelloOk.Limits? = synchronized(lock) { helloOkLimits }
+
     @Volatile
     var listener: Listener? = null
 
@@ -208,13 +211,14 @@ class ControllerClient(
         fps: Int? = null,
         longEdge: Int? = null,
         quality: Int? = null,
+        maxBitrateKbps: Int? = null,
     ): Boolean {
         synchronized(lock) {
             val cur = _state.value
             val sid = cur.sessionId
             if (!cur.inSession || sid == null) return false
             val env = try {
-                ControllerMessages.streamConfigure(sid, nextId("c"), preset, fps, longEdge, quality)
+                ControllerMessages.streamConfigure(sid, nextId("c"), preset, fps, longEdge, quality, maxBitrateKbps)
             } catch (e: IllegalArgumentException) {
                 return false
             }

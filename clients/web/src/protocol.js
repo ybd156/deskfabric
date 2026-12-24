@@ -24,17 +24,118 @@ export function controllerPairingPath(deviceId) {
   return `${REST.controllerPairings}/${encodeURIComponent(String(deviceId))}`;
 }
 
-/** Stream presets (PROTOCOL §9). Host may clamp to its own limits. */
+/**
+ * Stream presets (PROTOCOL v1.5 §9). A preset is the base of every
+ * `stream.configure`: the relay/host resets unspecified fields to the preset
+ * value, so the controller always sends a COMPLETE spec (see buildStreamSpec).
+ */
 export const PRESETS = Object.freeze({
-  low: Object.freeze({ preset: 'low', fps: 8, long_edge: 640, quality: 55 }),
-  balanced: Object.freeze({ preset: 'balanced', fps: 12, long_edge: 960, quality: 65 }),
-  high: Object.freeze({ preset: 'high', fps: 15, long_edge: 1280, quality: 72 }),
+  low: Object.freeze({ preset: 'low', fps: 30, long_edge: 640, quality: 50, max_bitrate_kbps: 4000 }),
+  balanced: Object.freeze({ preset: 'balanced', fps: 60, long_edge: 960, quality: 60, max_bitrate_kbps: 12000 }),
+  high: Object.freeze({ preset: 'high', fps: 60, long_edge: 1280, quality: 70, max_bitrate_kbps: 25000 }),
 });
 export const PRESET_NAMES = Object.freeze(['low', 'balanced', 'high']);
-export const PRESET_LABELS = Object.freeze({ low: '流畅（640p · 8fps）', balanced: '均衡（960p · 12fps）', high: '清晰（1280p · 15fps）' });
+export const PRESET_LABELS = Object.freeze({
+  low: '流畅 640p·30fps',
+  balanced: '均衡 960p·60fps',
+  high: '清晰 1280p·60fps',
+});
 
 export function presetFor(name) {
   return PRESETS[name] || PRESETS.balanced;
+}
+
+/** Field bounds of `stream.configure` (PROTOCOL v1.5 §9). */
+export const STREAM_BOUNDS = Object.freeze({
+  fps: Object.freeze({ min: 1, max: 240 }),
+  long_edge: Object.freeze({ min: 320, max: 1920 }),
+  quality: Object.freeze({ min: 40, max: 85 }),
+  max_bitrate_kbps: Object.freeze({ min: 0, max: 200000 }),
+});
+
+/** Standard frame-rate choices offered by the controller UI. */
+export const FPS_OPTIONS = Object.freeze([30, 60, 120, 144, 165]);
+
+/** Quality choices (40..85). */
+export const QUALITY_OPTIONS = Object.freeze([
+  Object.freeze({ value: 45, label: '流畅 45' }),
+  Object.freeze({ value: 55, label: '标准 55' }),
+  Object.freeze({ value: 65, label: '高清 65' }),
+  Object.freeze({ value: 75, label: '超清 75' }),
+  Object.freeze({ value: 85, label: '原画 85' }),
+]);
+
+/** Bitrate cap choices; 0 = unlimited. */
+export const BITRATE_OPTIONS = Object.freeze([
+  Object.freeze({ value: 0, label: '不限' }),
+  Object.freeze({ value: 2000, label: '2 Mbps' }),
+  Object.freeze({ value: 4000, label: '4 Mbps' }),
+  Object.freeze({ value: 8000, label: '8 Mbps' }),
+  Object.freeze({ value: 12000, label: '12 Mbps' }),
+  Object.freeze({ value: 20000, label: '20 Mbps' }),
+  Object.freeze({ value: 30000, label: '30 Mbps' }),
+  Object.freeze({ value: 50000, label: '50 Mbps' }),
+]);
+
+function toFiniteOrNull(v) {
+  if (v === null || v === undefined || v === '') return null;
+  const n = Number(v);
+  return Number.isFinite(n) ? n : null;
+}
+
+function clampField(v, bounds, fallback) {
+  const n = toFiniteOrNull(v);
+  if (n === null) return fallback;
+  return Math.min(bounds.max, Math.max(bounds.min, Math.round(n)));
+}
+
+/**
+ * Build a COMPLETE `stream.configure` spec: start from the preset base
+ * (unknown/missing preset → balanced), apply explicit overrides, clamp to
+ * STREAM_BOUNDS. The result always carries all five fields, because the
+ * protocol resets omitted fields to the preset value on every configure.
+ */
+export function buildStreamSpec(overrides) {
+  const o = overrides && typeof overrides === 'object' ? overrides : {};
+  const preset = PRESET_NAMES.includes(o.preset) ? o.preset : 'balanced';
+  const base = PRESETS[preset];
+  return {
+    preset,
+    fps: clampField(o.fps, STREAM_BOUNDS.fps, base.fps),
+    long_edge: clampField(o.long_edge, STREAM_BOUNDS.long_edge, base.long_edge),
+    quality: clampField(o.quality, STREAM_BOUNDS.quality, base.quality),
+    max_bitrate_kbps: clampField(o.max_bitrate_kbps, STREAM_BOUNDS.max_bitrate_kbps, base.max_bitrate_kbps),
+  };
+}
+
+/** Human-readable one-liner of a complete stream spec. */
+export function describeStreamSpec(spec) {
+  const s = buildStreamSpec(spec);
+  const kbps = s.max_bitrate_kbps > 0 ? `${(s.max_bitrate_kbps / 1000).toFixed(s.max_bitrate_kbps % 1000 === 0 ? 0 : 1)} Mbps` : '不限';
+  return `${PRESET_LABELS[s.preset] || s.preset} · ${s.fps} fps · 长边 ${s.long_edge} · 画质 ${s.quality} · 码率 ${kbps}`;
+}
+
+/** Effective max fps: min(relay limit, host capture capability). */
+export function maxFpsFor(limits, caps) {
+  const relay = toFiniteOrNull(limits && limits.max_stream_fps);
+  const host = toFiniteOrNull(caps && caps.capture && caps.capture.max_fps);
+  const a = relay !== null && relay > 0 ? relay : LIMITS.maxStreamFps;
+  const b = host !== null && host > 0 ? host : Infinity;
+  return Math.max(1, Math.min(a, b));
+}
+
+/** Effective max bitrate cap (relay limit, default LIMITS.maxBitrateKbps). */
+export function maxBitrateFor(limits) {
+  const relay = toFiniteOrNull(limits && limits.max_bitrate_kbps);
+  return relay !== null && relay >= 0 ? relay : LIMITS.maxBitrateKbps;
+}
+
+/** Format kbps for the HUD: 12000 → "12.0 Mbps", 800 → "800 kbps". */
+export function formatBitrate(kbps) {
+  const n = toFiniteOrNull(kbps);
+  if (n === null || n < 0) return '—';
+  if (n >= 1000) return `${(n / 1000).toFixed(1)} Mbps`;
+  return `${Math.round(n)} kbps`;
 }
 
 /** Default relay limits (PROTOCOL §4); the relay may send its own in hello.ok. */
@@ -46,7 +147,8 @@ export const LIMITS = Object.freeze({
   maxControlBytes: 65536,
   maxFrameBytes: 524288,
   maxInputPerSec: 60,
-  maxFrameFps: 20,
+  maxStreamFps: 240,
+  maxBitrateKbps: 200000,
 });
 
 /** Key codes (PROTOCOL §6.2). `key` actions may only use these. */
@@ -223,8 +325,13 @@ export function modeSetEnvelope(sessionId, mode, id) {
   return envelope('mode.set', { mode }, { id, sessionId });
 }
 
+/**
+ * `stream.configure` always carries the COMPLETE spec (preset + fps +
+ * long_edge + quality + max_bitrate_kbps): the relay rebases every configure
+ * on `preset`, so an omitted field would silently snap back to the preset.
+ */
 export function streamConfigureEnvelope(sessionId, payload, id) {
-  return envelope('stream.configure', payload || {}, { id, sessionId });
+  return envelope('stream.configure', buildStreamSpec(payload), { id, sessionId });
 }
 
 export function pingEnvelope(id, echo) {

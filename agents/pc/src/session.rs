@@ -3,7 +3,7 @@
 //!
 //! The engine is generic over the WebSocket stream so the exact same code path
 //! is exercised by the mock-relay integration tests (fake capture / fake input)
-//! and by the real relay (`GdiCapture` + `SendInputBackend`).
+//! and by the real relay (DXGI/GDI capture + `SendInputBackend`).
 
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -12,7 +12,8 @@ use std::time::{Duration, Instant};
 
 use futures_util::{SinkExt, StreamExt};
 use rd_protocol::{
-    build_frame, validate_action_value, ErrorCode, InputAction, Preset,
+    build_frame, validate_action_value, ErrorCode, InputAction, Preset, FRAME_HEADER_LEN,
+    MAX_FRAME_BYTES,
 };
 use serde_json::{json, Value};
 use tokio::sync::mpsc;
@@ -28,8 +29,12 @@ use crate::encode::encode_jpeg_bgra;
 use crate::input::{InputBackend, InputError, InputExecutor};
 use crate::rest::RestClient;
 use crate::secrets;
-use crate::stream::StreamController;
+use crate::stream::{judge_frame_size, BudgetVerdict, StreamController};
 use crate::timeutil::{format_utc, now_ms};
+
+/// A static screen re-sends the last encoded frame after this much silence
+/// (keep-alive; excluded from the adaptive fps/cost statistics).
+const KEEPALIVE_IDLE: Duration = Duration::from_secs(1);
 
 macro_rules! error {
     ($($arg:tt)*) => { crate::logger::error(&format!($($arg)*)) };
@@ -106,6 +111,11 @@ pub struct ActiveSession {
     pub next_frame: tokio::time::Instant,
     pub epoch: u64,
     pub capture_failures: u32,
+    /// Last encoded frame (JPEG bytes, width, height) for static-screen
+    /// keep-alives.
+    pub last_frame: Option<(Vec<u8>, u16, u16)>,
+    /// When the last frame (or keep-alive) was put on the wire.
+    pub last_sent_at: Option<Instant>,
 }
 
 /// Why a connection ended.
@@ -367,12 +377,13 @@ where
                                             "fps": spec.fps,
                                             "long_edge": spec.long_edge,
                                             "quality": spec.quality,
+                                            "max_bitrate_kbps": spec.max_bitrate_kbps,
                                         }
                                     }
                                 });
                                 info!(
-                                    "session.invite from {controller_name} ({controller_id}/{controller_platform}): accepting (preset={} fps={} long_edge={} q={})",
-                                    spec.preset, spec.fps, spec.long_edge, spec.quality
+                                    "session.invite from {controller_name} ({controller_id}/{controller_platform}): accepting (preset={} fps={} long_edge={} q={} max_bitrate_kbps={})",
+                                    spec.preset, spec.fps, spec.long_edge, spec.quality, spec.max_bitrate_kbps
                                 );
                                 if send_env(&mut sink, accept).await.is_err() {
                                     return ConnectionEnd::Reconnect { reason: "ws send failed".into() };
@@ -387,6 +398,8 @@ where
                                     next_frame: now,
                                     epoch,
                                     capture_failures: 0,
+                                    last_frame: None,
+                                    last_sent_at: None,
                                 });
                                 next_frame = Some(now);
                             }
@@ -463,8 +476,17 @@ where
                                 let fps = payload.get("fps").and_then(|x| x.as_i64());
                                 let long_edge = payload.get("long_edge").and_then(|x| x.as_i64());
                                 let quality = payload.get("quality").and_then(|x| x.as_i64());
+                                let max_bitrate_kbps =
+                                    payload.get("max_bitrate_kbps").and_then(|x| x.as_i64());
                                 let now_std = Instant::now();
-                                match active.stream.apply_configure(preset, fps, long_edge, quality, now_std) {
+                                match active.stream.apply_configure(
+                                    preset,
+                                    fps,
+                                    long_edge,
+                                    quality,
+                                    max_bitrate_kbps,
+                                    now_std,
+                                ) {
                                     Ok(changed) => {
                                         let spec = active.stream.spec();
                                         if let Some(cap) = engine.capture.as_mut() {
@@ -477,8 +499,8 @@ where
                                         active.next_frame = next;
                                         next_frame = Some(next);
                                         info!(
-                                            "stream.configure: preset={} fps={} long_edge={} quality={} (changed={changed})",
-                                            spec.preset, spec.fps, spec.long_edge, spec.quality
+                                            "stream.configure: preset={} fps={} long_edge={} quality={} max_bitrate_kbps={} (changed={changed})",
+                                            spec.preset, spec.fps, spec.long_edge, spec.quality, spec.max_bitrate_kbps
                                         );
                                         if let Some(state) = active.stream.state_due(now_std, true) {
                                             let env = state_envelope("stream.state", &active.session_id, state);
@@ -602,13 +624,90 @@ where
                     None => Err("capture backend unavailable".to_string()),
                 };
                 let mut stepped = false;
+                let mut idle_tick = false;
                 let mut close_session: Option<String> = None;
                 match captured {
                     Ok(FrameSource::Fresh { width, height, bgra }) => {
                         active.capture_failures = 0;
-                        let quality = active.stream.spec().quality;
+                        let spec = active.stream.spec();
+                        let quality = spec.quality;
+                        let max_jpeg = MAX_FRAME_BYTES.saturating_sub(FRAME_HEADER_LEN);
+                        // ---- encode, then enforce the bitrate budget ----
+                        // Over the 1.5× soft limit: one re-encode at a lower quality
+                        // (≥ 40). Still over the budget, or over MAX_FRAME_BYTES:
+                        // drop the frame (dropped+1) instead of sending it.
+                        let mut jpeg_out: Option<Vec<u8>> = None;
+                        let mut drop_reason: Option<String> = None;
                         match encode_jpeg_bgra(&bgra, width, height, quality) {
-                            Ok(jpeg) => {
+                            Ok(first) => {
+                                let (candidate, why) = match judge_frame_size(
+                                    spec.max_bitrate_kbps,
+                                    spec.fps,
+                                    quality,
+                                    first.len(),
+                                    false,
+                                ) {
+                                    BudgetVerdict::Accept => (Some(first), None),
+                                    BudgetVerdict::Reencode { quality: q2 } => {
+                                        match encode_jpeg_bgra(&bgra, width, height, q2) {
+                                            Ok(second) => {
+                                                if judge_frame_size(
+                                                    spec.max_bitrate_kbps,
+                                                    spec.fps,
+                                                    q2,
+                                                    second.len(),
+                                                    true,
+                                                ) == BudgetVerdict::Accept
+                                                {
+                                                    debug!(
+                                                        "bitrate budget: {} → {} bytes at q{q2} (cap {} kbps @ {} fps)",
+                                                        first.len(),
+                                                        second.len(),
+                                                        spec.max_bitrate_kbps,
+                                                        spec.fps
+                                                    );
+                                                    (Some(second), None)
+                                                } else {
+                                                    (
+                                                        None,
+                                                        Some(format!(
+                                                            "still over bitrate budget after re-encode: {} bytes at q{q2} (cap {} kbps @ {} fps)",
+                                                            second.len(),
+                                                            spec.max_bitrate_kbps,
+                                                            spec.fps
+                                                        )),
+                                                    )
+                                                }
+                                            }
+                                            Err(e) => (None, Some(format!("re-encode failed: {e}"))),
+                                        }
+                                    }
+                                    BudgetVerdict::Drop => (
+                                        None,
+                                        Some(format!(
+                                            "over bitrate budget: {} bytes (cap {} kbps @ {} fps)",
+                                            first.len(),
+                                            spec.max_bitrate_kbps,
+                                            spec.fps
+                                        )),
+                                    ),
+                                };
+                                match candidate {
+                                    Some(j) if j.len() <= max_jpeg => jpeg_out = Some(j),
+                                    Some(j) => {
+                                        drop_reason = Some(format!(
+                                            "frame exceeds MAX_FRAME_BYTES: {} jpeg bytes > {max_jpeg}",
+                                            j.len()
+                                        ))
+                                    }
+                                    None => drop_reason = why,
+                                }
+                            }
+                            Err(e) => {
+                                warn!("JPEG encode failed: {e}");
+                            }
+                        }
+                        if let Some(jpeg) = jpeg_out {
                                 let seq = active.stream.frame_seq().wrapping_add(1);
                                 let frame = build_frame(seq, now_ms(), width as u16, height as u16, &jpeg);
                                 let frame_len = frame.len();
@@ -617,7 +716,9 @@ where
                                 }
                                 let cost = started.elapsed();
                                 let now_std = Instant::now();
-                                active.stream.on_frame_sent(seq, cost, now_std);
+                                active.stream.on_frame_sent(seq, cost, frame_len, now_std);
+                                active.last_frame = Some((jpeg, width as u16, height as u16));
+                                active.last_sent_at = Some(now_std);
                                 engine.frames_sent_total += 1;
                                 if seq == 1 || seq % 60 == 0 {
                                     debug!(
@@ -646,14 +747,60 @@ where
                                         return ConnectionEnd::Reconnect { reason: "ws send failed".into() };
                                     }
                                 }
-                            }
-                            Err(e) => {
-                                warn!("JPEG encode failed: {e}");
+                        } else if let Some(why) = drop_reason {
+                            // Deliberate host-side drop (bitrate cap / frame limit):
+                            // counted as dropped, but not fed into the adaptive
+                            // fps/cost statistics (the user's cap must not trigger a
+                            // step-down).
+                            let now_std = Instant::now();
+                            active.stream.note_budget_drop(now_std);
+                            idle_tick = true;
+                            debug!("frame dropped: {why}");
+                            if let Some(state) = active.stream.state_due(now_std, false) {
+                                let env = state_envelope("stream.state", &active.session_id, state);
+                                if send_env(&mut sink, env).await.is_err() {
+                                    return ConnectionEnd::Reconnect { reason: "ws send failed".into() };
+                                }
                             }
                         }
                     }
                     Ok(FrameSource::Unchanged) => {
-                        debug!("capture reported Unchanged; no frame sent");
+                        // Static screen (DXGI Desktop Duplication has no new frame):
+                        // an idle tick — not a drop, and not evidence for the
+                        // adaptive step-down. Keep polling at the frame period.
+                        idle_tick = true;
+                        let now_std = Instant::now();
+                        active.stream.note_idle(now_std);
+                        // Keep-alive: after ~1 s of silence re-send the last encoded
+                        // frame so a controller can tell "static screen" from
+                        // "host stalled". Excluded from the fps/cost statistics.
+                        let keepalive_due = active
+                            .last_sent_at
+                            .map(|t| now_std.saturating_duration_since(t) >= KEEPALIVE_IDLE)
+                            .unwrap_or(false);
+                        if keepalive_due {
+                            if let Some((jpeg, w, h)) = active.last_frame.as_ref() {
+                                let seq = active.stream.frame_seq().wrapping_add(1);
+                                let frame = build_frame(seq, now_ms(), *w, *h, jpeg);
+                                let frame_len = frame.len();
+                                if let Err(e) = sink.send(Message::Binary(frame.into())).await {
+                                    return ConnectionEnd::Reconnect { reason: format!("ws send failed: {e}") };
+                                }
+                                let now2 = Instant::now();
+                                active.stream.on_keepalive_sent(seq, frame_len, now2);
+                                active.last_sent_at = Some(now2);
+                                engine.frames_sent_total += 1;
+                                debug!("static screen: keep-alive seq={seq} {frame_len} bytes");
+                            }
+                        }
+                        // Report the idle state (actual_fps 0, actual_kbps decaying)
+                        // at most once per second.
+                        if let Some(state) = active.stream.state_due(now_std, false) {
+                            let env = state_envelope("stream.state", &active.session_id, state);
+                            if send_env(&mut sink, env).await.is_err() {
+                                return ConnectionEnd::Reconnect { reason: "ws send failed".into() };
+                            }
+                        }
                     }
                     Err(e) => {
                         active.capture_failures += 1;
@@ -695,6 +842,12 @@ where
                 let mut next = due + period_tok;
                 if stepped {
                     next = now_tok + period_tok;
+                } else if idle_tick {
+                    // Static screen / budget drop: nothing was due, so a late
+                    // wake-up is not a dropped frame. Just poll on the next period.
+                    if next < now_tok {
+                        next = now_tok + period_tok;
+                    }
                 } else if now_tok > next + period_tok {
                     let missed = ((now_tok - next).as_micros() / period.as_micros().max(1)) as u64 + 1;
                     active.stream.note_dropped(missed);

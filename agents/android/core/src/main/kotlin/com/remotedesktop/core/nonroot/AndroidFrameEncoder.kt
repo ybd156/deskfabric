@@ -21,15 +21,18 @@ class AndroidFrameEncoder : FrameEncoder {
         return encode(src, maxLongEdge, quality)
     }
 
-    /** Encode [src] as JPEG, downscaling so the long edge ≤ [maxLongEdge]. Recycles [src]. */
-    fun encode(src: Bitmap, maxLongEdge: Int, quality: Int): EncodedFrame {
+    /**
+     * Encode [src] as JPEG, downscaling so the long edge ≤ [maxLongEdge].
+     * Recycles [src] unless [recycleSrc] is false (session-owned reusable capture buffers).
+     */
+    fun encode(src: Bitmap, maxLongEdge: Int, quality: Int, recycleSrc: Boolean = true): EncodedFrame {
         val scaled = scaleToLongEdge(src, maxLongEdge)
         val out = ByteArrayOutputStream(64 * 1024)
         val ok = scaled.compress(Bitmap.CompressFormat.JPEG, quality.coerceIn(40, 85), out)
         val width = scaled.width
         val height = scaled.height
         if (scaled !== src) scaled.recycle()
-        if (!src.isRecycled) src.recycle()
+        if (recycleSrc && !src.isRecycled) src.recycle()
         if (!ok) throw IllegalStateException("JPEG encode failed")
         return EncodedFrame(width, height, out.toByteArray())
     }

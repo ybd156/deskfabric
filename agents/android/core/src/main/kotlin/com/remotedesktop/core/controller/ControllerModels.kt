@@ -199,8 +199,9 @@ object ControllerMessages {
         fps: Int? = null,
         longEdge: Int? = null,
         quality: Int? = null,
+        maxBitrateKbps: Int? = null,
     ): Envelope {
-        require(preset != null || fps != null || longEdge != null || quality != null) {
+        require(preset != null || fps != null || longEdge != null || quality != null || maxBitrateKbps != null) {
             "stream.configure requires at least one field"
         }
         val fields = LinkedHashMap<String, JsonValue>()
@@ -208,6 +209,7 @@ object ControllerMessages {
         fps?.let { fields["fps"] = Json.num(it.coerceIn(StreamSpec.FPS_MIN, StreamSpec.FPS_MAX)) }
         longEdge?.let { fields["long_edge"] = Json.num(it.coerceIn(StreamSpec.LONG_EDGE_MIN, StreamSpec.LONG_EDGE_MAX)) }
         quality?.let { fields["quality"] = Json.num(it.coerceIn(StreamSpec.QUALITY_MIN, StreamSpec.QUALITY_MAX)) }
+        maxBitrateKbps?.let { fields["max_bitrate_kbps"] = Json.num(it.coerceIn(StreamSpec.MAX_BITRATE_KBPS_MIN, StreamSpec.MAX_BITRATE_KBPS_MAX)) }
         return Envelope(
             type = MessageType.STREAM_CONFIGURE,
             id = id,
@@ -223,12 +225,15 @@ fun parseControllerStreamState(payload: JsonValue.Obj): StreamState {
     val fps = payload.int("fps") ?: 0
     val longEdge = payload.int("long_edge") ?: 0
     val quality = payload.int("quality") ?: 0
+    val maxBitrateKbps = payload.int("max_bitrate_kbps") ?: 0
     return StreamState(
-        spec = StreamSpec(preset, longEdge, fps, quality),
+        spec = StreamSpec(preset, longEdge, fps, quality, maxBitrateKbps),
         actualFps = payload.double("actual_fps") ?: 0.0,
         frameSeq = payload.long("frame_seq") ?: 0,
         dropped = payload.long("dropped") ?: 0,
         adaptive = payload.string("adaptive") ?: "none",
+        maxBitrateKbps = maxBitrateKbps,
+        actualKbps = payload.int("actual_kbps") ?: 0,
     )
 }
 

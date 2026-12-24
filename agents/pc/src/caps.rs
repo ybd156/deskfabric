@@ -4,8 +4,11 @@ use serde_json::{json, Value};
 
 use rd_protocol::input::KEY_CODES;
 
-/// Hard ceiling this agent advertises: 15 fps @ up to 1920 px long edge (PROTOCOL §9 `high`).
-pub const MAX_FPS: u8 = 15;
+/// Hard ceiling this agent advertises for the GDI fallback (30 fps); DXGI
+/// Desktop Duplication advertises 60 fps. See [`crate::capture::max_fps_for`].
+pub const MAX_FPS_GDI: u8 = 30;
+/// Hard ceiling for the DXGI Desktop Duplication backend.
+pub const MAX_FPS_DXGI: u8 = 60;
 pub const MAX_LONG_EDGE: u16 = 1920;
 
 pub fn pointer_actions() -> Vec<&'static str> {
@@ -29,7 +32,7 @@ pub fn capabilities_for(capture_backend: &str) -> Value {
         },
         "capture": {
             "backend": capture_backend,
-            "max_fps": MAX_FPS,
+            "max_fps": crate::capture::max_fps_for(capture_backend),
             "max_long_edge": MAX_LONG_EDGE,
             "secure_content_black": true
         },
@@ -66,7 +69,7 @@ mod tests {
         assert_eq!(c["backend"]["remote_switch_allowed"], false);
         assert!(c["backend"]["fallback_reason"].is_null());
         assert_eq!(c["capture"]["backend"], "gdi");
-        assert_eq!(c["capture"]["max_fps"], 15);
+        assert_eq!(c["capture"]["max_fps"], MAX_FPS_GDI);
         assert_eq!(c["capture"]["max_long_edge"], 1920);
         assert_eq!(c["capture"]["secure_content_black"], true);
         assert_eq!(c["input"]["pointer"], json!(["move", "click", "down", "up", "scroll", "drag"]));
@@ -77,6 +80,13 @@ mod tests {
         let none = capabilities_for("none");
         assert_eq!(none["backend"]["active"], "none");
         assert!(none["backend"]["fallback_reason"].is_string());
+        assert_eq!(none["capture"]["max_fps"], 0);
+
+        // DXGI Desktop Duplication advertises the 60 fps desktop rate.
+        let dxgi = capabilities_for("dxgi");
+        assert_eq!(dxgi["capture"]["backend"], "dxgi");
+        assert_eq!(dxgi["capture"]["max_fps"], MAX_FPS_DXGI);
+        assert_eq!(dxgi["capture"]["max_fps"], 60);
     }
 
     #[test]

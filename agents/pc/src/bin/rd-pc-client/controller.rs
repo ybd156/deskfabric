@@ -187,8 +187,80 @@ fn preset_label(id: &str) -> &'static str {
     match id {
         "low" => "流畅 640",
         "high" => "高清 1280",
+        "custom" => "自定义",
         _ => "均衡 960",
     }
+}
+
+/// Protocol v1.5 preset table (mirrors `rd_protocol::presets`):
+/// `(id, label, long_edge, fps, quality, max_bitrate_kbps)`.
+const PRESET_TABLE: [(&str, &str, u32, u32, u32, u32); 3] = [
+    ("low", "流畅 640", 640, 30, 50, 4000),
+    ("balanced", "均衡 960", 960, 60, 60, 12000),
+    ("high", "高清 1280", 1280, 60, 70, 25000),
+];
+
+/// Frame-rate choices offered by the controller (beyond the host's ceiling
+/// they are shown disabled).
+const FPS_CHOICES: [u32; 5] = [30, 60, 120, 144, 165];
+
+/// JPEG quality choices (`(quality, label)`).
+const QUALITY_CHOICES: [(u32, &str); 5] = [
+    (45, "流畅 45"),
+    (55, "标准 55"),
+    (65, "高清 65"),
+    (75, "超清 75"),
+    (85, "原画 85"),
+];
+
+/// Bitrate choices in kbps (`(kbps, label)`).
+const BITRATE_CHOICES: [(u32, &str); 7] = [
+    (2000, "2 Mbps"),
+    (4000, "4 Mbps"),
+    (8000, "8 Mbps"),
+    (12000, "12 Mbps"),
+    (20000, "20 Mbps"),
+    (30000, "30 Mbps"),
+    (50000, "50 Mbps"),
+];
+
+fn kbps_text(kbps: u32) -> String {
+    if kbps == 0 {
+        "不限".to_string()
+    } else if kbps % 1000 == 0 {
+        format!("{} Mbps", kbps / 1000)
+    } else {
+        format!("{:.1} Mbps", kbps as f32 / 1000.0)
+    }
+}
+
+/// FPS ceiling from the relay limit and the host's capture ceiling
+/// (0 = unknown, treated as the protocol maximum of 240).
+fn fps_cap_of(max_stream_fps: u32, capture_max_fps: u32) -> u32 {
+    let mut cap = 240u32;
+    if max_stream_fps > 0 {
+        cap = cap.min(max_stream_fps);
+    }
+    if capture_max_fps > 0 {
+        cap = cap.min(capture_max_fps);
+    }
+    cap
+}
+
+/// Resolve the full spec for a preset + explicit UI overrides:
+/// `(fps, long_edge, quality, max_bitrate_kbps)`.
+fn resolve_spec(
+    preset: &str,
+    fps_override: Option<u32>,
+    quality_override: Option<u32>,
+    bitrate_override: Option<u32>,
+    fps_cap: u32,
+) -> (u32, u32, u32, u32) {
+    let row = Controller::preset_row(preset);
+    let fps = fps_override.unwrap_or(row.3).min(fps_cap).max(1);
+    let quality = quality_override.unwrap_or(row.4);
+    let kbps = bitrate_override.unwrap_or(row.5);
+    (fps, row.2, quality, kbps)
 }
 
 /// Convert Unix seconds/milliseconds to a short UTC date-time label.
@@ -304,6 +376,11 @@ pub struct Controller {
     frames_decode_failed: u64,
 
     preset: String,
+    /// Explicit overrides sent on top of the preset base (`None` = follow the
+    /// preset). Kept in sync with the host's `stream.state`.
+    fps_override: Option<u32>,
+    quality_override: Option<u32>,
+    bitrate_override: Option<u32>,
     text_input: String,
     keyboard_captured: bool,
 
@@ -370,6 +447,9 @@ impl Controller {
             frames_received: 0,
             frames_decode_failed: 0,
             preset: "balanced".to_string(),
+            fps_override: None,
+            quality_override: None,
+            bitrate_override: None,
             text_input: String::new(),
             keyboard_captured: false,
             drag_active: false,
@@ -763,24 +843,102 @@ impl Controller {
             return;
         }
         self.preset = preset.to_string();
+        self.push_configure();
+    }
+
+    // ------------------------- 画面参数（帧率/画质/码率） -------------------------
+
+    /// Mirror of protocol v1.5 preset table:
+    /// `(id, label, long_edge, fps, quality, max_bitrate_kbps)`.
+    fn preset_row(preset: &str) -> (&'static str, &'static str, u32, u32, u32, u32) {
+        PRESET_TABLE
+            .iter()
+            .copied()
+            .find(|r| r.0 == preset)
+            .unwrap_or(PRESET_TABLE[1])
+    }
+
+    /// Upper bound for the fps dropdown:
+    /// `min(relay limits.max_stream_fps, host capture max_fps)`, 240 if unknown.
+    fn fps_cap(&self) -> u32 {
+        fps_cap_of(
+            self.session.as_ref().map(|s| s.max_stream_fps).unwrap_or(0),
+            self.session
+                .as_ref()
+                .map(|s| s.capabilities.max_fps)
+                .unwrap_or(0),
+        )
+    }
+
+    /// Effective spec sent to the host: preset base + UI overrides.
+    /// Returns `(fps, long_edge, quality, max_bitrate_kbps)`.
+    fn effective_spec(&self) -> (u32, u32, u32, u32) {
+        resolve_spec(
+            &self.preset,
+            self.fps_override,
+            self.quality_override,
+            self.bitrate_override,
+            self.fps_cap(),
+        )
+    }
+
+    /// Send the **complete** spec: the protocol treats the payload's `preset`
+    /// as the base and resets omitted fields, so every field is always sent.
+    fn push_configure(&mut self) {
+        let (fps, long_edge, quality, kbps) = self.effective_spec();
+        let label = preset_label(&self.preset);
         if self.session.is_none() {
             self.set_status(
-                format!("已选择画质：{}（连接后生效）", preset_label(preset)),
+                format!(
+                    "已选择画面参数：{} · {fps} fps · q{quality} · {}（连接后生效）",
+                    label,
+                    kbps_text(kbps)
+                ),
                 Tone::Info,
             );
             return;
         }
         let sent = match self.ws.as_ref() {
-            Some(ws) => ws.configure(preset, None, None, None),
+            Some(ws) => ws.configure(
+                &self.preset,
+                Some(fps),
+                Some(long_edge),
+                Some(quality),
+                Some(kbps),
+            ),
             None => false,
         };
         if sent {
             self.set_status(
-                format!("已请求主机切换画质：{}", preset_label(preset)),
+                format!(
+                    "已请求主机应用画面参数：{} · {fps} fps · q{quality} · {}",
+                    label,
+                    kbps_text(kbps)
+                ),
                 Tone::Info,
             );
         } else {
-            self.set_status("切换画质失败：连接已断开", Tone::Err);
+            self.set_status("切换画面参数失败：连接已断开", Tone::Err);
+        }
+    }
+
+    /// Adopt the host's stream spec after `session.opened`: a named preset means
+    /// "follow preset"; a `custom` spec (host clamped an override) becomes an
+    /// explicit override so the UI matches what the host is actually doing.
+    fn adopt_stream_spec(&mut self, spec: &rd_pc_agent::ws_client::StreamSpec) {
+        match spec.preset.as_str() {
+            "low" | "balanced" | "high" => {
+                self.preset = spec.preset.clone();
+                self.fps_override = None;
+                self.quality_override = None;
+                self.bitrate_override = None;
+            }
+            "custom" => {
+                self.fps_override = Some(spec.fps);
+                self.quality_override = Some(spec.quality);
+                self.bitrate_override = Some(spec.max_bitrate_kbps);
+            }
+            _ => {}
         }
     }
 
@@ -824,7 +982,8 @@ impl Controller {
                     info.capabilities.key_injection,
                     info.capabilities.text,
                 );
-                self.host_fps = info.stream.actual_fps.max(info.stream.fps);
+                self.host_fps = info.stream.actual_fps;
+                self.adopt_stream_spec(&info.stream);
                 self.last_frame_seq = None;
                 self.last_frame_at = None;
                 self.fps.reset();
@@ -856,7 +1015,7 @@ impl Controller {
                     s.stream = spec;
                 }
                 if let Some(s) = self.session.as_ref() {
-                    self.host_fps = s.stream.actual_fps.max(s.stream.fps);
+                    self.host_fps = s.stream.actual_fps;
                 }
             }
             WsEvent::Frame(_) => {}
@@ -1606,6 +1765,21 @@ impl Controller {
                 if self.session.is_some() {
                     metric_chip(ui, "显示", &format!("{:.0} fps", self.effective_fps()));
                     metric_chip(ui, "主机", &format!("{} fps", self.host_fps));
+                    let (actual_kbps, cap_kbps) = self
+                        .session
+                        .as_ref()
+                        .map(|s| (s.stream.actual_kbps, s.stream.max_bitrate_kbps))
+                        .unwrap_or((0, 0));
+                    let bitrate_chip = if cap_kbps > 0 {
+                        format!(
+                            "{:.1} / {} Mbps",
+                            actual_kbps as f32 / 1000.0,
+                            kbps_text(cap_kbps)
+                        )
+                    } else {
+                        format!("{:.1} Mbps", actual_kbps as f32 / 1000.0)
+                    };
+                    metric_chip(ui, "码率", &bitrate_chip);
                     metric_chip(
                         ui,
                         "延迟",
@@ -1649,11 +1823,8 @@ impl Controller {
             ui.horizontal_wrapped(|ui| {
                 theme::caption(ui, "画质");
                 let mut chosen: Option<&'static str> = None;
-                for (id, label) in [
-                    ("low", "流畅 640"),
-                    ("balanced", "均衡 960"),
-                    ("high", "高清 1280"),
-                ] {
+                for row in PRESET_TABLE {
+                    let (id, label) = (row.0, row.1);
                     let selected = self.preset == id;
                     if ui
                         .add(
@@ -1672,14 +1843,19 @@ impl Controller {
                 }
                 if let Some(info) = &self.session {
                     ui.label(
-                        RichText::new(format!(
-                            "会话 {} · 协议 v{} · 后端 {}",
+                            RichText::new(format!(
+                            "会话 {} · 协议 v{} · 后端 {}/{}",
                             short_id(&info.session_id),
                             info.proto,
                             if info.capabilities.backend.is_empty() {
                                 "—"
                             } else {
                                 info.capabilities.backend.as_str()
+                            },
+                            if info.capabilities.capture_backend.is_empty() {
+                                "—"
+                            } else {
+                                info.capabilities.capture_backend.as_str()
                             }
                         ))
                         .color(theme::MUTED)
@@ -1702,6 +1878,127 @@ impl Controller {
                                 .size(12.0),
                         );
                     }
+                }
+            });
+            ui.add_space(2.0);
+            // 帧率 / 画质 / 码率 — explicit overrides on top of the preset base.
+            ui.horizontal_wrapped(|ui| {
+                let row = Self::preset_row(&self.preset);
+                let (base_fps, base_quality, base_kbps) = (row.3, row.4, row.5);
+                let fps_cap = self.fps_cap();
+                let fps_override = self.fps_override;
+                let quality_override = self.quality_override;
+                let bitrate_override = self.bitrate_override;
+                let mut pick_fps: Option<Option<u32>> = None;
+                let mut pick_quality: Option<Option<u32>> = None;
+                let mut pick_bitrate: Option<Option<u32>> = None;
+
+                theme::caption(ui, "帧率");
+                egui::ComboBox::from_id_salt("ctl_fps")
+                    .selected_text(match fps_override {
+                        Some(v) => format!("{v} fps"),
+                        None => format!("跟随预设 ({base_fps} fps)"),
+                    })
+                    .width(168.0)
+                    .show_ui(ui, |ui| {
+                        if ui
+                            .selectable_label(
+                                fps_override.is_none(),
+                                format!("跟随预设 ({base_fps} fps)"),
+                            )
+                            .clicked()
+                        {
+                            pick_fps = Some(None);
+                            ui.close_menu();
+                        }
+                        for f in FPS_CHOICES {
+                            let enabled = f <= fps_cap;
+                            let text = if enabled {
+                                format!("{f} fps")
+                            } else {
+                                format!("{f} fps（超出上限 {fps_cap}）")
+                            };
+                            let selected = fps_override == Some(f);
+                            if ui
+                                .add_enabled(enabled, egui::Button::new(text).selected(selected))
+                                .clicked()
+                            {
+                                pick_fps = Some(Some(f));
+                                ui.close_menu();
+                            }
+                        }
+                    });
+                ui.add_space(8.0);
+                theme::caption(ui, "画质");
+                egui::ComboBox::from_id_salt("ctl_quality")
+                    .selected_text(match quality_override {
+                        Some(v) => format!("q{v}"),
+                        None => format!("跟随预设 (q{base_quality})"),
+                    })
+                    .width(150.0)
+                    .show_ui(ui, |ui| {
+                        if ui
+                            .selectable_label(
+                                quality_override.is_none(),
+                                format!("跟随预设 (q{base_quality})"),
+                            )
+                            .clicked()
+                        {
+                            pick_quality = Some(None);
+                            ui.close_menu();
+                        }
+                        for (q, label) in QUALITY_CHOICES {
+                            let selected = quality_override == Some(q);
+                            if ui
+                                .add(egui::Button::new(label).selected(selected))
+                                .clicked()
+                            {
+                                pick_quality = Some(Some(q));
+                                ui.close_menu();
+                            }
+                        }
+                    });
+                ui.add_space(8.0);
+                theme::caption(ui, "码率");
+                egui::ComboBox::from_id_salt("ctl_bitrate")
+                    .selected_text(match bitrate_override {
+                        Some(v) => kbps_text(v),
+                        None => format!("跟随预设 ({})", kbps_text(base_kbps)),
+                    })
+                    .width(168.0)
+                    .show_ui(ui, |ui| {
+                        if ui
+                            .selectable_label(
+                                bitrate_override.is_none(),
+                                format!("跟随预设 ({})", kbps_text(base_kbps)),
+                            )
+                            .clicked()
+                        {
+                            pick_bitrate = Some(None);
+                            ui.close_menu();
+                        }
+                        for (kbps, label) in BITRATE_CHOICES {
+                            let selected = bitrate_override == Some(kbps);
+                            if ui
+                                .add(egui::Button::new(label).selected(selected))
+                                .clicked()
+                            {
+                                pick_bitrate = Some(Some(kbps));
+                                ui.close_menu();
+                            }
+                        }
+                    });
+                if let Some(v) = pick_fps {
+                    self.fps_override = v;
+                    self.push_configure();
+                }
+                if let Some(v) = pick_quality {
+                    self.quality_override = v;
+                    self.push_configure();
+                }
+                if let Some(v) = pick_bitrate {
+                    self.bitrate_override = v;
+                    self.push_configure();
                 }
             });
         });
@@ -2063,5 +2360,56 @@ mod tests {
         assert_eq!(truncate_chars("abcdefghijkl", 5), "abcd…");
         assert_eq!(short_id("abc"), "abc");
         assert_eq!(short_id("0123456789abcdef"), "0123456789ab…");
+    }
+
+    #[test]
+    fn spec_follows_preset_and_applies_explicit_overrides() {
+        // 跟随预设: the preset's own fps / quality / bitrate.
+        assert_eq!(
+            resolve_spec("low", None, None, None, 60),
+            (30, 640, 50, 4000)
+        );
+        assert_eq!(
+            resolve_spec("balanced", None, None, None, 60),
+            (60, 960, 60, 12000)
+        );
+        assert_eq!(
+            resolve_spec("high", None, None, None, 60),
+            (60, 1280, 70, 25000)
+        );
+        // Explicit fps / quality / bitrate override the preset base.
+        assert_eq!(
+            resolve_spec("balanced", Some(144), Some(75), Some(30000), 165),
+            (144, 960, 75, 30000)
+        );
+        // fps is clamped to the session cap; long_edge always comes from the preset.
+        assert_eq!(
+            resolve_spec("high", Some(144), None, None, 60),
+            (60, 1280, 70, 25000)
+        );
+        // Unknown preset falls back to balanced.
+        assert_eq!(
+            resolve_spec("custom", None, None, None, 240),
+            (60, 960, 60, 12000)
+        );
+    }
+
+    #[test]
+    fn fps_cap_takes_the_lowest_known_ceiling() {
+        assert_eq!(fps_cap_of(0, 0), 240);
+        assert_eq!(fps_cap_of(240, 60), 60); // DXGI host
+        assert_eq!(fps_cap_of(240, 30), 30); // GDI host
+        assert_eq!(fps_cap_of(144, 60), 60);
+        assert_eq!(fps_cap_of(60, 0), 60); // relay limit only
+        assert_eq!(fps_cap_of(0, 165), 165); // capture ceiling only
+        assert_eq!(fps_cap_of(240, 240), 240);
+    }
+
+    #[test]
+    fn bitrate_labels() {
+        assert_eq!(kbps_text(0), "不限");
+        assert_eq!(kbps_text(2000), "2 Mbps");
+        assert_eq!(kbps_text(12000), "12 Mbps");
+        assert_eq!(kbps_text(1500), "1.5 Mbps");
     }
 }

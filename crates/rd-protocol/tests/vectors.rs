@@ -6,9 +6,10 @@ use rd_protocol::frame::{
     MAX_FRAME_DIMENSION,
 };
 use rd_protocol::{
-    apply_stream_configure, build_frame, close_code, validate_action_value, validate_frame,
-    Envelope, EnvelopeError, ErrorCode, InputAction, KeyAction, PointerButton, Preset,
-    FRAME_HEADER_LEN, KEY_CODES, MAX_FRAME_BYTES, MODIFIER_CODES,
+    apply_stream_configure, build_frame, clamp_bitrate_kbps, clamp_stream_ext, close_code,
+    parse_stream_configure, validate_action_value, validate_frame, Envelope, EnvelopeError,
+    ErrorCode, InputAction, KeyAction, PointerButton, Preset, BITRATE_KBPS_MAX, FRAME_HEADER_LEN,
+    FPS_MAX, KEY_CODES, MAX_FRAME_BYTES, MODIFIER_CODES,
 };
 use serde_json::json;
 
@@ -443,26 +444,104 @@ fn error_envelope_shape_matches_protocol() {
 fn presets_and_clamping() {
     assert_eq!(Preset::parse("low"), Some(Preset::Low));
     assert_eq!(Preset::parse("ultra"), None);
+    assert_eq!(FPS_MAX, 240);
+    assert_eq!(BITRATE_KBPS_MAX, 200_000);
+
+    // PROTOCOL.md §9 v1.5 presets.
     let low = Preset::Low.spec();
-    assert_eq!((low.long_edge, low.fps, low.quality, low.preset), (640, 8, 55, "low"));
+    assert_eq!(
+        (low.long_edge, low.fps, low.quality, low.max_bitrate_kbps, low.preset),
+        (640, 30, 50, 4000, "low")
+    );
     let bal = Preset::Balanced.spec();
-    assert_eq!((bal.long_edge, bal.fps, bal.quality), (960, 12, 65));
+    assert_eq!((bal.long_edge, bal.fps, bal.quality, bal.max_bitrate_kbps), (960, 60, 60, 12000));
     let high = Preset::High.spec();
-    assert_eq!((high.long_edge, high.fps, high.quality), (1280, 15, 72));
+    assert_eq!((high.long_edge, high.fps, high.quality, high.max_bitrate_kbps), (1280, 60, 70, 25000));
 
     // preset alone is echoed as that preset
-    let s = apply_stream_configure(Some(Preset::High), None, None, None);
+    let s = apply_stream_configure(Some(Preset::High), None, None, None, None);
     assert_eq!(s.preset, "high");
+    assert_eq!((s.fps, s.long_edge, s.quality, s.max_bitrate_kbps), (60, 1280, 70, 25000));
 
     // explicit override makes it custom, then clamped
-    let s = apply_stream_configure(Some(Preset::Balanced), Some(99), Some(4000), Some(1));
+    let s = apply_stream_configure(Some(Preset::Balanced), Some(999), Some(4000), Some(1), Some(999_999));
     assert_eq!(s.preset, "custom");
-    assert_eq!((s.fps, s.long_edge, s.quality), (20, 1920, 40));
-    let s = apply_stream_configure(None, Some(0), Some(1), Some(100));
-    assert_eq!((s.fps, s.long_edge, s.quality), (1, 320, 85));
+    assert_eq!((s.fps, s.long_edge, s.quality, s.max_bitrate_kbps), (240, 1920, 40, 200_000));
+    let s = apply_stream_configure(None, Some(0), Some(1), Some(100), Some(-5));
+    assert_eq!((s.fps, s.long_edge, s.quality, s.max_bitrate_kbps), (1, 320, 85, 0));
     assert_eq!(s.preset, "custom");
-    // no preset + defaults → balanced values with "custom"? preset given as None
-    // resolves to balanced base; since no preset was requested the name is custom.
-    let s = apply_stream_configure(None, None, None, None);
-    assert_eq!((s.fps, s.long_edge, s.quality), (12, 960, 65));
+    // no preset + defaults → balanced base values; preset given as None → "custom".
+    let s = apply_stream_configure(None, None, None, None, None);
+    assert_eq!((s.fps, s.long_edge, s.quality, s.max_bitrate_kbps), (60, 960, 60, 12000));
+    assert_eq!(s.preset, "custom");
+
+    // standard high-refresh steps (120 / 144 / 165) are inside the hard limit
+    for fps in [120, 144, 165, 240] {
+        let s = apply_stream_configure(Some(Preset::High), Some(fps), None, None, None);
+        assert_eq!((s.fps, s.preset), (fps as u8, "custom"), "fps {fps}");
+        assert_eq!(s.max_bitrate_kbps, 25_000);
+    }
+
+    // overriding only the bitrate with the preset's own value keeps the preset name;
+    // 0 = unlimited is allowed and clamps as-is
+    let s = apply_stream_configure(Some(Preset::Low), None, None, None, Some(4000));
+    assert_eq!((s.preset, s.max_bitrate_kbps), ("low", 4000));
+    let s = apply_stream_configure(Some(Preset::Low), None, None, None, Some(0));
+    assert_eq!((s.preset, s.max_bitrate_kbps), ("custom", 0));
+
+    assert_eq!(clamp_bitrate_kbps(-1), 0);
+    assert_eq!(clamp_bitrate_kbps(200_001), 200_000);
+    assert_eq!(
+        clamp_stream_ext(300, 5000, 10, 300_000),
+        (240, 1920, 40, 200_000)
+    );
+}
+
+#[test]
+fn parse_stream_configure_uses_max_bitrate_kbps_key() {
+    // preset only → preset values including the bitrate cap
+    let s = parse_stream_configure(&json!({"preset": "high"})).unwrap();
+    assert_eq!(
+        (s.preset, s.fps, s.long_edge, s.quality, s.max_bitrate_kbps),
+        ("high", 60, 1280, 70, 25000)
+    );
+
+    // explicit fields override the preset; omitted fields keep the base value
+    let s = parse_stream_configure(&json!({"preset": "balanced", "fps": 144, "max_bitrate_kbps": 30000})).unwrap();
+    assert_eq!((s.preset, s.fps, s.long_edge, s.quality, s.max_bitrate_kbps), ("custom", 144, 960, 60, 30000));
+
+    // omitted bitrate falls back to the base preset (balanced = 12000); 0 = unlimited
+    let s = parse_stream_configure(&json!({"fps": 60})).unwrap();
+    assert_eq!((s.fps, s.max_bitrate_kbps), (60, 12000));
+    let s = parse_stream_configure(&json!({"max_bitrate_kbps": 0})).unwrap();
+    assert_eq!((s.preset, s.max_bitrate_kbps), ("custom", 0));
+
+    // JSON round-trip carries the max_bitrate_kbps key
+    let s = parse_stream_configure(&json!({"preset": "low", "max_bitrate_kbps": 4000})).unwrap();
+    assert_eq!(s.preset, "low");
+    assert_eq!(s.to_json()["max_bitrate_kbps"], 4000);
+    assert_eq!(s.to_json()["preset"], "low");
+
+    // unknown extra fields are ignored; "custom" is accepted as "no base preset"
+    assert!(parse_stream_configure(&json!({"preset": "low", "future_field": true})).is_ok());
+    assert_eq!(parse_stream_configure(&json!({"preset": "custom"})).unwrap().fps, 60);
+
+    // out-of-range or wrong-typed values are rejected
+    for bad in [
+        json!({"fps": 241}),
+        json!({"fps": 0}),
+        json!({"long_edge": 1921}),
+        json!({"long_edge": 319}),
+        json!({"quality": 86}),
+        json!({"quality": 39}),
+        json!({"max_bitrate_kbps": 200_001}),
+        json!({"max_bitrate_kbps": -1}),
+        json!({"fps": "60"}),
+        json!({"max_bitrate_kbps": "12M"}),
+        json!({"max_bitrate_kbps": 12.5}),
+        json!({"preset": "ultra"}),
+        json!("not-an-object"),
+    ] {
+        assert!(parse_stream_configure(&bad).is_err(), "{bad} must be rejected");
+    }
 }

@@ -53,6 +53,8 @@ struct ControllerSnapshot: Equatable {
     var hostName: String?
     var hostPlatform: String?
     var desiredHostId: String?
+    var maxStreamFps: Int = StreamSpec.fpsMax
+    var maxBitrateKbps: Int?
 
     var inSession: Bool { stage == .inSession && sessionId != nil }
     var canSendInput: Bool { inSession }
@@ -105,6 +107,8 @@ final class ControllerClient: NSObject {
     private var lastPongMs: Int64 = 0
     private var hostName: String?
     private var hostPlatform: String?
+    private var maxStreamFps: Int = StreamSpec.fpsMax
+    private var maxBitrateKbps: Int?
     private var framesSinceSnapshot = 0
     private let limiter = ControllerInputLimiter()
     private var helloTimer: DispatchSourceTimer?
@@ -178,6 +182,8 @@ final class ControllerClient: NSObject {
             self.lastErrorMessage = nil
             self.hostName = nil
             self.hostPlatform = nil
+            self.maxStreamFps = StreamSpec.fpsMax
+            self.maxBitrateKbps = nil
             if let hostDeviceId = hostDeviceId { self.desiredHostId = hostDeviceId }
             self.requestedPreset = preset
             self.openSocket()
@@ -206,26 +212,39 @@ final class ControllerClient: NSObject {
         }
     }
 
-    func configureStream(preset: StreamPreset? = nil, fps: Int? = nil, longEdge: Int? = nil, quality: Int? = nil) {
+    /// Send a complete `stream.configure` spec. Every configure resets omitted fields to the
+    /// preset base on the host, so the controller always resolves and sends all fields.
+    func configureStream(
+        preset: StreamPreset? = nil,
+        fps: Int? = nil,
+        longEdge: Int? = nil,
+        quality: Int? = nil,
+        maxBitrateKbps: Int? = nil
+    ) {
         queue.async { [weak self] in
             guard let self = self else { return }
             if let preset = preset { self.requestedPreset = preset }
             guard self.stage == .inSession, let sid = self.sessionId else { return }
-            let computed = StreamSpec.applyConfigure(
-                preset: preset?.rawValue,
-                fps: fps,
-                longEdge: longEdge,
-                quality: quality
-            )
+            let basePreset = preset ?? self.requestedPreset
+            // Without an explicit preset, keep the current active spec as the base for omitted fields.
+            let base = preset != nil ? basePreset.spec : (self.streamSpec ?? basePreset.spec)
+            guard let resolved = StreamSpec.applyConfigure(
+                preset: nil,
+                fps: fps ?? base.fps,
+                longEdge: longEdge ?? base.longEdge,
+                quality: quality ?? base.quality,
+                maxBitrateKbps: maxBitrateKbps ?? base.maxBitrateKbps
+            ) else { return }
             guard let env = ControllerMessages.streamConfigure(
                 sessionId: sid,
                 id: self.nextId("s"),
-                preset: preset?.rawValue,
-                fps: fps,
-                longEdge: longEdge,
-                quality: quality
+                preset: basePreset.rawValue,
+                fps: resolved.fps,
+                longEdge: resolved.longEdge,
+                quality: resolved.quality,
+                maxBitrateKbps: resolved.maxBitrateKbps
             ) else { return }
-            if let computed = computed { self.streamSpec = computed }
+            self.streamSpec = resolved
             self.emitSnapshot()
             self.send(env)
         }
@@ -407,6 +426,8 @@ final class ControllerClient: NSObject {
         capabilities = nil
         streamSpec = nil
         streamState = nil
+        maxStreamFps = StreamSpec.fpsMax
+        maxBitrateKbps = nil
         reconnectAttempt += 1
         let shift = min(max(reconnectAttempt - 1, 0), 5)
         let delayMs = min(500 << shift, 10_000)
@@ -427,6 +448,8 @@ final class ControllerClient: NSObject {
         capabilities = nil
         streamSpec = nil
         streamState = nil
+        maxStreamFps = StreamSpec.fpsMax
+        maxBitrateKbps = nil
         if !alreadyDetached {
             let task = wsTask
             wsTask = nil
@@ -538,6 +561,8 @@ final class ControllerClient: NSObject {
         capabilities = opened.capabilities
         streamSpec = opened.stream ?? streamSpec ?? requestedPreset.spec
         streamState = nil
+        maxStreamFps = opened.maxStreamFps
+        maxBitrateKbps = opened.maxBitrateKbps
         frameSeq = 0
         dropped = 0
         framesSinceSnapshot = 0
@@ -556,6 +581,8 @@ final class ControllerClient: NSObject {
         capabilities = nil
         streamSpec = nil
         streamState = nil
+        maxStreamFps = StreamSpec.fpsMax
+        maxBitrateKbps = nil
         stage = .ready
         lastErrorCode = closed.reason
         var msg = "会话已关闭 (\(closed.reason))"
@@ -583,6 +610,8 @@ final class ControllerClient: NSObject {
             sessionId = nil
             capabilities = nil
             streamState = nil
+            maxStreamFps = StreamSpec.fpsMax
+            maxBitrateKbps = nil
         }
         if err.code == "SESSION_NOT_FOUND" {
             stage = .ready
@@ -590,6 +619,8 @@ final class ControllerClient: NSObject {
             capabilities = nil
             streamSpec = nil
             streamState = nil
+            maxStreamFps = StreamSpec.fpsMax
+            maxBitrateKbps = nil
         }
         emitSnapshot()
         DispatchQueue.main.async { [weak self] in
@@ -751,7 +782,9 @@ final class ControllerClient: NSObject {
             reconnectAttempt: reconnectAttempt,
             hostName: hostName,
             hostPlatform: hostPlatform,
-            desiredHostId: desiredHostId
+            desiredHostId: desiredHostId,
+            maxStreamFps: maxStreamFps,
+            maxBitrateKbps: maxBitrateKbps
         )
     }
 

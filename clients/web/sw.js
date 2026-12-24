@@ -1,29 +1,65 @@
 // Service worker: caches ONLY the static app shell (SECURITY.md §9.1).
 // Never caches /api/, /ws, /healthz, non-GET requests, cross-origin requests,
 // or anything carrying screen frames. Frames live in memory only.
+//
+// Cache-busting: VER must match the ?v= query used by index.html, app.js and
+// the ./src/*.js imports. A new query is a new URL for Cloudflare's 4h edge
+// cache, and the CACHE name change retires the previous precache on activate.
 
-const CACHE = 'rd-shell-v2';
+const VER = '20261224a';
+const CACHE = `rd-shell-v4-${VER}`;
 
 // Static shell files only (same-origin, relative to the SW scope).
+// Versioned assets carry the same ?v=VER so every layer agrees on one URL.
 const SHELL = [
-  './',
-  './index.html',
-  './app.js',
-  './styles.css',
-  './manifest.webmanifest',
+  './index.html?v=20261224a',
+  './app.js?v=20261224a',
+  './styles.css?v=20261224a',
+  './manifest.webmanifest?v=20261224a',
   './icons/icon-180.png',
   './icons/icon-192.png',
   './icons/icon-512.png',
-  './src/protocol.js',
-  './src/input.js',
-  './src/frame.js',
-  './src/state.js',
-  './src/stats.js',
-  './src/reconnect.js',
-  './src/features.js',
-  './src/api.js',
-  './src/ws.js',
+  './src/protocol.js?v=20261224a',
+  './src/input.js?v=20261224a',
+  './src/frame.js?v=20261224a',
+  './src/state.js?v=20261224a',
+  './src/stats.js?v=20261224a',
+  './src/reconnect.js?v=20261224a',
+  './src/features.js?v=20261224a',
+  './src/api.js?v=20261224a',
+  './src/ws.js?v=20261224a',
 ];
+
+// Offline navigation fallback (a fresh URL, never an edge-cached root page).
+const INDEX_URL = './index.html?v=20261224a';
+
+// Pathnames of the shell assets; only these are ever written to the cache.
+const SHELL_PATHS = new Set(SHELL.map((u) => new URL(u, self.location.href).pathname));
+
+/** Cache a successful same-origin shell response; everything else is ignored. */
+function storeShell(req, res) {
+  if (!res || !res.ok || res.type !== 'basic') return;
+  let url;
+  try {
+    url = new URL(req.url);
+  } catch {
+    return;
+  }
+  if (!SHELL_PATHS.has(url.pathname)) return;
+  const copy = res.clone();
+  caches.open(CACHE).then((cache) => cache.put(req, copy)).catch(() => {});
+}
+
+/** Offline: same URL first (query ignored), then the shell entry for navigations. */
+function offlineFallback(req) {
+  return caches.match(req, { ignoreSearch: true }).then((hit) => {
+    if (hit) return hit;
+    if (req.mode === 'navigate') {
+      return caches.match(INDEX_URL).then((shell) => shell || new Response('offline', { status: 503, statusText: 'offline' }));
+    }
+    return new Response('offline', { status: 503, statusText: 'offline' });
+  });
+}
 
 self.addEventListener('install', (event) => {
   event.waitUntil(
@@ -58,14 +94,14 @@ self.addEventListener('fetch', (event) => {
   if (url.pathname === '/ws' || url.pathname.startsWith('/ws/')) return;
   if (url.pathname === '/healthz') return;
 
-  // Static shell: cache-first for precached files, network otherwise (no cache write).
+  // Static shell: network-first so a new deploy is picked up on the next load,
+  // refreshing the precache; fall back to the cache when offline.
   event.respondWith(
-    caches.match(req, { ignoreSearch: true }).then((hit) => {
-      if (hit) return hit;
-      return fetch(req).catch(() => {
-        if (req.mode === 'navigate') return caches.match('./index.html');
-        return new Response('offline', { status: 503, statusText: 'offline' });
-      });
-    }),
+    fetch(req)
+      .then((res) => {
+        storeShell(req, res);
+        return res;
+      })
+      .catch(() => offlineFallback(req)),
   );
 });

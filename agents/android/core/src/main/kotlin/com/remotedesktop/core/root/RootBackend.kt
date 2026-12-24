@@ -5,6 +5,7 @@ import com.remotedesktop.core.protocol.CaptureCapabilities
 import com.remotedesktop.core.backend.EncodedFrame
 import com.remotedesktop.core.backend.FrameEncoder
 import com.remotedesktop.core.backend.HostBackend
+import com.remotedesktop.core.backend.JpegReencoder
 import com.remotedesktop.core.protocol.InputCapabilities
 import com.remotedesktop.core.backend.RootCapabilities
 import com.remotedesktop.core.protocol.ActionError
@@ -111,6 +112,9 @@ class RootBackend(
             throw BackendError("capture_failed", "transcode failed: ${e.message}", null)
         }
     }
+
+    override fun reencode(frame: EncodedFrame, quality: Int): EncodedFrame? =
+        JpegReencoder.reencode(frame, quality)
 
     /**
      * Build and run the whitelisted command(s) for [action]. Validation errors are

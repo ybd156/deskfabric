@@ -403,8 +403,15 @@ async fn security_headers(
     req: Request,
     next: Next,
 ) -> Response {
+    let static_get = matches!(req.method().as_str(), "GET" | "HEAD") && is_static_path(req.uri().path());
     let mut res = next.run(req).await;
     let h = res.headers_mut();
+    if static_get {
+        // Never let an edge/browser cache serve a stale PWA shell or bundle:
+        // index.html, app.js, sw.js, manifest and icons must be revalidated
+        // (docs/PROTOCOL.md v1.5). API, /ws and /healthz are not affected.
+        h.insert("cache-control", HeaderValue::from_static("no-cache"));
+    }
     h.insert("x-content-type-options", HeaderValue::from_static("nosniff"));
     h.insert("referrer-policy", HeaderValue::from_static("no-referrer"));
     h.insert(
@@ -427,6 +434,17 @@ async fn security_headers(
         );
     }
     res
+}
+
+/// True for requests that may be answered by the static PWA hosting (built
+/// assets + SPA fallback), i.e. everything that is not the REST API, the
+/// WebSocket endpoint or the health probe.
+fn is_static_path(path: &str) -> bool {
+    !(path == "/api"
+        || path.starts_with("/api/")
+        || path == "/ws"
+        || path.starts_with("/ws/")
+        || path == "/healthz")
 }
 
 async fn healthz(State(st): State<Arc<AppState>>) -> Response {

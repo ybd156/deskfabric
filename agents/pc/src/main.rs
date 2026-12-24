@@ -16,7 +16,7 @@ use std::process::ExitCode;
 use std::sync::mpsc as std_mpsc;
 use std::time::Duration;
 
-use rd_pc_agent::capture::{CaptureBackend, GdiCapture};
+use rd_pc_agent::capture;
 use rd_pc_agent::config::{self, Config};
 use rd_pc_agent::display;
 use rd_pc_agent::dpi;
@@ -540,8 +540,11 @@ fn cmd_run(cli: &Cli) -> ExitCode {
     // ---- capture backend (primary monitor) ----
     let preset = Preset::parse(&cfg.preset).unwrap_or(Preset::Balanced);
     let long_edge = preset.spec().long_edge;
-    let capture = match GdiCapture::new(long_edge) {
-        Ok(c) => {
+    let capture = match capture::create_best(long_edge) {
+        Ok((c, fallback)) => {
+            if let Some(reason) = &fallback {
+                logger::warn(&format!("DXGI Desktop Duplication 不可用，已回退 GDI 采集: {reason}"));
+            }
             logger::info(&format!(
                 "capture ready: backend={} source={}x{} output={}x{}",
                 c.name(),
@@ -597,7 +600,7 @@ fn cmd_run(cli: &Cli) -> ExitCode {
     };
 
     let backends = HostBackends {
-        capture: capture.map(|c| Box::new(c) as Box<dyn CaptureBackend>),
+        capture,
         input: Box::new(input),
     };
     let opts = HostOptions {

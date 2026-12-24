@@ -15,10 +15,10 @@
   <meta name="apple-mobile-web-app-title" content="远程桌面">
   <meta name="format-detection" content="telephone=no">
   <title>远程桌面 · 控制端</title>
-  <link rel="manifest" href="./manifest.webmanifest">
+  <link rel="manifest" href="./manifest.webmanifest?v=20261224a">
   <link rel="icon" type="image/png" sizes="192x192" href="./icons/icon-192.png">
   <link rel="apple-touch-icon" sizes="180x180" href="./icons/icon-180.png">
-  <link rel="stylesheet" href="./styles.css">
+  <link rel="stylesheet" href="./styles.css?v=20261224a">
 </head>
 <body data-view="loading" data-mode="touch">
   <div id="app">
@@ -246,12 +246,29 @@
         </div>
         <label class="field" for="streamPreset">画质预设
           <select id="streamPreset">
-            <option value="low">流畅（640p · 8fps）</option>
-            <option value="balanced" selected>均衡（960p · 12fps）</option>
-            <option value="high">清晰（1280p · 15fps）</option>
+            <option value="low">流畅 640p·30fps</option>
+            <option value="balanced" selected>均衡 960p·60fps</option>
+            <option value="high">清晰 1280p·60fps</option>
           </select>
         </label>
-        <div class="row"><button id="btnStreamApply" class="btn" type="button">应用画质</button></div>
+        <label class="field" for="streamFps">帧率
+          <select id="streamFps">
+            <option value="" selected>跟随预设</option>
+          </select>
+        </label>
+        <p id="streamFpsNote" class="hint" hidden></p>
+        <label class="field" for="streamQuality">画质
+          <select id="streamQuality">
+            <option value="" selected>跟随预设</option>
+          </select>
+        </label>
+        <label class="field" for="streamBitrate">码率上限
+          <select id="streamBitrate">
+            <option value="" selected>跟随预设</option>
+          </select>
+        </label>
+        <div class="row"><button id="btnStreamApply" class="btn" type="button">应用流参数</button></div>
+        <p class="hint">选择帧率 / 画质 / 码率后立即生效（每次发送完整参数）；「跟随预设」使用预设自带的值。</p>
         <p id="streamInfo" class="hint">—</p>
       </section>
 
@@ -290,7 +307,7 @@
 
       <section class="card">
         <h3>6 · 关于与已知限制</h3>
-        <p class="hint">远程桌面控制端 v0.1.0 · 协议 v1（PROTOCOL.md v1.1）。零构建纯静态 PWA，无第三方脚本。</p>
+        <p class="hint">远程桌面控制端 v0.1.0 · 协议 v1.5（PROTOCOL.md）。零构建纯静态 PWA，无第三方脚本。</p>
         <p class="hint">已知限制：协议 v1 的 <code>key</code> 动作不含字母/数字键码，因此 <code>Ctrl+C</code> / <code>Ctrl+V</code> 等“修饰键+字母”组合键暂不支持；字母与符号请用“文字输入”发送。后续协议 v1.x 再评估。</p>
         <h3>本机能力探测</h3>
         <table class="kv" id="capTable"><tbody></tbody></table>
@@ -299,6 +316,6 @@
   </aside>
 
   <noscript>此页面需要启用 JavaScript。</noscript>
-  <script type="module" src="./app.js"></script>
+  <script type="module" src="./app.js?v=20261224a"></script>
 </body>
 </html>

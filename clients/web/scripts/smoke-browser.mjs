@@ -25,7 +25,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 import { startRelay } from '../../../tests/e2e/lib/relay.mjs';
-import { Api, registerAccount, registerHost, connectHost, DEFAULT_CAPS, DEFAULT_STREAM, sleep } from '../../../tests/e2e/lib/api.mjs';
+import { Api, registerAccount, registerHost, connectHost, DEFAULT_CAPS, DEFAULT_STREAM, capsWith, sleep } from '../../../tests/e2e/lib/api.mjs';
 import { buildFrame } from '../../../tests/e2e/lib/frames.mjs';
 import { jsonType } from '../../../tests/e2e/lib/wsraw.mjs';
 
@@ -266,6 +266,16 @@ class SimHost {
     return json;
   }
 
+  /** Wait until the responder has recorded at least `n` stream.configure payloads (race-free). */
+  async waitConfigureCount(n, timeoutMs = 6000) {
+    const t0 = Date.now();
+    while (Date.now() - t0 < timeoutMs) {
+      if (this.streamRequests.length >= n) return this.streamRequests[n - 1];
+      await sleep(40);
+    }
+    throw new Error(`timeout waiting for stream.configure #${n}; got ${JSON.stringify(this.streamRequests)}`);
+  }
+
   sendModeState(payload) {
     this.ws.sendJson({ type: 'mode.state', session_id: this.sessionId, payload });
   }
@@ -317,7 +327,16 @@ async function main() {
           sim.sendModeState({ requested: 'nonroot', active: 'nonroot', root_available: true, fallback_reason: null, remote_switch_allowed: true });
         } else if (j.type === 'stream.configure') {
           sim.streamRequests.push(j.payload);
-          sim.sendStreamState({ preset: (j.payload && j.payload.preset) || 'balanced', fps: 12, long_edge: 960, quality: 65 });
+          const p = j.payload || {};
+          // v1.5: echo the applied spec + actual bitrate so the HUD can show it.
+          sim.sendStreamState({
+            preset: p.preset || 'balanced',
+            fps: typeof p.fps === 'number' ? p.fps : 60,
+            long_edge: typeof p.long_edge === 'number' ? p.long_edge : 960,
+            quality: typeof p.quality === 'number' ? p.quality : 60,
+            max_bitrate_kbps: typeof p.max_bitrate_kbps === 'number' ? p.max_bitrate_kbps : 12000,
+            actual_kbps: 4200,
+          });
         } else if (j.type === 'session.closed') {
           sim.stopFrames();
         }
@@ -452,7 +471,11 @@ async function main() {
     const invite = await sim.waitInvite(8000);
     check('session: host received session.invite', !!invite.session_id, invite.session_id);
     await waitFor(() => page.eval(`document.getElementById('sessState') && document.getElementById('sessState').textContent.length > 0`), { timeout: 5000, label: 'requesting state' }).catch(() => {});
-    sim.acceptInvite();
+    // Host advertises a 120 fps capture ceiling so the fps options 30/60/120 stay enabled and 144/165 are disabled.
+    sim.acceptInvite({
+      capabilities: capsWith({ capture: { max_fps: 120 } }),
+      stream: { ...DEFAULT_STREAM, fps: 60, quality: 60, max_bitrate_kbps: 12000, actual_kbps: 5000 },
+    });
     await sim.waitOpened(5000);
     await waitFor(() => page.eval(`document.body.dataset.view === 'session' && document.getElementById('viewSession').hidden === false`), {
       timeout: 8000,
@@ -514,6 +537,60 @@ async function main() {
     // ------------------------------------------------------------ mode switch
     await page.click('#btnSheet');
     await waitFor(() => page.eval(`document.getElementById('sheet').classList.contains('open')`), { timeout: 3000, label: 'sheet open' });
+
+    // ------------------------------------------------------------ stream params (fps / quality / bitrate)
+    const fpsOpts = await page.eval(
+      `(() => [...document.querySelectorAll('#streamFps option')].map((o) => o.value + ':' + (o.disabled ? '1' : '0')).join(','))()`,
+    );
+    check(
+      'stream: fps options above host cap (120) are disabled, others enabled',
+      fpsOpts.includes('60:0') && fpsOpts.includes('120:0') && fpsOpts.includes('144:1') && fpsOpts.includes('165:1'),
+      fpsOpts,
+    );
+    const fpsNote = await page.eval(`document.getElementById('streamFpsNote').textContent`);
+    check('stream: fps cap hint names the host ceiling', fpsNote.includes('120'), fpsNote.trim());
+    const nBefore = sim.streamRequests.length;
+    await page.eval(
+      `(() => { const el = document.getElementById('streamFps'); el.value = '60'; el.dispatchEvent(new Event('change', { bubbles: true })); return el.value; })()`,
+    );
+    const cfg1 = await sim.waitConfigureCount(nBefore + 1);
+    check(
+      'stream: fps select sends complete v1.5 spec immediately',
+      cfg1.preset === 'balanced' && cfg1.fps === 60 && cfg1.long_edge === 960 && cfg1.quality === 60 && cfg1.max_bitrate_kbps === 12000 &&
+        Object.keys(cfg1).sort().join(',') === 'fps,long_edge,max_bitrate_kbps,preset,quality',
+      JSON.stringify(cfg1),
+    );
+    await page.eval(
+      `(() => { const el = document.getElementById('streamBitrate'); el.value = '8000'; el.dispatchEvent(new Event('change', { bubbles: true })); return el.value; })()`,
+    );
+    const cfg2 = await sim.waitConfigureCount(nBefore + 2);
+    check(
+      'stream: bitrate select keeps the fps override and still sends the full spec',
+      cfg2.preset === 'balanced' && cfg2.fps === 60 && cfg2.long_edge === 960 && cfg2.quality === 60 && cfg2.max_bitrate_kbps === 8000,
+      JSON.stringify(cfg2),
+    );
+    await page.eval(
+      `(() => { const el = document.getElementById('streamQuality'); el.value = '75'; el.dispatchEvent(new Event('change', { bubbles: true })); return el.value; })()`,
+    );
+    const cfg3 = await sim.waitConfigureCount(nBefore + 3);
+    check(
+      'stream: quality select sends full spec with both earlier overrides',
+      cfg3.preset === 'balanced' && cfg3.fps === 60 && cfg3.quality === 75 && cfg3.max_bitrate_kbps === 8000 && cfg3.long_edge === 960,
+      JSON.stringify(cfg3),
+    );
+    await waitFor(
+      () => page.eval(`document.getElementById('hud').textContent.includes('画质 75') && document.getElementById('hud').textContent.includes('Mbps')`),
+      { timeout: 5000, label: 'HUD bitrate + quality' },
+    );
+    const hudStream = await page.eval(`document.getElementById('hud').textContent`);
+    check('stream: HUD shows actual bitrate (Mbps) and quality', hudStream.includes('4.2 Mbps') && hudStream.includes('画质 75'), hudStream.trim());
+    // back to "follow preset" so later checks are unaffected
+    await sleep(600); // stay well under the relay's 5/s stream.configure rate limit
+    await page.eval(
+      `(() => { for (const id of ['streamFps', 'streamQuality', 'streamBitrate']) { const el = document.getElementById(id); el.value = ''; el.dispatchEvent(new Event('change', { bubbles: true })); } return true; })()`,
+    );
+    await sim.waitConfigureCount(nBefore + 4);
+
     await page.click('#backendSeg button[data-backend="root"]');
     await waitFor(() => sim.modeRequests.some((p) => p && p.mode === 'root'), { timeout: 6000, label: 'host received mode.set root' });
     check('mode: root switch request sent as mode.set', true, JSON.stringify(sim.modeRequests.at(-1)));
@@ -543,6 +620,9 @@ async function main() {
 
     check('no console errors / CSP violations / page exceptions', pageErrors.length === 0, pageErrors.slice(0, 3).join(' | '));
   } finally {
+    if (pageErrors.length) {
+      console.error(`page errors (${pageErrors.length}):\n  ` + pageErrors.slice(0, 10).join('\n  '));
+    }
     if (keepOpen) {
       console.log(`--keep-open: relay ${origin}, chrome pid ${chrome.pid}; Ctrl+C to exit`);
       await new Promise(() => {});

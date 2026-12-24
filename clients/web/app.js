@@ -16,6 +16,14 @@ import {
   INPUT_RATE,
   PRESET_NAMES,
   PRESET_LABELS,
+  FPS_OPTIONS,
+  QUALITY_OPTIONS,
+  BITRATE_OPTIONS,
+  buildStreamSpec,
+  describeStreamSpec,
+  maxFpsFor,
+  maxBitrateFor,
+  formatBitrate,
   KEY_LABELS,
   EDIT_KEY_ORDER,
   BACKEND_MODES,
@@ -39,9 +47,9 @@ import {
   describeClosedReason,
   describeFallbackReason,
   hostPlatformLabel,
-} from './src/protocol.js';
-import * as input from './src/input.js';
-import { parseFrame, computeContainRect, normalizePoint, formatBytes } from './src/frame.js';
+} from './src/protocol.js?v=20261224a';
+import * as input from './src/input.js?v=20261224a';
+import { parseFrame, computeContainRect, normalizePoint, formatBytes } from './src/frame.js?v=20261224a';
 import {
   initialState,
   reducer,
@@ -49,11 +57,12 @@ import {
   selectModeControl,
   selectLinkLabel,
   selectStageMessage,
-} from './src/state.js';
-import { createReconnect } from './src/reconnect.js';
-import { createStats } from './src/stats.js';
-import { createApi, ApiError } from './src/api.js';
-import { createRelayClient } from './src/ws.js';
+  selectStreamMeters,
+} from './src/state.js?v=20261224a';
+import { createReconnect } from './src/reconnect.js?v=20261224a';
+import { createStats } from './src/stats.js?v=20261224a';
+import { createApi, ApiError } from './src/api.js?v=20261224a';
+import { createRelayClient } from './src/ws.js?v=20261224a';
 import {
   detectFeatures,
   probeRuntime,
@@ -61,7 +70,7 @@ import {
   requestAppFullscreen,
   exitAppFullscreen,
   isFullscreenNow,
-} from './src/features.js';
+} from './src/features.js?v=20261224a';
 
 // ---------------------------------------------------------------------------
 // Constants & DOM
@@ -75,6 +84,9 @@ const LS = {
   relay: 'rd.relay.url',
   preset: 'rd.ui.preset',
   mode: 'rd.ui.mode',
+  fps: 'rd.ui.fps',
+  quality: 'rd.ui.quality',
+  bitrate: 'rd.ui.bitrate',
   accountToken: 'rd.account.token',
   accountUsername: 'rd.account.username',
 };
@@ -93,6 +105,7 @@ const UI_IDS = [
   'modRow', 'keyRow', 'dpad', 'btnKeyboard',
   'sheetBackdrop', 'sheet', 'btnSheetClose', 'sheetBody', 'sheetNotice',
   'cardSession', 'backendSeg', 'backendInfo', 'btnModeGet', 'streamPreset', 'btnStreamApply', 'streamInfo',
+  'streamFps', 'streamQuality', 'streamBitrate', 'streamFpsNote',
   'relayUrl', 'btnApplyRelay', 'btnResetRelay', 'deviceTable', 'btnForget',
   'cardStats', 'statTable', 'btnResetStats', 'logList', 'btnClearLog', 'capTable',
 ];
@@ -536,15 +549,103 @@ function renderSessionCard() {
   const st = state.stream || {};
   const preset = st.preset || (state.desired && state.desired.preset) || 'balanced';
   if (ui.streamPreset.value !== preset) ui.streamPreset.value = PRESET_NAMES.includes(preset) ? preset : 'balanced';
+  syncStreamCapControls();
+  const eff = buildStreamSpec({ preset: PRESET_NAMES.includes(preset) ? preset : 'balanced', ...streamOverridesFromUi() });
   const parts = [];
   if (st.actual_fps != null) parts.push(`实际 ${st.actual_fps} fps`);
+  if (st.fps != null) parts.push(`目标 ${st.fps} fps`);
   if (st.long_edge != null) parts.push(`长边 ${st.long_edge}`);
-  if (st.quality != null) parts.push(`质量 ${st.quality}`);
+  if (st.quality != null) parts.push(`画质 ${st.quality}`);
+  if (st.max_bitrate_kbps != null) parts.push(`码率上限 ${st.max_bitrate_kbps > 0 ? formatBitrate(st.max_bitrate_kbps) : '不限'}`);
+  if (st.actual_kbps != null) parts.push(`实测码率 ${formatBitrate(st.actual_kbps)}`);
   if (st.adaptive != null) parts.push(`自适应 ${st.adaptive ? '开' : '关'}`);
   if (st.frame_seq != null) parts.push(`帧序 ${st.frame_seq}`);
   if (st.dropped != null) parts.push(`丢帧 ${st.dropped}`);
-  ui.streamInfo.textContent = parts.length ? parts.join(' · ') : '主机尚未上报流状态（stream.state）';
+  const streamText = parts.length ? parts.join(' · ') : '主机尚未上报流状态（stream.state）';
+  ui.streamInfo.textContent = `${streamText} · 下次应用：${eff.fps} fps / 长边 ${eff.long_edge} / 画质 ${eff.quality} / ${eff.max_bitrate_kbps > 0 ? formatBitrate(eff.max_bitrate_kbps) : '码率不限'}`;
   ui.btnStreamApply.disabled = !state.sessionId;
+}
+
+// ---------------------------------------------------------------------------
+// Stream parameters (protocol v1.5: preset + fps + quality + bitrate)
+// ---------------------------------------------------------------------------
+
+function addOption(select, label, value) {
+  const opt = document.createElement('option');
+  opt.value = String(value);
+  opt.textContent = label;
+  select.appendChild(opt);
+  return opt;
+}
+
+/** Populate the three override selects once at boot; "" = 跟随预设. */
+function initStreamControls() {
+  if (ui.streamFps) {
+    ui.streamFps.textContent = '';
+    addOption(ui.streamFps, '跟随预设', '');
+    for (const fps of FPS_OPTIONS) addOption(ui.streamFps, `${fps} fps`, fps);
+    const saved = lsGet(LS.fps);
+    ui.streamFps.value = saved && FPS_OPTIONS.includes(Number(saved)) ? saved : '';
+  }
+  if (ui.streamQuality) {
+    ui.streamQuality.textContent = '';
+    addOption(ui.streamQuality, '跟随预设', '');
+    for (const o of QUALITY_OPTIONS) addOption(ui.streamQuality, o.label, o.value);
+    const saved = lsGet(LS.quality);
+    ui.streamQuality.value = saved && QUALITY_OPTIONS.some((o) => String(o.value) === saved) ? saved : '';
+  }
+  if (ui.streamBitrate) {
+    ui.streamBitrate.textContent = '';
+    addOption(ui.streamBitrate, '跟随预设', '');
+    for (const o of BITRATE_OPTIONS) addOption(ui.streamBitrate, o.label, o.value);
+    const saved = lsGet(LS.bitrate);
+    ui.streamBitrate.value = saved && BITRATE_OPTIONS.some((o) => String(o.value) === saved) ? saved : '';
+  }
+}
+
+/** Explicit overrides chosen in the UI (absent key = follow preset). */
+function streamOverridesFromUi() {
+  const out = {};
+  if (ui.streamFps && ui.streamFps.value !== '' && Number.isFinite(Number(ui.streamFps.value))) out.fps = Number(ui.streamFps.value);
+  if (ui.streamQuality && ui.streamQuality.value !== '' && Number.isFinite(Number(ui.streamQuality.value))) out.quality = Number(ui.streamQuality.value);
+  if (ui.streamBitrate && ui.streamBitrate.value !== '' && Number.isFinite(Number(ui.streamBitrate.value))) out.max_bitrate_kbps = Number(ui.streamBitrate.value);
+  return out;
+}
+
+function hasStreamOverrides() {
+  return Object.keys(streamOverridesFromUi()).length > 0;
+}
+
+/** Complete spec for the next configure: preset base + UI overrides, capped. */
+function currentStreamSpec() {
+  const preset = ui.streamPreset && PRESET_NAMES.includes(ui.streamPreset.value) ? ui.streamPreset.value : 'balanced';
+  const spec = buildStreamSpec({ preset, ...streamOverridesFromUi() });
+  const capFps = maxFpsFor(state.limits, state.caps);
+  if (spec.fps > capFps) spec.fps = capFps;
+  const capKbps = maxBitrateFor(state.limits);
+  if (spec.max_bitrate_kbps > capKbps) spec.max_bitrate_kbps = capKbps;
+  return spec;
+}
+
+/** Disable fps options above min(limits.max_stream_fps, host capture.max_fps). */
+function syncStreamCapControls() {
+  if (!ui.streamFps) return;
+  const cap = maxFpsFor(state.limits, state.caps);
+  for (const opt of ui.streamFps.querySelectorAll('option')) {
+    if (opt.value === '') continue;
+    const fps = Number(opt.value);
+    opt.disabled = fps > cap;
+    opt.textContent = fps > cap ? `${fps} fps（超出上限）` : `${fps} fps`;
+  }
+  if (ui.streamFps.value !== '' && Number(ui.streamFps.value) > cap) {
+    ui.streamFps.value = '';
+    lsDel(LS.fps);
+  }
+  if (ui.streamFpsNote) {
+    const limited = cap < LIMITS.maxStreamFps;
+    ui.streamFpsNote.hidden = !limited;
+    ui.streamFpsNote.textContent = limited ? `被控端最高 ${cap} fps` : '';
+  }
 }
 
 function updateDeviceTable() {
@@ -561,10 +662,17 @@ function updateDeviceTable() {
 
 function updateStatsTable() {
   const s = stats.snapshot(nowMs());
+  const m = selectStreamMeters(state);
   setTable(ui.statTable, [
     ['连接', selectLinkLabel(state) + (state.link === 'ready' ? `（RTT ${s.rttSamples ? Math.round(s.rttMs) + ' ms' : '—'}）` : '')],
     ['会话', state.sessionId || '—'],
     ['帧率', s.frames ? `${s.fps} fps` : '—'],
+    ['实际 fps（主机）', m.actualFps != null ? `${m.actualFps} fps` : '—'],
+    ['目标 fps', m.fps != null ? `${m.fps} fps` : '—'],
+    ['画质', m.quality != null ? String(m.quality) : '—'],
+    ['实测码率', m.actualKbps != null ? `${formatBitrate(m.actualKbps)}（${m.actualKbps} kbps）` : '—'],
+    ['码率上限', m.maxBitrateKbps != null ? (m.maxBitrateKbps > 0 ? formatBitrate(m.maxBitrateKbps) : '不限') : '—'],
+    ['长边', m.longEdge != null ? String(m.longEdge) : '—'],
     ['已接收帧', String(s.frames)],
     ['丢帧（序号缺口）', String(s.dropped)],
     ['乱序 / 重复', String(s.duplicates)],
@@ -579,7 +687,12 @@ function updateStatsTable() {
 
 function updateHud() {
   const s = stats.snapshot(nowMs());
-  const parts = [`${s.fps} fps`, formatBytes(s.lastBytes), s.rttSamples ? `${Math.round(s.rttMs)} ms` : '— ms'];
+  const m = selectStreamMeters(state);
+  const parts = [`${s.fps} fps`];
+  if (m.actualFps != null) parts.push(`主机 ${m.actualFps} fps`);
+  if (m.actualKbps != null) parts.push(formatBitrate(m.actualKbps));
+  if (m.quality != null) parts.push(`画质 ${m.quality}`);
+  parts.push(formatBytes(s.lastBytes), s.rttSamples ? `${Math.round(s.rttMs)} ms` : '— ms');
   if (s.dropped > 0) parts.push(`丢 ${s.dropped}`);
   if (ui.hud) ui.hud.textContent = parts.join(' · ');
   if (sheetOpen) updateStatsTable();
@@ -1142,6 +1255,11 @@ function onSessionOpened(msg) {
   applyPlanFromState();
   acquireWakeLock();
   render();
+  if (hasStreamOverrides()) {
+    // Saved fps / quality / bitrate overrides from a previous session: the
+    // session opened with the preset base, so re-apply the complete spec.
+    sendStreamConfigure(`已按你的设置请求流参数：${describeStreamSpec(currentStreamSpec())}`);
+  }
   const capsBrief = JSON.stringify(caps.input || {}).slice(0, 140);
   log(`会话已建立：${host.name || '主机'}（${hostPlatformLabel(host.platform)}）· 输入能力 ${capsBrief}`);
   if (selectInputPlan(state).watchOnly) showToast('主机未开放任何输入通道，当前为仅观看', 'warn', 3000);
@@ -2155,19 +2273,47 @@ function onModeGet() {
   setSheetNotice('info', '已请求主机上报当前模式…');
 }
 
-function onStreamApply() {
-  if (state.phase !== 'streaming' || !state.sessionId) return;
-  const preset = ui.streamPreset.value;
-  if (!PRESET_NAMES.includes(preset)) return;
+/**
+ * Send the COMPLETE stream spec (preset + fps + long_edge + quality +
+ * max_bitrate_kbps). The relay rebases every configure on `preset`, so an
+ * omitted field would snap back to the preset value.
+ */
+function sendStreamConfigure(notice) {
+  if (state.phase !== 'streaming' || !state.sessionId) return false;
+  const spec = currentStreamSpec();
   const id = `s${++msgSeq}`;
-  if (!ws || !ws.ready || !ws.send(streamConfigureEnvelope(state.sessionId, { preset }, id))) {
+  if (!ws || !ws.ready || !ws.send(streamConfigureEnvelope(state.sessionId, spec, id))) {
     setSheetNotice('error', '中继未连接');
-    return;
+    return false;
   }
   pendingIds.set(id, 'stream');
-  lsSet(LS.preset, preset);
-  setSheetNotice('info', `已请求主机切换画质：${PRESET_LABELS[preset]}（下次连接将沿用）`);
-  log(`→ stream.configure preset=${preset}`);
+  lsSet(LS.preset, spec.preset);
+  if (notice) setSheetNotice('info', notice);
+  log(`→ stream.configure ${JSON.stringify(spec)}`);
+  return true;
+}
+
+function onStreamApply() {
+  const preset = ui.streamPreset.value;
+  if (!PRESET_NAMES.includes(preset)) return;
+  const spec = currentStreamSpec();
+  if (!sendStreamConfigure(`已请求主机应用：${describeStreamSpec(spec)}（下次连接将沿用）`)) return;
+}
+
+/** fps/quality/bitrate selects: persist the choice and configure immediately. */
+function onStreamOverrideChange(kind) {
+  if (kind === 'fps' && ui.streamFps) {
+    if (ui.streamFps.value === '') lsDel(LS.fps);
+    else lsSet(LS.fps, ui.streamFps.value);
+  } else if (kind === 'quality' && ui.streamQuality) {
+    if (ui.streamQuality.value === '') lsDel(LS.quality);
+    else lsSet(LS.quality, ui.streamQuality.value);
+  } else if (kind === 'bitrate' && ui.streamBitrate) {
+    if (ui.streamBitrate.value === '') lsDel(LS.bitrate);
+    else lsSet(LS.bitrate, ui.streamBitrate.value);
+  }
+  if (state.phase !== 'streaming') return;
+  sendStreamConfigure(`已请求主机应用：${describeStreamSpec(currentStreamSpec())}`);
 }
 
 function onApplyRelay() {
@@ -2309,7 +2455,7 @@ function registerSw() {
   }
   const doReg = () =>
     navigator.serviceWorker
-      .register('./sw.js')
+      .register('./sw.js?v=20261224a')
       .then((reg) => log('Service Worker 已注册（作用域 ' + (reg.scope || './') + '）'))
       .catch((err) => log('Service Worker 注册失败：' + (err && err.message ? err.message : String(err))));
   if (document.readyState === 'complete') doReg();
@@ -2487,6 +2633,9 @@ function bindUI() {
     const v = ui.streamPreset.value;
     if (PRESET_NAMES.includes(v)) lsSet(LS.preset, v);
   });
+  if (ui.streamFps) ui.streamFps.addEventListener('change', () => onStreamOverrideChange('fps'));
+  if (ui.streamQuality) ui.streamQuality.addEventListener('change', () => onStreamOverrideChange('quality'));
+  if (ui.streamBitrate) ui.streamBitrate.addEventListener('change', () => onStreamOverrideChange('bitrate'));
   ui.btnApplyRelay.addEventListener('click', onApplyRelay);
   ui.btnResetRelay.addEventListener('click', onResetRelay);
   ui.btnForget.addEventListener('click', onForget);
@@ -2560,9 +2709,10 @@ async function boot() {
   ui.relayUrl.value = rawRelay;
   ui.ctlName.value = name || defaultControllerName();
   syncCanvas();
+  initStreamControls();
   bindUI();
   render();
-  log(`控制端已启动（协议 v1 · 中继 ${relayBase || location.origin}）`);
+  log(`控制端已启动（协议 v1.5 · 中继 ${relayBase || location.origin}）`);
   renderCapabilities();
   registerSw();
   postNative({ op: 'ready', platform: state.platform, version: CLIENT_VERSION });
