@@ -1416,7 +1416,9 @@ fn handle_text(
             }
         }
 
-        "mode.state" | "stream.state" => {
+        // Host-pushed live cursor overlay (pointer position/shape/visibility),
+        // relayed to the session controller exactly like stream.state.
+        "mode.state" | "stream.state" | "cursor.state" => {
             let sid = match env.session_id.as_deref() {
                 Some(s) => s,
                 None => {

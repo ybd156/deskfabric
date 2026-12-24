@@ -2,7 +2,7 @@
 // close reporting. Browser-only; no protocol policy lives here (that's app.js
 // + state.js). Text frames are parsed via parseServerMessage (strict JSON).
 
-import { parseServerMessage } from './protocol.js?v=20261224g';
+import { parseServerMessage } from './protocol.js?v=20261225a';
 
 export function createRelayClient({
   url,

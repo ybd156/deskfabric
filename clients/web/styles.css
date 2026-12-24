@@ -1417,3 +1417,493 @@ body[data-mode='touch'] #dpad {
     padding-top: 40px;
   }
 }
+
+/* ====================================================================== */
+/* Immersive session view · bottom dock, collapsible controls, cursors    */
+/* ====================================================================== */
+
+.sprite {
+  position: absolute;
+  width: 0;
+  height: 0;
+  overflow: hidden;
+}
+
+/* The session owns the whole screen: the global topbar is not shown. */
+body[data-view='session'] .topbar {
+  display: none;
+}
+
+.view-session {
+  position: relative;
+  overflow: hidden;
+}
+
+.view-session .stage {
+  position: relative;
+  flex: 1 1 auto;
+  min-height: 0;
+  background: #000;
+  touch-action: none;
+  overflow: hidden;
+}
+
+.stage > #screen {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+}
+
+/* ------------------------------------------------------------- top overlay */
+
+.sess-top {
+  position: absolute;
+  left: 0;
+  right: 0;
+  top: 0;
+  z-index: 12;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: calc(8px + env(safe-area-inset-top)) calc(10px + env(safe-area-inset-right)) 26px calc(10px + env(safe-area-inset-left));
+  background: linear-gradient(180deg, rgba(6, 9, 14, 0.86) 0%, rgba(6, 9, 14, 0.42) 55%, rgba(6, 9, 14, 0) 100%);
+  pointer-events: none;
+}
+
+.sess-top > * {
+  pointer-events: auto;
+}
+
+.sess-icon {
+  flex: 0 0 auto;
+  width: 38px;
+  height: 38px;
+  border-radius: 50%;
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  background: rgba(12, 16, 22, 0.72);
+  -webkit-backdrop-filter: blur(10px);
+  backdrop-filter: blur(10px);
+  color: #eef3f8;
+  font-size: 18px;
+  line-height: 1;
+  cursor: pointer;
+}
+
+.sess-id {
+  flex: 1 1 auto;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+
+.sess-id strong {
+  font-size: 14.5px;
+  font-weight: 650;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  text-shadow: 0 1px 2px rgba(0, 0, 0, 0.5);
+}
+
+.sess-meta {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  flex-wrap: wrap;
+}
+
+.sess-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-size: 11px;
+  color: #c3cfdd;
+  background: rgba(12, 16, 22, 0.6);
+  border: 1px solid rgba(255, 255, 255, 0.1);
+  border-radius: 999px;
+  padding: 1px 7px;
+}
+
+.sess-chip[hidden] {
+  display: none;
+}
+
+.desk-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--accent);
+  display: inline-block;
+}
+
+.sess-chip-btn {
+  flex: 0 0 auto;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 34px;
+  padding: 0 10px;
+  border-radius: 999px;
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  background: rgba(12, 16, 22, 0.68);
+  -webkit-backdrop-filter: blur(10px);
+  backdrop-filter: blur(10px);
+  color: #dbe4ee;
+  font-size: 12px;
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+.chip-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: #5c6a7a;
+  display: inline-block;
+}
+
+.chip-dot.on {
+  background: #3bc46b;
+  box-shadow: 0 0 0 3px rgba(59, 196, 107, 0.18);
+}
+
+.sess-end {
+  flex: 0 0 auto;
+  height: 34px;
+  padding: 0 12px;
+  border-radius: 999px;
+  border: 1px solid rgba(255, 107, 107, 0.5);
+  background: rgba(255, 107, 107, 0.14);
+  color: #ffd5d5;
+  font-size: 13px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+/* ----------------------------------------------------------- cursor overlay */
+
+.cursor-layer {
+  position: absolute;
+  inset: 0;
+  z-index: 6;
+  overflow: hidden;
+  pointer-events: none;
+}
+
+.rcur {
+  position: absolute;
+  left: 0;
+  top: 0;
+  width: 24px;
+  height: 24px;
+  will-change: transform;
+}
+
+.rcur[hidden] {
+  display: none;
+}
+
+.rcur svg {
+  width: 24px;
+  height: 24px;
+  display: block;
+  filter: drop-shadow(0 1px 1.6px rgba(0, 0, 0, 0.55));
+}
+
+.rcur-virtual svg {
+  filter: drop-shadow(0 0 2px rgba(79, 209, 197, 0.95)) drop-shadow(0 2px 3px rgba(0, 0, 0, 0.6));
+}
+
+/* ------------------------------------------------------------------ hud */
+
+.stage .hud {
+  left: calc(10px + env(safe-area-inset-left));
+  bottom: calc(74px + env(safe-area-inset-bottom));
+  z-index: 11;
+  background: rgba(10, 14, 20, 0.62);
+  border: 1px solid rgba(255, 255, 255, 0.08);
+  -webkit-backdrop-filter: blur(8px);
+  backdrop-filter: blur(8px);
+  color: #c6d2e0;
+}
+
+.stage.no-dock .hud {
+  bottom: calc(12px + env(safe-area-inset-bottom));
+}
+
+.stage .toast {
+  bottom: calc(76px + env(safe-area-inset-bottom));
+  z-index: 16;
+}
+
+/* ------------------------------------------------------------------ dock */
+
+.stage .dock {
+  position: absolute;
+  left: 50%;
+  bottom: calc(10px + env(safe-area-inset-bottom));
+  transform: translateX(-50%);
+  z-index: 14;
+  display: flex;
+  flex-direction: row;
+  align-items: center;
+  gap: 1px;
+  max-width: calc(100% - 16px);
+  padding: 4px;
+  border-radius: 999px;
+  background: rgba(11, 15, 21, 0.82);
+  border: 1px solid rgba(255, 255, 255, 0.1);
+  box-shadow: 0 10px 30px rgba(0, 0, 0, 0.5);
+  -webkit-backdrop-filter: blur(16px) saturate(1.35);
+  backdrop-filter: blur(16px) saturate(1.35);
+  overflow-x: auto;
+  scrollbar-width: none;
+}
+
+.stage .dock::-webkit-scrollbar {
+  display: none;
+}
+
+.dock[hidden] {
+  display: none !important;
+}
+
+.dock-b {
+  flex: 0 0 auto;
+  height: 38px;
+  min-width: 44px;
+  padding: 0 11px;
+  border: 0;
+  border-radius: 999px;
+  background: transparent;
+  color: #c7d2de;
+  font-size: 13px;
+  font-weight: 550;
+  cursor: pointer;
+  white-space: nowrap;
+  touch-action: manipulation;
+}
+
+.dock-b:hover {
+  background: rgba(255, 255, 255, 0.08);
+  color: #fff;
+}
+
+.dock-b.active {
+  background: var(--accent);
+  color: var(--accent-ink);
+  font-weight: 650;
+}
+
+.dock-b[hidden] {
+  display: none !important;
+}
+
+.dock-collapse {
+  color: #93a0af;
+  border-radius: 0 999px 999px 0;
+  margin-left: 2px;
+  border-left: 1px solid rgba(255, 255, 255, 0.08);
+}
+
+.dock-fab {
+  position: absolute;
+  right: calc(12px + env(safe-area-inset-right));
+  bottom: calc(12px + env(safe-area-inset-bottom));
+  z-index: 14;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 44px;
+  padding: 0 14px 0 10px;
+  border-radius: 999px;
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  background: rgba(11, 15, 21, 0.86);
+  -webkit-backdrop-filter: blur(14px);
+  backdrop-filter: blur(14px);
+  color: #e8eef5;
+  font-size: 13px;
+  font-weight: 600;
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.5);
+  cursor: pointer;
+}
+
+.dock-fab[hidden] {
+  display: none !important;
+}
+
+.dock-fab svg {
+  width: 18px;
+  height: 18px;
+}
+
+/* ------------------------------------------------------------- pop panels */
+
+.pop {
+  position: absolute;
+  left: 50%;
+  bottom: calc(64px + env(safe-area-inset-bottom));
+  transform: translateX(-50%);
+  z-index: 13;
+  width: min(560px, calc(100% - 20px));
+  max-height: 58%;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px;
+  border-radius: 16px;
+  background: rgba(12, 16, 22, 0.92);
+  border: 1px solid rgba(255, 255, 255, 0.1);
+  box-shadow: 0 14px 40px rgba(0, 0, 0, 0.55);
+  -webkit-backdrop-filter: blur(18px) saturate(1.3);
+  backdrop-filter: blur(18px) saturate(1.3);
+}
+
+.pop[hidden] {
+  display: none !important;
+}
+
+.pop-head {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 0 4px;
+  font-size: 12.5px;
+  font-weight: 650;
+  color: #d7e1ec;
+}
+
+.pop-tip {
+  font-weight: 400;
+  font-size: 11.5px;
+  color: var(--muted);
+}
+
+.pop-sep {
+  height: 1px;
+  background: rgba(255, 255, 255, 0.08);
+  margin: 1px 0;
+}
+
+.pop .pad,
+.pop .dpad {
+  padding: 0 2px;
+}
+
+.pop .pad-row {
+  flex-wrap: wrap;
+}
+
+.pop .btn {
+  min-height: 40px;
+  background: rgba(255, 255, 255, 0.06);
+  border-color: rgba(255, 255, 255, 0.1);
+  color: #e4ebf3;
+}
+
+.pop .btn:hover {
+  background: rgba(255, 255, 255, 0.12);
+}
+
+.pop .btn.wide {
+  flex: 1 1 100%;
+}
+
+.pop .btn.key {
+  min-width: 52px;
+}
+
+.pop .dpad {
+  display: flex;
+  gap: 10px;
+  justify-content: center;
+  align-items: stretch;
+}
+
+.pop .dpad-grid {
+  width: 168px;
+}
+
+.seg-pop {
+  background: rgba(255, 255, 255, 0.05);
+  border-color: rgba(255, 255, 255, 0.08);
+}
+
+.seg-pop button {
+  color: #c7d2de;
+}
+
+.seg-pop button.active {
+  background: var(--accent);
+  color: var(--accent-ink);
+  box-shadow: none;
+}
+
+.switch-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 5px 4px;
+  font-size: 13.5px;
+  color: #e0e8f1;
+  cursor: pointer;
+}
+
+.switch-row input {
+  flex: 0 0 auto;
+  width: 18px;
+  height: 18px;
+  accent-color: var(--accent);
+}
+
+.switch-row small {
+  display: block;
+  margin-top: 1px;
+  font-size: 11.5px;
+  color: var(--muted);
+}
+
+/* --------------------------------------------------------------- text bar */
+
+.stage .textbar {
+  position: absolute;
+  left: 50%;
+  bottom: calc(64px + env(safe-area-inset-bottom));
+  transform: translateX(-50%);
+  z-index: 15;
+  width: min(640px, calc(100% - 16px));
+  border: 1px solid rgba(255, 255, 255, 0.1);
+  border-radius: 14px;
+  background: rgba(12, 16, 22, 0.94);
+  -webkit-backdrop-filter: blur(14px);
+  backdrop-filter: blur(14px);
+  padding: 7px 8px;
+  box-shadow: 0 12px 34px rgba(0, 0, 0, 0.55);
+}
+
+.stage .textbar[hidden] {
+  display: none !important;
+}
+
+body.watch-only .dock-fab {
+  display: none !important;
+}
+
+@media (max-width: 400px) {
+  .dock-b {
+    min-width: 38px;
+    padding: 0 8px;
+    font-size: 12px;
+  }
+  .sess-chip-btn span {
+    display: none;
+  }
+  .sess-chip-btn {
+    padding: 0 9px;
+  }
+}

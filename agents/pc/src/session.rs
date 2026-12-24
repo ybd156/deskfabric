@@ -120,6 +120,9 @@ pub struct ActiveSession {
     /// Host-side WebRTC P2P answerer for this session (created on `p2p.offer`).
     /// While its DataChannel is open, binary frames go over P2P instead of WS.
     pub p2p: Option<HostP2p>,
+    /// Last `cursor.state` snapshot put on the wire (dedupe + 2s heartbeat).
+    pub last_cursor: Option<display::CursorState>,
+    pub cursor_sent_at: Option<Instant>,
 }
 
 /// Why a connection ended.
@@ -438,6 +441,8 @@ where
                                     last_frame: None,
                                     last_sent_at: None,
                                     p2p: None,
+                                    last_cursor: None,
+                                    cursor_sent_at: None,
                                 });
                                 next_frame = Some(now);
                             }
@@ -784,6 +789,34 @@ where
                 let period = active.stream.period();
                 let due = active.next_frame;
                 let started = Instant::now();
+
+                // ---- live cursor overlay (cursor.state, ≤25 Hz + 2 s heartbeat) ----
+                {
+                    let cur = display::cursor_state(&engine.metrics);
+                    let changed = active.last_cursor.as_ref() != Some(&cur);
+                    let since = active
+                        .cursor_sent_at
+                        .map(|t| started.saturating_duration_since(t));
+                    let throttle_ok = since.map(|d| d >= Duration::from_millis(40)).unwrap_or(true);
+                    let heartbeat = since.map(|d| d >= Duration::from_secs(2)).unwrap_or(true);
+                    if (changed && throttle_ok) || heartbeat {
+                        let env = state_envelope(
+                            "cursor.state",
+                            &active.session_id,
+                            json!({
+                                "x": (cur.x * 10000.0).round() / 10000.0,
+                                "y": (cur.y * 10000.0).round() / 10000.0,
+                                "visible": cur.visible,
+                                "shape": cur.shape,
+                            }),
+                        );
+                        if send_env(&mut sink, env).await.is_err() {
+                            return ConnectionEnd::Reconnect { reason: "ws send failed".into() };
+                        }
+                        active.last_cursor = Some(cur);
+                        active.cursor_sent_at = Some(started);
+                    }
+                }
 
                 // ---- capture ----
                 let captured = match engine.capture.as_mut() {

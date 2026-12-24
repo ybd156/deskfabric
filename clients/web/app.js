@@ -47,9 +47,9 @@ import {
   describeClosedReason,
   describeFallbackReason,
   hostPlatformLabel,
-} from './src/protocol.js?v=20261224g';
-import * as input from './src/input.js?v=20261224g';
-import { parseFrame, computeContainRect, normalizePoint, formatBytes } from './src/frame.js?v=20261224g';
+} from './src/protocol.js?v=20261225a';
+import * as input from './src/input.js?v=20261225a';
+import { parseFrame, computeContainRect, normalizePoint, formatBytes } from './src/frame.js?v=20261225a';
 import {
   initialState,
   reducer,
@@ -58,11 +58,11 @@ import {
   selectLinkLabel,
   selectStageMessage,
   selectStreamMeters,
-} from './src/state.js?v=20261224g';
-import { createReconnect } from './src/reconnect.js?v=20261224g';
-import { createStats } from './src/stats.js?v=20261224g';
-import { createApi, ApiError } from './src/api.js?v=20261224g';
-import { createRelayClient } from './src/ws.js?v=20261224g';
+} from './src/state.js?v=20261225a';
+import { createReconnect } from './src/reconnect.js?v=20261225a';
+import { createStats } from './src/stats.js?v=20261225a';
+import { createApi, ApiError } from './src/api.js?v=20261225a';
+import { createRelayClient } from './src/ws.js?v=20261225a';
 import {
   detectFeatures,
   probeRuntime,
@@ -70,27 +70,27 @@ import {
   requestAppFullscreen,
   exitAppFullscreen,
   isFullscreenNow,
-} from './src/features.js?v=20261224g';
+} from './src/features.js?v=20261225a';
 import {
   createP2P,
   shouldAttemptP2P,
   buildP2PEnvelope,
   transportLabel,
   P2P_STATES,
-} from './src/p2p.js?v=20261224g';
-import { detectDesktopModeFromWindow, isMobileUserAgent } from './src/desktop.js?v=20261224g';
+} from './src/p2p.js?v=20261225a';
+import { detectDesktopModeFromWindow, isMobileUserAgent } from './src/desktop.js?v=20261225a';
 import {
   formatDeviceList,
   deviceStatusText,
   canConnectDevice,
   canUnpairDevice,
-} from './src/devices.js?v=20261224g';
+} from './src/devices.js?v=20261225a';
 import {
   formatOverview,
   formatAdminUserList,
   formatAdminDeviceList,
   formatAdminError,
-} from './src/admin.js?v=20261224g';
+} from './src/admin.js?v=20261225a';
 
 // ---------------------------------------------------------------------------
 // Constants & DOM
@@ -129,6 +129,8 @@ const UI_IDS = [
   'relayUrl', 'btnApplyRelay', 'btnResetRelay', 'deviceTable', 'btnForget',
   'cardStats', 'statTable', 'btnResetStats', 'logList', 'btnClearLog', 'capTable',
   'desktopHint',
+  'sessTop', 'btnCursorChip', 'cursorChipDot', 'cursorLayer', 'liveCursor', 'liveCursorUse', 'virtualCursor', 'virtualCursorUse',
+  'popPad', 'popKeys', 'popTv', 'popMore', 'dockFab', 'chkLiveCursor', 'chkAutoHide', 'btnSessionSheet',
   'viewAdmin', 'adminSub', 'btnAdminRefresh', 'btnAdminBack', 'adminMsg',
   'adminOverview', 'adminUsersEmpty', 'adminUsersList', 'adminDevicesEmpty', 'adminDevicesList',
 ];
@@ -174,6 +176,13 @@ let planRef = null;
 let mode = 'touch'; // touch | trackpad | tv
 let sticky = { ctrl: false, alt: false, shift: false, meta: false };
 let cursor = { x: 0.5, y: 0.5 };
+// Live host cursor, pushed by the PC host as `cursor.state` control frames.
+let liveCursor = { x: 0.5, y: 0.5, visible: true, shape: 'arrow', at: 0 };
+let liveCursorOn = true; // overlay switch ("现场鼠标" chip / popover checkbox)
+let dockCollapsed = false; // bottom dock folded to the "操控" pill
+let activePop = null; // null | pad | keys | tv | more
+let autoHide = false; // collapse the dock after 8 s without interaction
+let autoHideTimer = null;
 let rightArmed = false; // reserved: touch-mode "next tap = right click"
 let frameDims = { w: 0, h: 0 };
 let ending = false;
@@ -213,6 +222,17 @@ let adminBusy = false;
 let adminLoaded = false;
 let adminData = { overview: null, users: [], devices: [] };
 let adminError = null;
+
+const CURSOR_SHAPES = [
+  'arrow', 'ibeam', 'hand', 'wait', 'progress', 'crosshair', 'ns-resize', 'ew-resize',
+  'nwse-resize', 'nesw-resize', 'move', 'not-allowed', 'help',
+];
+const CURSOR_SPRITES = {
+  arrow: 'arrow', ibeam: 'ibeam', hand: 'hand', wait: 'wait', progress: 'wait', crosshair: 'cross',
+  'ns-resize': 'ns', 'ew-resize': 'ew', 'nwse-resize': 'nwse', 'nesw-resize': 'nesw',
+  move: 'move', 'not-allowed': 'no', help: 'help',
+};
+const AUTO_HIDE_MS = 8000;
 
 const stats = createStats();
 const reconnect = createReconnect();
@@ -542,11 +562,42 @@ function renderSession() {
     ui.watchBannerText.textContent = `该主机未开放任何输入通道（指针 / 按键 / 文字均不可用），当前为仅观看模式。${missing}`;
   }
 
-  // Dock visibility
-  ui.dock.hidden = !streaming || watch;
+  // Bottom dock (collapsible; watch-only sessions carry no controls at all)
+  const canDock = streaming && !watch;
+  ui.dock.hidden = !canDock || dockCollapsed;
+  ui.dockFab.hidden = !(canDock && dockCollapsed);
+  ui.stage.classList.toggle('no-dock', ui.dock.hidden);
   ui.textBar.hidden = !(streaming && textOpen && plan.canText);
   document.body.dataset.mode = mode;
   if (ui.desktopHint) ui.desktopHint.hidden = !(desktopMode && streaming);
+
+  // Popover panels: at most one at a time, only while streaming.
+  ui.popPad.hidden = !(streaming && activePop === 'pad');
+  ui.popKeys.hidden = !(streaming && activePop === 'keys');
+  ui.popTv.hidden = !(streaming && activePop === 'tv');
+  ui.popMore.hidden = !(streaming && activePop === 'more');
+
+  // Dock buttons: hide what this host/mode cannot use, highlight active tools.
+  for (const b of ui.dock.querySelectorAll('button[data-act]')) {
+    const act = b.dataset.act;
+    if (act === 'pad' || act === 'tv') b.hidden = desktopMode;
+    if (act === 'keys') b.hidden = !(plan.canKeys || plan.canText);
+    let active = false;
+    if (act === 'touch') active = mode === 'touch';
+    else if (act === 'pad') active = mode === 'trackpad' || activePop === 'pad';
+    else if (act === 'keys') active = activePop === 'keys' || textOpen;
+    else if (act === 'tv') active = mode === 'tv' || activePop === 'tv';
+    else if (act === 'more') active = activePop === 'more';
+    else if (act === 'full') active = isFullscreenNow();
+    b.classList.toggle('active', active);
+  }
+
+  if (ui.chkLiveCursor) ui.chkLiveCursor.checked = liveCursorOn;
+  if (ui.chkAutoHide) ui.chkAutoHide.checked = autoHide;
+  ui.btnCursorChip.setAttribute('aria-pressed', liveCursorOn ? 'true' : 'false');
+  ui.cursorChipDot.classList.toggle('on', liveCursorOn);
+  positionCursors();
+  if (autoHide && streaming) noteActivity();
 
   // Mode tabs
   const modes = streaming ? input.allowedModes(plan, state.host && state.host.platform) : [];
@@ -1387,6 +1438,10 @@ function stopSessionLocal() {
   clearTimeout(pendingModeTimer);
   pendingModeTimer = null;
   wheelAcc.reset();
+  liveCursor = { x: 0.5, y: 0.5, visible: true, shape: 'arrow', at: 0 };
+  activePop = null;
+  dockCollapsed = false;
+  stopAutoHide();
 }
 
 function finishSessionClosed(reason, detail) {
@@ -1413,6 +1468,10 @@ function applyPlanFromState() {
   sticky = { ctrl: false, alt: false, shift: false, meta: false };
   rightArmed = false;
   cursor = { x: 0.5, y: 0.5 };
+  liveCursor = { x: 0.5, y: 0.5, visible: true, shape: 'arrow', at: 0 };
+  activePop = null;
+  dockCollapsed = false;
+  stopAutoHide();
   resetTextBar();
   resetGestures();
   frameDims = { w: 0, h: 0 };
@@ -1515,6 +1574,12 @@ function onServerMessage(msg) {
       }
       return;
     }
+    case 'cursor.state': {
+      if (state.phase === 'streaming' && (!msg.session_id || msg.session_id === state.sessionId)) {
+        applyLiveCursor(msg.payload);
+      }
+      return;
+    }
     case '__invalid__':
       log('收到无法解析的控制帧：' + (msg.payload && msg.payload.error));
       return;
@@ -1597,6 +1662,7 @@ function syncCanvas() {
     ui.screen.height = bh;
     redrawLast();
   }
+  positionCursors();
 }
 
 function drawSource(src, sw, sh) {
@@ -1764,8 +1830,10 @@ function onBinaryFrame(u8) {
   const h = r.header;
   stats.onFrame(h.seq, h.totalBytes, nowMs());
   stats.onFrameSize(h.width, h.height);
+  const dimsChanged = frameDims.w !== h.width || frameDims.h !== h.height;
   frameDims.w = h.width;
   frameDims.h = h.height;
+  if (dimsChanged) positionCursors();
   // Latest-frame-wins: the decoder is slower than the network; never queue.
   queuedFrame = { bytes: r.jpeg.slice(), w: h.width, h: h.height };
   if (!decoding) pumpDecode();
@@ -1887,6 +1955,68 @@ function contentRect() {
 
 function eventPoint(ev) {
   return normalizePoint(ev.clientX, ev.clientY, contentRect());
+}
+
+/** Remote frame rectangle in stage-local CSS px (same contain math as canvas). */
+function stageLocalRect() {
+  const r = ui.stage.getBoundingClientRect();
+  const c = computeContainRect(r.width, r.height, frameDims.w || 16, frameDims.h || 9);
+  return { x: c.x, y: c.y, w: c.w, h: c.h };
+}
+
+function positionCursorEl(el, useEl, sprite, x, y) {
+  if (!el) return;
+  const r = stageLocalRect();
+  const px = r.x + x * r.w;
+  const py = r.y + y * r.h;
+  el.style.transform = `translate3d(${px.toFixed(1)}px, ${py.toFixed(1)}px, 0)`;
+  if (useEl) {
+    const href = `#cur-${sprite}`;
+    if (useEl.getAttribute('href') !== href) useEl.setAttribute('href', href);
+  }
+}
+
+/** Reposition / show / hide the live-host and virtual cursors. */
+function positionCursors() {
+  const streaming = state.phase === 'streaming';
+  const showLive = streaming && liveCursorOn && liveCursor.visible;
+  if (ui.liveCursor) {
+    ui.liveCursor.hidden = !showLive;
+    if (showLive) positionCursorEl(ui.liveCursor, ui.liveCursorUse, CURSOR_SPRITES[liveCursor.shape] || 'arrow', liveCursor.x, liveCursor.y);
+  }
+  const showVirtual = streaming && mode === 'trackpad';
+  if (ui.virtualCursor) {
+    ui.virtualCursor.hidden = !showVirtual;
+    if (showVirtual) positionCursorEl(ui.virtualCursor, ui.virtualCursorUse, 'arrow', cursor.x, cursor.y);
+  }
+}
+
+function applyLiveCursor(payload) {
+  const p = payload && typeof payload === 'object' ? payload : {};
+  const x = typeof p.x === 'number' && Number.isFinite(p.x) ? Math.min(1, Math.max(0, p.x)) : liveCursor.x;
+  const y = typeof p.y === 'number' && Number.isFinite(p.y) ? Math.min(1, Math.max(0, p.y)) : liveCursor.y;
+  const shape = typeof p.shape === 'string' && CURSOR_SHAPES.includes(p.shape) ? p.shape : 'arrow';
+  liveCursor = { x, y, visible: p.visible !== false, shape, at: nowMs() };
+  positionCursors();
+}
+
+function noteActivity() {
+  if (!autoHide || state.phase !== 'streaming') return;
+  clearTimeout(autoHideTimer);
+  autoHideTimer = setTimeout(() => {
+    autoHideTimer = null;
+    if (!autoHide || state.phase !== 'streaming') return;
+    if (!dockCollapsed || activePop) {
+      activePop = null;
+      dockCollapsed = true;
+      render();
+    }
+  }, AUTO_HIDE_MS);
+}
+
+function stopAutoHide() {
+  clearTimeout(autoHideTimer);
+  autoHideTimer = null;
 }
 
 function centroid() {
@@ -2209,6 +2339,14 @@ let mouse = null; // {pt, ox, oy, t0, moved, downSent, isDrag}
 
 function onCanvasPointerDown(ev) {
   if (state.phase !== 'streaming' || !planRef || !planRef.canPointer) return;
+  noteActivity();
+  if (activePop) {
+    // First tap on the remote picture just dismisses the open panel.
+    activePop = null;
+    render();
+    ev.preventDefault();
+    return;
+  }
   if (ev.pointerType === 'mouse') {
     if (mode === 'trackpad') {
       if (ev.button === 2) {
@@ -3075,7 +3213,7 @@ function registerSw() {
   }
   const doReg = () =>
     navigator.serviceWorker
-      .register('./sw.js?v=20261224g')
+      .register('./sw.js?v=20261225a')
       .then((reg) => log('Service Worker 已注册（作用域 ' + (reg.scope || './') + '）'))
       .catch((err) => log('Service Worker 注册失败：' + (err && err.message ? err.message : String(err))));
   if (document.readyState === 'complete') doReg();
@@ -3193,10 +3331,12 @@ function bindUI() {
   ui.screen.addEventListener('wheel', onCanvasWheel, { passive: false });
   ui.screen.addEventListener('contextmenu', (ev) => ev.preventDefault());
 
-  // Dock (mode tabs + modifiers + keys + dpad + trackpad buttons)
-  ui.dock.addEventListener('click', (ev) => {
-    const t = ev.target.closest('button');
+  // Session overlays (top bar, dock, popovers): one delegated handler bound to
+  // the stage, since the dock and popovers live inside it.
+  ui.stage.addEventListener('click', (ev) => {
+    const t = ev.target.closest ? ev.target.closest('button') : null;
     if (!t) return;
+    noteActivity();
     if (t.dataset.mode) {
       setMode(t.dataset.mode);
       return;
@@ -3207,6 +3347,10 @@ function bindUI() {
     }
     if (t.dataset.key) {
       pressKey(t.dataset.key);
+      return;
+    }
+    if (t.dataset.act) {
+      onDockAct(t.dataset.act);
       return;
     }
     switch (t.id) {
@@ -3227,12 +3371,48 @@ function bindUI() {
         break;
       case 'btnKeyboard':
         if (textOpen) closeTextBar();
-        else openTextBar();
+        else {
+          activePop = null;
+          render();
+          openTextBar();
+        }
+        break;
+      case 'btnSessionSheet':
+        activePop = null;
+        render();
+        openSheet();
         break;
       default:
         break;
     }
   });
+
+  ui.dockFab.addEventListener('click', () => {
+    dockCollapsed = false;
+    render();
+    noteActivity();
+  });
+  ui.btnCursorChip.addEventListener('click', () => {
+    liveCursorOn = !liveCursorOn;
+    render();
+  });
+  if (ui.chkLiveCursor) {
+    ui.chkLiveCursor.addEventListener('change', () => {
+      liveCursorOn = ui.chkLiveCursor.checked;
+      render();
+    });
+  }
+  if (ui.chkAutoHide) {
+    ui.chkAutoHide.addEventListener('change', () => {
+      autoHide = ui.chkAutoHide.checked;
+      if (autoHide) noteActivity();
+      else stopAutoHide();
+      render();
+    });
+  }
+
+  // Any interaction on the stage keeps the auto-hide timer alive.
+  ui.stage.addEventListener('pointerdown', noteActivity, true);
 
   // Text bar
   ui.textInput.addEventListener('input', () => {
@@ -3327,6 +3507,53 @@ function setMode(m) {
   render();
   const label = m === 'touch' ? '触摸' : m === 'trackpad' ? '触控板' : 'TV 遥控';
   log('输入模式切换：' + label);
+  noteActivity();
+}
+
+// Dock buttons (data-act): touch | pad | keys | tv | full | more | collapse.
+function onDockAct(act) {
+  if (state.phase !== 'streaming' || !planRef) return;
+  const modes = input.allowedModes(planRef, state.host && state.host.platform);
+  switch (act) {
+    case 'touch':
+      activePop = null;
+      if (mode !== 'touch' && modes.includes('touch')) setMode('touch');
+      else render();
+      break;
+    case 'pad': {
+      const next = activePop === 'pad' ? null : 'pad';
+      activePop = next;
+      if (next && mode !== 'trackpad' && modes.includes('trackpad')) setMode('trackpad');
+      else render();
+      break;
+    }
+    case 'keys':
+      activePop = activePop === 'keys' ? null : 'keys';
+      render();
+      break;
+    case 'tv': {
+      const next = activePop === 'tv' ? null : 'tv';
+      activePop = next;
+      if (next && mode !== 'tv' && modes.includes('tv')) setMode('tv');
+      else render();
+      break;
+    }
+    case 'full':
+      onFullscreenClick();
+      break;
+    case 'more':
+      activePop = activePop === 'more' ? null : 'more';
+      render();
+      break;
+    case 'collapse':
+      activePop = null;
+      dockCollapsed = true;
+      render();
+      break;
+    default:
+      break;
+  }
+  noteActivity();
 }
 
 // ---------------------------------------------------------------------------

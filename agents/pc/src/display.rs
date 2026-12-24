@@ -3,7 +3,9 @@
 
 use windows::Win32::Foundation::POINT;
 use windows::Win32::UI::WindowsAndMessaging::{
-    GetCursorPos, GetSystemMetrics, SM_CXSCREEN, SM_CXVIRTUALSCREEN, SM_CYSCREEN,
+    GetCursorInfo, GetCursorPos, GetSystemMetrics, LoadCursorW, CURSORINFO, HCURSOR, IDC_APPSTARTING,
+    IDC_ARROW, IDC_CROSS, IDC_HAND, IDC_HELP, IDC_IBEAM, IDC_NO, IDC_SIZEALL, IDC_SIZENESW,
+    IDC_SIZENS, IDC_SIZENWSE, IDC_SIZEWE, IDC_WAIT, SM_CXSCREEN, SM_CXVIRTUALSCREEN, SM_CYSCREEN,
     SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN,
 };
 
@@ -84,6 +86,77 @@ pub fn cursor_pos() -> Option<(i32, i32)> {
 
 pub fn set_cursor_pos(x: i32, y: i32) -> bool {
     unsafe { windows::Win32::UI::WindowsAndMessaging::SetCursorPos(x, y).is_ok() }
+}
+
+/// Live cursor state pushed to the controller as `cursor.state` so the remote
+/// view can draw a pointer overlay (the screen capture itself has no cursor).
+#[derive(Clone, Debug, PartialEq)]
+pub struct CursorState {
+    /// Normalised position over the captured (primary) monitor, 0..1.
+    pub x: f64,
+    pub y: f64,
+    pub visible: bool,
+    /// CSS cursor keyword hint: arrow | ibeam | hand | wait | crosshair | ...
+    pub shape: &'static str,
+}
+
+fn standard_cursors() -> &'static [(usize, &'static str)] {
+    use std::sync::OnceLock;
+    static CUR: OnceLock<Vec<(usize, &'static str)>> = OnceLock::new();
+    CUR.get_or_init(|| {
+        let ids: [(windows::core::PCWSTR, &'static str); 12] = [
+            (IDC_ARROW, "arrow"),
+            (IDC_IBEAM, "ibeam"),
+            (IDC_HAND, "hand"),
+            (IDC_WAIT, "wait"),
+            (IDC_APPSTARTING, "progress"),
+            (IDC_CROSS, "crosshair"),
+            (IDC_SIZENS, "ns-resize"),
+            (IDC_SIZEWE, "ew-resize"),
+            (IDC_SIZENWSE, "nwse-resize"),
+            (IDC_SIZENESW, "nesw-resize"),
+            (IDC_SIZEALL, "move"),
+            (IDC_NO, "not-allowed"),
+        ];
+        let mut out = Vec::with_capacity(ids.len() + 1);
+        for (id, name) in ids {
+            if let Ok(h) = unsafe { LoadCursorW(None, id) } {
+                out.push((h.0 as usize, name));
+            }
+        }
+        if let Ok(h) = unsafe { LoadCursorW(None, IDC_HELP) } {
+            out.push((h.0 as usize, "help"));
+        }
+        out
+    })
+}
+
+/// Sample the real pointer: normalised primary-monitor position, visibility and
+/// a cursor shape hint. Returns visible=false when the cursor is hidden or the
+/// Win32 call fails.
+pub fn cursor_state(metrics: &ScreenMetrics) -> CursorState {
+    let mut info = CURSORINFO {
+        cbSize: std::mem::size_of::<CURSORINFO>() as u32,
+        ..Default::default()
+    };
+    let ok = unsafe { GetCursorInfo(&mut info).is_ok() };
+    if !ok {
+        return CursorState { x: 0.0, y: 0.0, visible: false, shape: "arrow" };
+    }
+    let visible = (info.flags.0 & 1) != 0 && !info.hCursor.is_invalid();
+    let w = metrics.primary_width.max(1) as f64;
+    let h = metrics.primary_height.max(1) as f64;
+    let x = ((info.ptScreenPos.x as f64) / w).clamp(0.0, 1.0);
+    let y = ((info.ptScreenPos.y as f64) / h).clamp(0.0, 1.0);
+    let mut shape = "arrow";
+    let cur_handle = info.hCursor.0 as usize;
+    for (hcur, name) in standard_cursors() {
+        if *hcur == cur_handle {
+            shape = *name;
+            break;
+        }
+    }
+    CursorState { x, y, visible, shape }
 }
 
 #[cfg(test)]
