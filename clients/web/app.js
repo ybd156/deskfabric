@@ -47,9 +47,9 @@ import {
   describeClosedReason,
   describeFallbackReason,
   hostPlatformLabel,
-} from './src/protocol.js?v=20261224a';
-import * as input from './src/input.js?v=20261224a';
-import { parseFrame, computeContainRect, normalizePoint, formatBytes } from './src/frame.js?v=20261224a';
+} from './src/protocol.js?v=20261224b';
+import * as input from './src/input.js?v=20261224b';
+import { parseFrame, computeContainRect, normalizePoint, formatBytes } from './src/frame.js?v=20261224b';
 import {
   initialState,
   reducer,
@@ -58,11 +58,11 @@ import {
   selectLinkLabel,
   selectStageMessage,
   selectStreamMeters,
-} from './src/state.js?v=20261224a';
-import { createReconnect } from './src/reconnect.js?v=20261224a';
-import { createStats } from './src/stats.js?v=20261224a';
-import { createApi, ApiError } from './src/api.js?v=20261224a';
-import { createRelayClient } from './src/ws.js?v=20261224a';
+} from './src/state.js?v=20261224b';
+import { createReconnect } from './src/reconnect.js?v=20261224b';
+import { createStats } from './src/stats.js?v=20261224b';
+import { createApi, ApiError } from './src/api.js?v=20261224b';
+import { createRelayClient } from './src/ws.js?v=20261224b';
 import {
   detectFeatures,
   probeRuntime,
@@ -70,7 +70,14 @@ import {
   requestAppFullscreen,
   exitAppFullscreen,
   isFullscreenNow,
-} from './src/features.js?v=20261224a';
+} from './src/features.js?v=20261224b';
+import {
+  createP2P,
+  shouldAttemptP2P,
+  buildP2PEnvelope,
+  transportLabel,
+  P2P_STATES,
+} from './src/p2p.js?v=20261224b';
 
 // ---------------------------------------------------------------------------
 // Constants & DOM
@@ -98,7 +105,7 @@ const UI_IDS = [
   'authUsername', 'authPassword', 'authInvite', 'authSignupCode', 'btnAuthSubmit', 'authMsg',
   'viewPair', 'pairForm', 'pairCode', 'ctlName', 'btnPair', 'pairMsg', 'btnPairBack',
   'viewHosts', 'hostsSub', 'btnRefresh', 'lastClosedNote', 'hostList', 'hostsEmpty', 'btnPairNew', 'btnAddHost',
-  'viewSession', 'btnBack', 'sessHostName', 'sessState', 'btnEndSession',
+  'viewSession', 'btnBack', 'sessHostName', 'sessState', 'transportBadge', 'btnEndSession',
   'stage', 'screen', 'stageMsg', 'stageMsgText', 'stageMsgSub', 'watchBanner', 'watchBannerText', 'hud', 'toast',
   'textBar', 'textInput', 'btnTextSend', 'btnTextDone',
   'dock', 'modeSeg', 'trackpadRow', 'btnLeft', 'btnRight', 'btnDouble', 'btnScrollUp', 'btnScrollDown',
@@ -194,6 +201,8 @@ let toastTimer = null;
 let lastToastAt = 0;
 let lastToastText = '';
 let pingTimer = null;
+let p2p = null;
+let transportState = P2P_STATES.RELAY;
 
 // ---------------------------------------------------------------------------
 // Small UI helpers
@@ -445,6 +454,7 @@ function renderSession() {
   const pill = streaming ? (plan.watchOnly ? ['仅观看', 'warn'] : ['已连接', 'ok']) : state.phase === 'reconnecting' ? ['重连中', 'warn'] : ['等待接受', 'warn'];
   ui.sessState.textContent = pill[0];
   ui.sessState.dataset.kind = pill[1];
+  updateTransportBadge();
 
   const sm = selectStageMessage(state);
   ui.stageMsg.hidden = !sm;
@@ -665,6 +675,7 @@ function updateStatsTable() {
   const m = selectStreamMeters(state);
   setTable(ui.statTable, [
     ['连接', selectLinkLabel(state) + (state.link === 'ready' ? `（RTT ${s.rttSamples ? Math.round(s.rttMs) + ' ms' : '—'}）` : '')],
+    ['传输通道', transportLabel(transportState)],
     ['会话', state.sessionId || '—'],
     ['帧率', s.frames ? `${s.fps} fps` : '—'],
     ['实际 fps（主机）', m.actualFps != null ? `${m.actualFps} fps` : '—'],
@@ -688,7 +699,7 @@ function updateStatsTable() {
 function updateHud() {
   const s = stats.snapshot(nowMs());
   const m = selectStreamMeters(state);
-  const parts = [`${s.fps} fps`];
+  const parts = [transportLabel(transportState), `${s.fps} fps`];
   if (m.actualFps != null) parts.push(`主机 ${m.actualFps} fps`);
   if (m.actualKbps != null) parts.push(formatBitrate(m.actualKbps));
   if (m.quality != null) parts.push(`画质 ${m.quality}`);
@@ -1093,6 +1104,7 @@ function onSocketClosed(info, clientRef) {
   if (clientRef !== ws) return;
   ws = null;
   stopPing();
+  stopP2P();
   clearRequestTimer();
   pendingRequest = null;
   const code = info && typeof info.code === 'number' ? info.code : 1006;
@@ -1177,6 +1189,7 @@ function endSession(reason = 'user_closed') {
 }
 
 function stopSessionLocal() {
+  stopP2P();
   clearRequestTimer();
   pendingRequest = null;
   clearTimeout(endingTimer);
@@ -1255,6 +1268,7 @@ function onSessionOpened(msg) {
   applyPlanFromState();
   acquireWakeLock();
   render();
+  startP2P(sid, caps);
   if (hasStreamOverrides()) {
     // Saved fps / quality / bitrate overrides from a previous session: the
     // session opened with the preset base, so re-apply the complete spec.
@@ -1304,6 +1318,14 @@ function onServerMessage(msg) {
       return onSessionOpened(msg);
     case 'session.closed':
       return onSessionClosed(msg);
+    case 'p2p.answer':
+    case 'p2p.ice':
+    case 'p2p.failed': {
+      if (state.phase !== 'streaming' || !p2p) return;
+      if (msg.session_id && msg.session_id !== state.sessionId) return;
+      p2p.handleSignal(msg);
+      return;
+    }
     case 'mode.state': {
       if (state.phase === 'streaming' && (!msg.session_id || msg.session_id === state.sessionId)) {
         clearTimeout(pendingModeTimer);
@@ -1421,6 +1443,81 @@ function redrawLast() {
   if (lastBitmap) drawSource(lastBitmap, frameDims.w || lastBitmap.width, frameDims.h || lastBitmap.height);
   else if (lastImg) drawSource(lastImg, frameDims.w || lastImg.naturalWidth, frameDims.h || lastImg.naturalHeight);
   else clearCanvas();
+}
+
+// ---------------------------------------------------------------------------
+// P2P transport (PROTOCOL.md §10): WebRTC DataChannel carries video frames
+// only. Control/input always stays on the WS relay; any P2P failure falls
+// back to WS relay frames without touching the session.
+// ---------------------------------------------------------------------------
+
+function updateTransportBadge() {
+  if (!ui.transportBadge) return;
+  ui.transportBadge.textContent = transportLabel(transportState);
+  ui.transportBadge.dataset.state = transportState;
+  ui.transportBadge.dataset.kind =
+    transportState === P2P_STATES.CONNECTED
+      ? 'ok'
+      : transportState === P2P_STATES.CONNECTING
+        ? 'warn'
+        : 'info';
+}
+
+function setTransportState(next) {
+  transportState =
+    next === P2P_STATES.CONNECTING || next === P2P_STATES.CONNECTED ? next : P2P_STATES.RELAY;
+  updateTransportBadge();
+  if (sheetOpen) updateStatsTable();
+}
+
+function stopP2P() {
+  const p = p2p;
+  p2p = null;
+  if (p) {
+    try {
+      p.close();
+    } catch {
+      /* ignore */
+    }
+  }
+  setTransportState(P2P_STATES.RELAY);
+}
+
+function startP2P(sid, caps) {
+  stopP2P();
+  if (!sid || !shouldAttemptP2P(caps)) {
+    log('P2P：主机未声明 p2p 或浏览器不支持 WebRTC，继续走中继');
+    return;
+  }
+  let client = null;
+  client = createP2P({
+    sessionId: sid,
+    sendSignal: (type, payload) => {
+      if (!ws || !ws.ready) return;
+      ws.send(buildP2PEnvelope(type, sid, payload, `p2p-${++msgSeq}`));
+    },
+    onFrame: (buf) => {
+      if (state.phase !== 'streaming') return;
+      onBinaryFrame(new Uint8Array(buf));
+    },
+    onState: (st, detail) => {
+      if (p2p !== client) return;
+      const prev = transportState;
+      setTransportState(st);
+      if (st === prev) return;
+      if (st === P2P_STATES.CONNECTING) log('P2P：已发起直连（8 秒内未建立则回退中继）');
+      else if (st === P2P_STATES.CONNECTED) log('P2P 直连已建立，视频帧改走 DataChannel');
+      else if (prev !== P2P_STATES.RELAY) {
+        log(`P2P 未建立（${(detail && detail.reason) || 'unknown'}），继续使用中继`);
+      }
+    },
+  });
+  p2p = client;
+  Promise.resolve(client.start(sid))
+    .then((ok) => {
+      if (p2p === client && ok) log('→ p2p.offer 已发送（等待主机 answer）');
+    })
+    .catch(() => {});
 }
 
 function onBinaryFrame(u8) {
@@ -2455,7 +2552,7 @@ function registerSw() {
   }
   const doReg = () =>
     navigator.serviceWorker
-      .register('./sw.js?v=20261224a')
+      .register('./sw.js?v=20261224b')
       .then((reg) => log('Service Worker 已注册（作用域 ' + (reg.scope || './') + '）'))
       .catch((err) => log('Service Worker 注册失败：' + (err && err.message ? err.message : String(err))));
   if (document.readyState === 'complete') doReg();

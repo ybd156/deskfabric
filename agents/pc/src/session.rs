@@ -27,6 +27,7 @@ use crate::config::Config;
 use crate::display::{self, ScreenMetrics};
 use crate::encode::encode_jpeg_bgra;
 use crate::input::{InputBackend, InputError, InputExecutor};
+use crate::p2p::{self, HostP2p, P2pEvent};
 use crate::rest::RestClient;
 use crate::secrets;
 use crate::stream::{judge_frame_size, BudgetVerdict, StreamController};
@@ -116,6 +117,9 @@ pub struct ActiveSession {
     pub last_frame: Option<(Vec<u8>, u16, u16)>,
     /// When the last frame (or keep-alive) was put on the wire.
     pub last_sent_at: Option<Instant>,
+    /// Host-side WebRTC P2P answerer for this session (created on `p2p.offer`).
+    /// While its DataChannel is open, binary frames go over P2P instead of WS.
+    pub p2p: Option<HostP2p>,
 }
 
 /// Why a connection ended.
@@ -171,6 +175,23 @@ where
     sink.send(Message::Text(value.to_string().into())).await
 }
 
+/// Send one binary video frame. When this session's P2P data channel is open
+/// the frame goes over the DataChannel (same bytes as the WS frame); otherwise,
+/// or if the P2P send fails, it goes over the WS relay. The returned error is
+/// the WS send error only (fatal for the connection); a P2P failure silently
+/// degrades to the relay.
+async fn send_frame_bytes<S>(active: &ActiveSession, sink: &mut S, frame: Vec<u8>) -> Result<(), WsError>
+where
+    S: futures_util::Sink<Message, Error = WsError> + Unpin,
+{
+    if let Some(p2p) = active.p2p.as_ref() {
+        if p2p.dc_open() && p2p.send_frame(&frame).await {
+            return Ok(());
+        }
+    }
+    sink.send(Message::Binary(frame.into())).await
+}
+
 fn error_envelope(session_id: Option<&str>, id: &str, code: ErrorCode, message: &str, ref_id: Option<&str>) -> Value {
     let mut payload = json!({
         "code": code.as_str(),
@@ -189,6 +210,18 @@ fn error_envelope(session_id: Option<&str>, id: &str, code: ErrorCode, message: 
 
 fn state_envelope(kind: &str, session_id: &str, payload: Value) -> Value {
     json!({"type": kind, "session_id": session_id, "payload": payload})
+}
+
+/// Envelope for `p2p.*` signalling messages: `{type, id, session_id, payload}`.
+/// The relay requires the envelope `session_id`, and `payload.session_id`
+/// (when present) must equal it.
+fn p2p_envelope(kind: &str, session_id: &str, payload: Value) -> Value {
+    json!({
+        "type": kind,
+        "id": format!("p2p-{}", now_ms()),
+        "session_id": session_id,
+        "payload": payload,
+    })
 }
 
 /// Run one connection over `ws` until it closes or the user quits.
@@ -289,6 +322,10 @@ where
         err_seq = err_seq.wrapping_add(1);
         format!("e-{err_seq}")
     };
+
+    // Events from the WebRTC callbacks of this connection's PeerConnection(s):
+    // local ICE candidates, data-channel open/close, peer-connection failure.
+    let (p2p_tx, mut p2p_rx) = mpsc::unbounded_channel::<P2pEvent>();
 
     loop {
         let frame_sleep = async {
@@ -400,6 +437,7 @@ where
                                     capture_failures: 0,
                                     last_frame: None,
                                     last_sent_at: None,
+                                    p2p: None,
                                 });
                                 next_frame = Some(now);
                             }
@@ -416,8 +454,14 @@ where
                                     None => false,
                                 };
                                 if matches {
-                                    let active = engine.active.take().unwrap();
+                                    let mut active = engine.active.take().unwrap();
                                     let seq = active.stream.frame_seq();
+                                    // Tear down the P2P leg of this session (if any)
+                                    // and drop its queued events.
+                                    if let Some(mut host) = active.p2p.take() {
+                                        host.close().await;
+                                    }
+                                    while p2p_rx.try_recv().is_ok() {}
                                     engine.active_flag.store(false, Ordering::SeqCst);
                                     // invalidate queued input for the old session
                                     engine.epoch.fetch_add(1, Ordering::SeqCst);
@@ -561,6 +605,90 @@ where
                             }
                             "ping" => { /* relay answers pings itself; ignore */ }
                             "pong" => {}
+                            // ---- P2P signalling (docs/PROTOCOL.md §10) ----
+                            "p2p.offer" => {
+                                let sid = v.get("session_id").and_then(|x| x.as_str()).unwrap_or("").to_string();
+                                let payload = v.get("payload").cloned().unwrap_or(Value::Null);
+                                let Some(active) = engine.active.as_mut() else {
+                                    debug!("p2p.offer with no active session; ignored");
+                                    continue;
+                                };
+                                if active.session_id != sid {
+                                    debug!("p2p.offer for non-active session {sid}; ignored");
+                                    continue;
+                                }
+                                let offer_sdp = match p2p::parse_offer_sdp(&payload) {
+                                    Ok(s) => s,
+                                    Err(reason) => {
+                                        warn!("p2p.offer invalid ({reason})");
+                                        let env = p2p_envelope("p2p.failed", &sid, p2p::failed_payload(&sid, reason));
+                                        let _ = send_env(&mut sink, env).await;
+                                        continue;
+                                    }
+                                };
+                                // Drop any events left over from an older PeerConnection.
+                                while p2p_rx.try_recv().is_ok() {}
+                                let mut host = HostP2p::new(p2p_tx.clone());
+                                match host.handle_offer(&offer_sdp).await {
+                                    Ok(answer_sdp) => {
+                                        let env = p2p_envelope("p2p.answer", &sid, p2p::answer_payload(&sid, &answer_sdp));
+                                        if send_env(&mut sink, env).await.is_err() {
+                                            return ConnectionEnd::Reconnect { reason: "ws send failed".into() };
+                                        }
+                                        info!(
+                                            "p2p: answer sent for session {sid} ({} SDP bytes); frames stay on WS until the data channel opens",
+                                            answer_sdp.len()
+                                        );
+                                        active.p2p = Some(host);
+                                    }
+                                    Err(reason) => {
+                                        warn!("p2p: offer handling failed ({reason}); staying on WS relay");
+                                        let env = p2p_envelope("p2p.failed", &sid, p2p::failed_payload(&sid, reason));
+                                        let _ = send_env(&mut sink, env).await;
+                                    }
+                                }
+                            }
+                            "p2p.ice" => {
+                                let sid = v.get("session_id").and_then(|x| x.as_str()).unwrap_or("").to_string();
+                                let payload = v.get("payload").cloned().unwrap_or(Value::Null);
+                                let Some(active) = engine.active.as_mut() else {
+                                    debug!("p2p.ice with no active session; ignored");
+                                    continue;
+                                };
+                                if active.session_id != sid {
+                                    debug!("p2p.ice for non-active session {sid}; ignored");
+                                    continue;
+                                }
+                                let Some(host) = active.p2p.as_ref() else {
+                                    debug!("p2p.ice with no PeerConnection; ignored");
+                                    continue;
+                                };
+                                match p2p::parse_ice_candidate(&payload) {
+                                    Ok(Some(cand)) => {
+                                        if let Err(e) = host.add_ice_candidate(cand).await {
+                                            debug!("p2p: add_ice_candidate failed ({e}); ignored");
+                                        }
+                                    }
+                                    Ok(None) => { /* end-of-candidates */ }
+                                    Err(e) => debug!("p2p.ice malformed ({e}); ignored"),
+                                }
+                            }
+                            "p2p.failed" => {
+                                let sid = v.get("session_id").and_then(|x| x.as_str()).unwrap_or("").to_string();
+                                let reason = v["payload"]["reason"].as_str().unwrap_or("remote_failed").to_string();
+                                if let Some(active) = engine.active.as_mut() {
+                                    if active.session_id == sid {
+                                        if let Some(mut host) = active.p2p.take() {
+                                            host.close().await;
+                                        }
+                                        info!("p2p: controller reported failure ({reason}); PeerConnection closed, staying on WS relay");
+                                    }
+                                }
+                            }
+                            "p2p.answer" => {
+                                // Host is always the answerer; it never sends offers.
+                                debug!("ignoring p2p.answer (host does not send offers)");
+                            }
                             other => {
                                 debug!("ignoring unsupported message type from relay: {other}");
                             }
@@ -589,6 +717,45 @@ where
                             reason: format!("relay closed connection: code={code} reason={reason}"),
                         };
                     }
+                }
+            }
+            // ---- P2P events from the webrtc callbacks ----
+            ev = p2p_rx.recv() => {
+                if let Some(ev) = ev {
+                match ev {
+                    P2pEvent::LocalCandidate(cand) => {
+                        if let Some(active) = engine.active.as_ref() {
+                            if active.p2p.is_some() {
+                                let sid = active.session_id.clone();
+                                let env = p2p_envelope("p2p.ice", &sid, p2p::ice_payload(&sid, &cand));
+                                if send_env(&mut sink, env).await.is_err() {
+                                    return ConnectionEnd::Reconnect { reason: "ws send failed".into() };
+                                }
+                            }
+                        }
+                    }
+                    P2pEvent::DcOpen => {
+                        info!("p2p: data channel open — frames now go over P2P");
+                    }
+                    P2pEvent::DcClosed => {
+                        info!("p2p: data channel closed — frames fall back to the WS relay");
+                    }
+                    P2pEvent::Failed(reason) => {
+                        warn!("p2p: peer connection failed ({reason}) — frames stay on the WS relay");
+                        if let Some(active) = engine.active.as_mut() {
+                            if let Some(mut host) = active.p2p.take() {
+                                host.close().await;
+                            }
+                            let sid = active.session_id.clone();
+                            let env = p2p_envelope("p2p.failed", &sid, p2p::failed_payload(&sid, &reason));
+                            let _ = send_env(&mut sink, env).await;
+                        }
+                    }
+                }
+                } else {
+                    // `p2p_tx` lives as long as this connection, so the channel
+                    // only closes at teardown; yield instead of spinning hot.
+                    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
                 }
             }
             res = input_rx.recv() => {
@@ -711,7 +878,7 @@ where
                                 let seq = active.stream.frame_seq().wrapping_add(1);
                                 let frame = build_frame(seq, now_ms(), width as u16, height as u16, &jpeg);
                                 let frame_len = frame.len();
-                                if let Err(e) = sink.send(Message::Binary(frame.into())).await {
+                                if let Err(e) = send_frame_bytes(active, &mut sink, frame).await {
                                     return ConnectionEnd::Reconnect { reason: format!("ws send failed: {e}") };
                                 }
                                 let cost = started.elapsed();
@@ -783,7 +950,7 @@ where
                                 let seq = active.stream.frame_seq().wrapping_add(1);
                                 let frame = build_frame(seq, now_ms(), *w, *h, jpeg);
                                 let frame_len = frame.len();
-                                if let Err(e) = sink.send(Message::Binary(frame.into())).await {
+                                if let Err(e) = send_frame_bytes(active, &mut sink, frame).await {
                                     return ConnectionEnd::Reconnect { reason: format!("ws send failed: {e}") };
                                 }
                                 let now2 = Instant::now();
@@ -816,12 +983,16 @@ where
                         "payload": {"reason": "backend_lost"}
                     });
                     let _ = send_env(&mut sink, env).await;
-                    if let Some(old) = engine.active.take() {
+                    if let Some(mut old) = engine.active.take() {
                         info!(
                             "capture backend lost; closed session {} (sent {} frames)",
                             old.session_id,
                             old.stream.frame_seq()
                         );
+                        if let Some(mut host) = old.p2p.take() {
+                            host.close().await;
+                        }
+                        while p2p_rx.try_recv().is_ok() {}
                     }
                     engine.active_flag.store(false, Ordering::SeqCst);
                     engine.epoch.fetch_add(1, Ordering::SeqCst);
@@ -1018,6 +1189,13 @@ pub async fn run_host(
             Ok((ws, _resp)) => {
                 let mut connected = false;
                 let end = run_connection(ws, &mut engine, &mut console_rx, &mut res_rx, &mut connected).await;
+                // The WS connection ended: tear down any P2P leg it carried.
+                // (A reconnect starts clean; the controller re-offers if needed.)
+                if let Some(active) = engine.active.as_mut() {
+                    if let Some(mut host) = active.p2p.take() {
+                        host.close().await;
+                    }
+                }
                 if connected {
                     // a healthy connection resets the reconnect backoff
                     backoff.reset();

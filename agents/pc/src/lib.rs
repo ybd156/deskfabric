@@ -14,6 +14,7 @@ pub mod dpi;
 pub mod encode;
 pub mod input;
 pub mod logger;
+pub mod p2p;
 pub mod rest;
 pub mod secrets;
 pub mod selftest;

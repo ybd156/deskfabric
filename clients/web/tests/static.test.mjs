@@ -23,6 +23,7 @@ const SHELL_FILES = [
   'src/features.js',
   'src/frame.js',
   'src/input.js',
+  'src/p2p.js',
   'src/protocol.js',
   'src/reconnect.js',
   'src/state.js',

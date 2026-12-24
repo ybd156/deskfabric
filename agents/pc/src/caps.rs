@@ -41,7 +41,10 @@ pub fn capabilities_for(capture_backend: &str) -> Value {
             "keys": KEY_CODES.to_vec(),
             "key_injection": "sendinput",
             "text": "sendinput"
-        }
+        },
+        // WebRTC DataChannel P2P is compiled into this agent (`crate::p2p`);
+        // the controller only sends `p2p.offer` when this is true.
+        "p2p": true
     })
 }
 
@@ -76,6 +79,7 @@ mod tests {
         assert_eq!(c["input"]["keys"].as_array().unwrap().len(), 34);
         assert_eq!(c["input"]["key_injection"], "sendinput");
         assert_eq!(c["input"]["text"], "sendinput");
+        assert_eq!(c["p2p"], true);
 
         let none = capabilities_for("none");
         assert_eq!(none["backend"]["active"], "none");

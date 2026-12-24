@@ -15,10 +15,10 @@
   <meta name="apple-mobile-web-app-title" content="远程桌面">
   <meta name="format-detection" content="telephone=no">
   <title>远程桌面 · 控制端</title>
-  <link rel="manifest" href="./manifest.webmanifest?v=20261224a">
+  <link rel="manifest" href="./manifest.webmanifest?v=20261224b">
   <link rel="icon" type="image/png" sizes="192x192" href="./icons/icon-192.png">
   <link rel="apple-touch-icon" sizes="180x180" href="./icons/icon-180.png">
-  <link rel="stylesheet" href="./styles.css?v=20261224a">
+  <link rel="stylesheet" href="./styles.css?v=20261224b">
 </head>
 <body data-view="loading" data-mode="touch">
   <div id="app">
@@ -148,6 +148,7 @@
         <div class="session-title">
           <strong id="sessHostName">—</strong>
           <span id="sessState" class="pill" data-kind="info">—</span>
+          <span id="transportBadge" class="pill" data-kind="info" data-state="relay" title="视频帧通道">中继</span>
         </div>
         <button id="btnEndSession" class="btn btn-danger" type="button">结束会话</button>
       </div>
@@ -316,6 +317,6 @@
   </aside>
 
   <noscript>此页面需要启用 JavaScript。</noscript>
-  <script type="module" src="./app.js?v=20261224a"></script>
+  <script type="module" src="./app.js?v=20261224b"></script>
 </body>
 </html>
