@@ -47,9 +47,9 @@ import {
   describeClosedReason,
   describeFallbackReason,
   hostPlatformLabel,
-} from './src/protocol.js?v=20261224d';
-import * as input from './src/input.js?v=20261224d';
-import { parseFrame, computeContainRect, normalizePoint, formatBytes } from './src/frame.js?v=20261224d';
+} from './src/protocol.js?v=20261224e';
+import * as input from './src/input.js?v=20261224e';
+import { parseFrame, computeContainRect, normalizePoint, formatBytes } from './src/frame.js?v=20261224e';
 import {
   initialState,
   reducer,
@@ -58,11 +58,11 @@ import {
   selectLinkLabel,
   selectStageMessage,
   selectStreamMeters,
-} from './src/state.js?v=20261224d';
-import { createReconnect } from './src/reconnect.js?v=20261224d';
-import { createStats } from './src/stats.js?v=20261224d';
-import { createApi, ApiError } from './src/api.js?v=20261224d';
-import { createRelayClient } from './src/ws.js?v=20261224d';
+} from './src/state.js?v=20261224e';
+import { createReconnect } from './src/reconnect.js?v=20261224e';
+import { createStats } from './src/stats.js?v=20261224e';
+import { createApi, ApiError } from './src/api.js?v=20261224e';
+import { createRelayClient } from './src/ws.js?v=20261224e';
 import {
   detectFeatures,
   probeRuntime,
@@ -70,27 +70,27 @@ import {
   requestAppFullscreen,
   exitAppFullscreen,
   isFullscreenNow,
-} from './src/features.js?v=20261224d';
+} from './src/features.js?v=20261224e';
 import {
   createP2P,
   shouldAttemptP2P,
   buildP2PEnvelope,
   transportLabel,
   P2P_STATES,
-} from './src/p2p.js?v=20261224d';
-import { detectDesktopModeFromWindow, isMobileUserAgent } from './src/desktop.js?v=20261224d';
+} from './src/p2p.js?v=20261224e';
+import { detectDesktopModeFromWindow, isMobileUserAgent } from './src/desktop.js?v=20261224e';
 import {
   formatDeviceList,
   deviceStatusText,
   canConnectDevice,
   canUnpairDevice,
-} from './src/devices.js?v=20261224d';
+} from './src/devices.js?v=20261224e';
 import {
   formatOverview,
   formatAdminUserList,
   formatAdminDeviceList,
   formatAdminError,
-} from './src/admin.js?v=20261224d';
+} from './src/admin.js?v=20261224e';
 
 // ---------------------------------------------------------------------------
 // Constants & DOM
@@ -119,7 +119,7 @@ const UI_IDS = [
   'viewPair', 'pairForm', 'pairCode', 'ctlName', 'btnPair', 'pairMsg', 'btnPairBack',
   'viewHosts', 'hostsSub', 'btnRefresh', 'lastClosedNote', 'hostList', 'hostsEmpty', 'btnPairNew', 'btnAddHost',
   'viewSession', 'btnBack', 'sessHostName', 'sessState', 'transportBadge', 'btnEndSession',
-  'stage', 'screen', 'stageMsg', 'stageMsgText', 'stageMsgSub', 'watchBanner', 'watchBannerText', 'hud', 'toast',
+  'stage', 'screen', 'remoteVideo', 'stageMsg', 'stageMsgText', 'stageMsgSub', 'watchBanner', 'watchBannerText', 'hud', 'toast',
   'textBar', 'textInput', 'btnTextSend', 'btnTextDone',
   'dock', 'modeSeg', 'trackpadRow', 'btnLeft', 'btnRight', 'btnDouble', 'btnScrollUp', 'btnScrollDown',
   'modRow', 'keyRow', 'dpad', 'btnKeyboard',
@@ -1639,6 +1639,7 @@ function setTransportState(next) {
 function stopP2P() {
   const p = p2p;
   p2p = null;
+  hideRemoteVideo();
   if (p) {
     try {
       p.close();
@@ -1647,6 +1648,31 @@ function stopP2P() {
     }
   }
   setTransportState(P2P_STATES.RELAY);
+}
+
+function hideRemoteVideo() {
+  const v = ui.remoteVideo;
+  if (!v) return;
+  v.hidden = true;
+  try {
+    v.srcObject = null;
+  } catch {
+    /* ignore */
+  }
+}
+
+function attachRemoteVideo(track) {
+  const v = ui.remoteVideo;
+  if (!v || !track) return;
+  try {
+    v.srcObject = new MediaStream([track]);
+    v.hidden = false;
+    const p = typeof v.play === 'function' ? v.play() : null;
+    if (p && typeof p.catch === 'function') p.catch(() => {});
+    log('P2P 视频轨道已就绪，切换到 H.264 解码');
+  } catch (err) {
+    log('视频轨道挂载失败：' + (err && err.message ? err.message : String(err)));
+  }
 }
 
 function startP2P(sid, caps) {
@@ -1666,10 +1692,15 @@ function startP2P(sid, caps) {
       if (state.phase !== 'streaming') return;
       onBinaryFrame(new Uint8Array(buf));
     },
+    onVideoTrack: (track) => {
+      if (p2p !== client || state.phase !== 'streaming') return;
+      attachRemoteVideo(track);
+    },
     onState: (st, detail) => {
       if (p2p !== client) return;
       const prev = transportState;
       setTransportState(st);
+      if (st !== P2P_STATES.CONNECTED) hideRemoteVideo();
       if (st === prev) return;
       if (st === P2P_STATES.CONNECTING) log('P2P：已发起直连（8 秒内未建立则回退中继）');
       else if (st === P2P_STATES.CONNECTED) log('P2P 直连已建立，视频帧改走 DataChannel');
@@ -3008,7 +3039,7 @@ function registerSw() {
   }
   const doReg = () =>
     navigator.serviceWorker
-      .register('./sw.js?v=20261224d')
+      .register('./sw.js?v=20261224e')
       .then((reg) => log('Service Worker 已注册（作用域 ' + (reg.scope || './') + '）'))
       .catch((err) => log('Service Worker 注册失败：' + (err && err.message ? err.message : String(err))));
   if (document.readyState === 'complete') doReg();

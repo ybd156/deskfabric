@@ -4,7 +4,7 @@
 // /api/v1/auth/* and /api/v1/pairing/claim; controller tokens (rdt_…) are only
 // sent to /api/v1/controller/*. The two token kinds never mix.
 
-import { REST, restUrl, controllerPairingPath, adminUserPath, adminDevicePath, parseErrorBody, describeError } from './protocol.js?v=20261224d';
+import { REST, restUrl, controllerPairingPath, adminUserPath, adminDevicePath, parseErrorBody, describeError } from './protocol.js?v=20261224e';
 
 export class ApiError extends Error {
   constructor({ code, status = 0, retryable = false, detail = '' }) {

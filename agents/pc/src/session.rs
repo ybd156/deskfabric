@@ -802,6 +802,78 @@ where
                         let spec = active.stream.spec();
                         let quality = spec.quality;
                         let max_jpeg = MAX_FRAME_BYTES.saturating_sub(FRAME_HEADER_LEN);
+                        // ---- H.264 over the P2P video track ----
+                        // When the browser negotiated `m=video`, the screen is
+                        // sent as an H.264 media track and the JPEG/DataChannel
+                        // path is skipped entirely (it remains the fallback if
+                        // WebRTC video is unavailable or fails mid-session).
+                        let mut video_done = false;
+                        if active
+                            .p2p
+                            .as_ref()
+                            .map(|p| p.video_ready())
+                            .unwrap_or(false)
+                        {
+                            let video_len = match active.p2p.as_ref() {
+                                Some(host) => {
+                                    host.send_video(
+                                        &bgra,
+                                        width as usize,
+                                        height as usize,
+                                        spec.fps as u32,
+                                        spec.max_bitrate_kbps,
+                                    )
+                                    .await
+                                }
+                                None => None,
+                            };
+                            if let Some(len) = video_len {
+                                let seq = active.stream.frame_seq().wrapping_add(1);
+                                let cost = started.elapsed();
+                                let now_std = Instant::now();
+                                active.stream.on_frame_sent(seq, cost, len, now_std);
+                                // The media track holds the last frame; no JPEG
+                                // keep-alive is needed while video is active.
+                                active.last_frame = None;
+                                active.last_sent_at = Some(now_std);
+                                engine.frames_sent_total += 1;
+                                if seq == 1 || seq % 60 == 0 {
+                                    debug!(
+                                        "video frame seq={seq} {width}x{height} {len} bytes cost={}ms",
+                                        cost.as_millis()
+                                    );
+                                }
+                                if let Some(new_spec) = active.stream.maybe_step_down(now_std) {
+                                    info!(
+                                        "adaptive stepdown → preset={} fps={} long_edge={} quality={}",
+                                        new_spec.preset,
+                                        new_spec.fps,
+                                        new_spec.long_edge,
+                                        new_spec.quality
+                                    );
+                                    if let Some(cap) = engine.capture.as_mut() {
+                                        if let Err(e) = cap.set_target(new_spec.long_edge) {
+                                            warn!("capture set_target failed: {e}");
+                                        }
+                                    }
+                                    stepped = true;
+                                }
+                                if let Some(state) = active.stream.state_due(now_std, stepped) {
+                                    let env = state_envelope(
+                                        "stream.state",
+                                        &active.session_id,
+                                        state,
+                                    );
+                                    if send_env(&mut sink, env).await.is_err() {
+                                        return ConnectionEnd::Reconnect {
+                                            reason: "ws send failed".into(),
+                                        };
+                                    }
+                                }
+                                video_done = true;
+                            }
+                        }
+                        if !video_done {
                         // ---- encode, then respect the bitrate budget ----
                         // Up to 2× the soft limit: send as-is and stretch the
                         // next capture (pacing). Above that: one re-encode at
@@ -909,6 +981,7 @@ where
                                     return ConnectionEnd::Reconnect { reason: "ws send failed".into() };
                                 }
                             }
+                        }
                         }
                     }
                     Ok(FrameSource::Unchanged) => {

@@ -228,6 +228,23 @@ select:focus-visible {
   -webkit-touch-callout: none;
 }
 
+/* H.264 screen track negotiated over P2P; overlays the JPEG canvas but never
+   intercepts pointer input (the canvas below remains the input surface). */
+.remote-video {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  object-fit: contain;
+  background: #05070c;
+  pointer-events: none;
+  z-index: 1;
+}
+
+.remote-video[hidden] {
+  display: none;
+}
+
 body[data-mode='trackpad'] #screen {
   cursor: default;
 }

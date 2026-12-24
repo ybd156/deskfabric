@@ -21,15 +21,30 @@ use std::sync::{Arc, Mutex as StdMutex};
 
 use async_trait::async_trait;
 use bytes::BytesMut;
+use rtc::media::Sample;
+use rtc::media_stream::MediaStreamTrack;
+use rtc::peer_connection::configuration::interceptor_registry::register_default_interceptors;
+use rtc::peer_connection::configuration::media_engine::{MediaEngine, MIME_TYPE_H264};
+use rtc::rtp_transceiver::rtp_sender::{
+    RTCRtpCodec, RTCRtpCodecParameters, RTCRtpCodingParameters, RTCRtpEncodingParameters,
+    RtpCodecKind,
+};
+use rtc::rtp_transceiver::PayloadType;
+use rtc::interceptor::Registry;
 use serde_json::{json, Value};
 use tokio::sync::mpsc;
 use webrtc::data_channel::{DataChannel, DataChannelEvent};
+use webrtc::media_stream::track_local::static_sample::TrackLocalStaticSample;
+use webrtc::media_stream::track_local::TrackLocal;
 use webrtc::peer_connection::{
     PeerConnection, PeerConnectionBuilder, PeerConnectionEventHandler, RTCConfigurationBuilder,
     RTCIceCandidateInit, RTCIceServer, RTCPeerConnectionIceEvent, RTCPeerConnectionState,
     RTCSessionDescription,
 };
+use webrtc::rtp_transceiver::RtpSender;
 use webrtc::runtime::{default_runtime, Runtime};
+
+use crate::video::H264Encoder;
 
 /// ICE servers shared with the controller (design contract).
 pub const P2P_ICE_SERVERS: [&str; 2] = [
@@ -39,6 +54,11 @@ pub const P2P_ICE_SERVERS: [&str; 2] = [
 
 /// Label of the DataChannel created by the controller.
 pub const FRAMES_LABEL: &str = "frames";
+
+/// H.264 baseline packetization, matching the codec declared by the browser.
+pub const VIDEO_FMTP: &str =
+    "level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=42e01f";
+pub const VIDEO_PAYLOAD_TYPE: PayloadType = 102;
 
 /// Failure reasons carried in `p2p.failed` payloads.
 pub const REASON_OFFER_INVALID: &str = "offer_invalid";
@@ -143,6 +163,7 @@ struct HostHandler {
     dc_slot: Arc<StdMutex<Option<Arc<dyn DataChannel>>>>,
     dc_open: Arc<AtomicBool>,
     dc_frames: Arc<AtomicU64>,
+    connected: Arc<AtomicBool>,
     failed: Arc<AtomicBool>,
     /// `a=mid:` of the remote (browser) offer's m-line. Chrome rejects an
     /// `addIceCandidate` whose `sdpMid` is empty and does not match any
@@ -174,6 +195,8 @@ impl PeerConnectionEventHandler for HostHandler {
     }
 
     async fn on_connection_state_change(&self, state: RTCPeerConnectionState) {
+        self.connected
+            .store(state == RTCPeerConnectionState::Connected, Ordering::Release);
         if state == RTCPeerConnectionState::Failed && !self.failed.swap(true, Ordering::AcqRel) {
             self.dc_open.store(false, Ordering::Release);
             let _ = self.events.send(P2pEvent::Failed(REASON_ICE_FAILED.to_string()));
@@ -236,6 +259,32 @@ struct P2pInner {
     dc_slot: Arc<StdMutex<Option<Arc<dyn DataChannel>>>>,
     dc_open: Arc<AtomicBool>,
     dc_frames: Arc<AtomicU64>,
+    connected: Arc<AtomicBool>,
+    video_failed: Arc<AtomicBool>,
+    video: Option<HostVideo>,
+}
+
+struct HostVideo {
+    track: Arc<TrackLocalStaticSample>,
+    ssrc: u32,
+    payload_type: PayloadType,
+    encoder: StdMutex<Option<H264Encoder>>,
+    sent: AtomicU64,
+}
+
+fn random_ssrc() -> u32 {
+    let mut b = [0u8; 4];
+    if getrandom::getrandom(&mut b).is_ok() {
+        let v = u32::from_le_bytes(b);
+        if v != 0 {
+            return v;
+        }
+    }
+    (std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.subsec_nanos())
+        .unwrap_or(1))
+        | 1
 }
 
 impl P2pInner {
@@ -281,6 +330,8 @@ impl HostP2p {
         let dc_slot: Arc<StdMutex<Option<Arc<dyn DataChannel>>>> = Arc::new(StdMutex::new(None));
         let dc_open = Arc::new(AtomicBool::new(false));
         let dc_frames = Arc::new(AtomicU64::new(0));
+        let connected = Arc::new(AtomicBool::new(false));
+        let video_failed = Arc::new(AtomicBool::new(false));
         let remote_mid: Arc<StdMutex<Option<String>>> = Arc::new(StdMutex::new(
             offer_sdp
                 .lines()
@@ -294,6 +345,7 @@ impl HostP2p {
             dc_slot: dc_slot.clone(),
             dc_open: dc_open.clone(),
             dc_frames: dc_frames.clone(),
+            connected: connected.clone(),
             failed: Arc::new(AtomicBool::new(false)),
             remote_mid,
         });
@@ -309,9 +361,29 @@ impl HostP2p {
             .with_ice_servers(ice_servers)
             .build();
 
+        let mut media_engine = MediaEngine::default();
+        let video_codec = RTCRtpCodecParameters {
+            rtp_codec: RTCRtpCodec {
+                mime_type: MIME_TYPE_H264.to_owned(),
+                clock_rate: 90_000,
+                channels: 0,
+                sdp_fmtp_line: VIDEO_FMTP.to_owned(),
+                rtcp_feedback: vec![],
+            },
+            payload_type: VIDEO_PAYLOAD_TYPE,
+            ..Default::default()
+        };
+        media_engine
+            .register_codec(video_codec.clone(), RtpCodecKind::Video)
+            .map_err(|_| REASON_BUILD_FAILED)?;
+        let registry = register_default_interceptors(Registry::new(), &mut media_engine)
+            .map_err(|_| REASON_BUILD_FAILED)?;
+
         let pc: Arc<dyn PeerConnection> = Arc::new(
             PeerConnectionBuilder::new()
                 .with_configuration(config)
+                .with_media_engine(media_engine)
+                .with_interceptor_registry(registry)
                 .with_handler(handler)
                 .with_runtime(runtime)
                 .with_udp_addrs(vec!["0.0.0.0:0".to_owned()])
@@ -320,12 +392,55 @@ impl HostP2p {
                 .map_err(|_| REASON_BUILD_FAILED)?,
         );
 
+        let mut video_slot: Option<HostVideo> = None;
         let result: Result<String, &'static str> = async {
             let offer = RTCSessionDescription::offer(offer_sdp.to_string())
                 .map_err(|_| REASON_OFFER_INVALID)?;
             pc.set_remote_description(offer)
                 .await
                 .map_err(|_| REASON_OFFER_INVALID)?;
+            // The controller advertises `m=video recvonly`; only then answer
+            // with our H.264 media track. Older controllers stay DC/JPEG-only.
+            if offer_sdp.lines().any(|l| l.starts_with("m=video")) {
+                let ssrc = random_ssrc();
+                let track: Arc<TrackLocalStaticSample> = Arc::new(
+                    TrackLocalStaticSample::new(
+                        std::time::Instant::now(),
+                        MediaStreamTrack::new(
+                            format!("deskfabric-video-{ssrc}"),
+                            format!("deskfabric-video-track-{ssrc}"),
+                            "deskfabric-screen".to_string(),
+                            RtpCodecKind::Video,
+                            vec![RTCRtpEncodingParameters {
+                                rtp_coding_parameters: RTCRtpCodingParameters {
+                                    ssrc: Some(ssrc),
+                                    ..Default::default()
+                                },
+                                codec: video_codec.rtp_codec.clone(),
+                                ..Default::default()
+                            }],
+                        ),
+                    )
+                    .map_err(|_| REASON_BUILD_FAILED)?,
+                );
+                let sender = pc
+                    .add_track(Arc::clone(&track) as Arc<dyn TrackLocal>)
+                    .await
+                    .map_err(|_| REASON_BUILD_FAILED)?;
+                let payload_type = sender
+                    .get_parameters()
+                    .await
+                    .ok()
+                    .and_then(|p| p.rtp_parameters.codecs.first().map(|c| c.payload_type))
+                    .ok_or(REASON_BUILD_FAILED)?;
+                video_slot = Some(HostVideo {
+                    track,
+                    ssrc,
+                    payload_type,
+                    encoder: StdMutex::new(None),
+                    sent: AtomicU64::new(0),
+                });
+            }
             let answer = pc
                 .create_answer(None)
                 .await
@@ -345,6 +460,9 @@ impl HostP2p {
                     dc_slot,
                     dc_open,
                     dc_frames,
+                    connected,
+                    video_failed,
+                    video: video_slot,
                 }));
                 Ok(sdp)
             }
@@ -381,6 +499,90 @@ impl HostP2p {
             .as_ref()
             .map(|i| i.dc_frames.load(Ordering::Relaxed))
             .unwrap_or(0)
+    }
+
+    /// Whether the negotiated H.264 video track is usable for frames.
+    pub fn video_ready(&self) -> bool {
+        self.inner
+            .as_ref()
+            .map(|i| {
+                i.video.is_some()
+                    && i.connected.load(Ordering::Acquire)
+                    && !i.video_failed.load(Ordering::Acquire)
+            })
+            .unwrap_or(false)
+    }
+
+    /// Encode one BGRA frame as H.264 and queue it on the WebRTC media track.
+    ///
+    /// Returns `Some(h264_bytes)` when the sample was queued, `None` when the
+    /// caller must keep the JPEG path (no track / not connected / encode or
+    /// write error). A write error permanently disables the video path until a
+    /// fresh offer, so the session falls back to DataChannel JPEG frames.
+    pub async fn send_video(
+        &self,
+        bgra: &[u8],
+        width: usize,
+        height: usize,
+        fps: u32,
+        kbps: u32,
+    ) -> Option<usize> {
+        let inner = self.inner.as_ref()?;
+        if !inner.connected.load(Ordering::Acquire) || inner.video_failed.load(Ordering::Acquire) {
+            return None;
+        }
+        let video = inner.video.as_ref()?;
+        let data = {
+            let mut guard = match video.encoder.lock() {
+                Ok(g) => g,
+                Err(_) => return None,
+            };
+            let needs_new = guard
+                .as_ref()
+                .map(|e| !e.matches(width, height, fps, kbps))
+                .unwrap_or(true);
+            if needs_new {
+                match H264Encoder::new(width, height, fps, kbps) {
+                    Ok(e) => *guard = Some(e),
+                    Err(e) => {
+                        crate::logger::warn(&format!("p2p: H.264 encoder init failed: {e}"));
+                        inner.video_failed.store(true, Ordering::Release);
+                        return None;
+                    }
+                }
+            }
+            match guard.as_mut().map(|e| e.encode_bgra(bgra, width, height)) {
+                Some(Ok(d)) => d,
+                Some(Err(e)) => {
+                    crate::logger::warn(&format!("p2p: H.264 encode failed: {e}"));
+                    inner.video_failed.store(true, Ordering::Release);
+                    return None;
+                }
+                None => return None,
+            }
+        };
+        let len = data.len();
+        let sample = Sample {
+            data: bytes::Bytes::from(data),
+            duration: std::time::Duration::from_secs_f64(1.0 / fps.max(1) as f64),
+            ..Sample::new(std::time::Instant::now())
+        };
+        match video
+            .track
+            .sample_writer(video.ssrc, video.payload_type)
+            .write_sample(&sample)
+            .await
+        {
+            Ok(()) => {
+                video.sent.fetch_add(1, Ordering::Relaxed);
+                Some(len)
+            }
+            Err(e) => {
+                crate::logger::warn(&format!("p2p: video sample write failed: {e}"));
+                inner.video_failed.store(true, Ordering::Release);
+                None
+            }
+        }
     }
 
     /// Try to send one binary frame over the DataChannel.

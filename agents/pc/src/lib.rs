@@ -22,4 +22,5 @@ pub mod session;
 pub mod stream;
 pub mod testing;
 pub mod timeutil;
+pub mod video;
 pub mod ws_client;

@@ -15,10 +15,10 @@
   <meta name="apple-mobile-web-app-title" content="远程桌面">
   <meta name="format-detection" content="telephone=no">
   <title>远程桌面 · 控制端</title>
-  <link rel="manifest" href="./manifest.webmanifest?v=20261224d">
+  <link rel="manifest" href="./manifest.webmanifest?v=20261224e">
   <link rel="icon" type="image/png" sizes="192x192" href="./icons/icon-192.png">
   <link rel="apple-touch-icon" sizes="180x180" href="./icons/icon-180.png">
-  <link rel="stylesheet" href="./styles.css?v=20261224d">
+  <link rel="stylesheet" href="./styles.css?v=20261224e">
 </head>
 <body data-view="loading" data-mode="touch">
   <div id="app">
@@ -160,6 +160,7 @@
 
       <div id="stage" class="stage" aria-label="远程画面">
         <canvas id="screen" width="16" height="9" aria-label="远程桌面画面"></canvas>
+        <video id="remoteVideo" class="remote-video" autoplay playsinline muted aria-label="远程桌面视频" hidden></video>
         <div id="stageMsg" class="stage-msg" hidden>
           <div id="stageMsgText" class="stage-msg-text"></div>
           <div id="stageMsgSub" class="stage-msg-sub" hidden></div>
@@ -351,6 +352,6 @@
   </aside>
 
   <noscript>此页面需要启用 JavaScript。</noscript>
-  <script type="module" src="./app.js?v=20261224d"></script>
+  <script type="module" src="./app.js?v=20261224e"></script>
 </body>
 </html>

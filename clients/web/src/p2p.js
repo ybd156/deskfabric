@@ -99,6 +99,7 @@ export function transportLabel(state) {
  * @param {object} opts
  * @param {(type: string, payload: object) => void} [opts.sendSignal]  send p2p.* via WS
  * @param {(buf: ArrayBuffer) => void} [opts.onFrame]                  §7 frame from the DataChannel
+ * @param {(track: MediaStreamTrack) => void} [opts.onVideoTrack]      H.264 video track from the host
  * @param {(state: string, detail?: object) => void} [opts.onState]    state transitions
  * @param {Array} [opts.iceServers]
  * @param {number} [opts.timeoutMs]
@@ -110,6 +111,7 @@ export function transportLabel(state) {
 export function createP2P({
   sendSignal,
   onFrame,
+  onVideoTrack,
   onState,
   iceServers,
   timeoutMs = P2P_TIMEOUT_MS,
@@ -173,6 +175,7 @@ export function createP2P({
       c.onconnectionstatechange = null;
       c.oniceconnectionstatechange = null;
       c.ondatachannel = null;
+      c.ontrack = null;
       try {
         c.close();
       } catch {
@@ -310,6 +313,27 @@ export function createP2P({
       if (current !== P2P_STATES.CONNECTED) return;
       deliverFrame(ev ? ev.data : null, gen);
     };
+
+    // Ask the host for its H.264 screen track. Browsers that do not support
+    // addTransceiver (or tests using a minimal fake PC) simply stay on the
+    // DataChannel JPEG path.
+    if (typeof onVideoTrack === 'function' && typeof conn.addTransceiver === 'function') {
+      try {
+        conn.ontrack = (ev) => {
+          if (gen !== generation) return;
+          const track =
+            ev && ev.track
+              ? ev.track
+              : ev && ev.streams && ev.streams[0] && typeof ev.streams[0].getVideoTracks === 'function'
+                ? ev.streams[0].getVideoTracks()[0]
+                : null;
+          if (track) onVideoTrack(track);
+        };
+        conn.addTransceiver('video', { direction: 'recvonly' });
+      } catch {
+        /* no video transceiver: DataChannel JPEG remains the only path */
+      }
+    }
 
     try {
       const offer = await conn.createOffer();

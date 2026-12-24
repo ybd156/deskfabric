@@ -684,6 +684,14 @@ RTT(ms) = 收到 `pong` 的本地时间 − `echo`。
 - 会话关闭后 `session_id` 作废，任何 `p2p.*` 消息一律 `SESSION_NOT_FOUND`；P2P 通道由双方自行关闭。
 - 安全：信令经 WSS 加密传输，relay 转发 SDP / ICE 明文（见 SECURITY §11）；P2P 数据面为 WebRTC DTLS-SRTP 加密通道。
 
+### 10.1 H.264 视频轨道（v0.3.2，向后兼容）
+
+- controller 在 `p2p.offer` 中额外添加一个 `m=video` transceiver，方向 `recvonly`；不添加该 m-line 的旧 controller 仍走 §7 DataChannel JPEG 路径。
+- host 检测到 offer 含 `m=video` 时，在 answer 中协商 H.264（`profile-level-id=42e01f`、`packetization-mode=1`、`level-asymmetry-allowed=1`，默认 payload type 102，最终以协商结果为准）并发 `sendonly` 视频轨道，SSRC 随机生成。
+- 视频轨道建立且 PeerConnection 处于 `connected` 后，host 用 OpenH264 实时编码（ScreenContentRealTime，低延迟、按 `stream.configure` 的 fps 与 `max_bitrate_kbps` 控制）直接发送 Annex-B H.264 采样；**此时不再发送 §7 JPEG 帧**，控制/输入消息仍走 WS。
+- controller 收到 `ontrack` 后把轨道挂到 `#remoteVideo`，覆盖在 `#screen` 画布上仅负责显示；指针/键盘事件仍由画布捕获并按既有 `input` 消息发送，坐标仍按主机宽高归一化。
+- 回退：视频轨道未协商、未连接、编码失败或样本写入失败时，host 自动回到 §7 DataChannel JPEG（再失败回 WS 中继）；controller 隐藏视频层，继续用 `#screen` 画布显示。DPR/同队几何关系不变（§6）。
+
 ---
 
 ## 11. 错误码总表（冻结）

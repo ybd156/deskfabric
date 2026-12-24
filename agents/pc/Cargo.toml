@@ -20,6 +20,8 @@ url = "2"
 webrtc = { version = "0.21.5", default-features = false, features = ["runtime-tokio", "crypto-ring"] }
 bytes = "1"
 async-trait = "0.1"
+rtc = "0.21.5"
+openh264 = "0.9"
 
 [target.'cfg(windows)'.dependencies]
 scrap = "0.5"
