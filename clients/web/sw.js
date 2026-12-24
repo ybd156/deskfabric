@@ -6,36 +6,36 @@
 // the ./src/*.js imports. A new query is a new URL for Cloudflare's 4h edge
 // cache, and the CACHE name change retires the previous precache on activate.
 
-const VER = '20261224e';
+const VER = '20261224g';
 const CACHE = `rd-shell-v4-${VER}`;
 
 // Static shell files only (same-origin, relative to the SW scope).
 // Versioned assets carry the same ?v=VER so every layer agrees on one URL.
 const SHELL = [
-  './index.html?v=20261224e',
-  './app.js?v=20261224e',
-  './styles.css?v=20261224e',
-  './manifest.webmanifest?v=20261224e',
+  './index.html?v=20261224g',
+  './app.js?v=20261224g',
+  './styles.css?v=20261224g',
+  './manifest.webmanifest?v=20261224g',
   './icons/icon-180.png',
   './icons/icon-192.png',
   './icons/icon-512.png',
-  './src/protocol.js?v=20261224e',
-  './src/input.js?v=20261224e',
-  './src/frame.js?v=20261224e',
-  './src/state.js?v=20261224e',
-  './src/stats.js?v=20261224e',
-  './src/reconnect.js?v=20261224e',
-  './src/features.js?v=20261224e',
-  './src/api.js?v=20261224e',
-  './src/ws.js?v=20261224e',
-  './src/p2p.js?v=20261224e',
-  './src/desktop.js?v=20261224e',
-  './src/devices.js?v=20261224e',
-  './src/admin.js?v=20261224e',
+  './src/protocol.js?v=20261224g',
+  './src/input.js?v=20261224g',
+  './src/frame.js?v=20261224g',
+  './src/state.js?v=20261224g',
+  './src/stats.js?v=20261224g',
+  './src/reconnect.js?v=20261224g',
+  './src/features.js?v=20261224g',
+  './src/api.js?v=20261224g',
+  './src/ws.js?v=20261224g',
+  './src/p2p.js?v=20261224g',
+  './src/desktop.js?v=20261224g',
+  './src/devices.js?v=20261224g',
+  './src/admin.js?v=20261224g',
 ];
 
 // Offline navigation fallback (a fresh URL, never an edge-cached root page).
-const INDEX_URL = './index.html?v=20261224e';
+const INDEX_URL = './index.html?v=20261224g';
 
 // Pathnames of the shell assets; only these are ever written to the cache.
 const SHELL_PATHS = new Set(SHELL.map((u) => new URL(u, self.location.href).pathname));

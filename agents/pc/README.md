@@ -1,6 +1,6 @@
 # rd-pc-agent — Windows PC Host Agent（MVP）
 
-Windows 10/11 的远程桌面 **host** 端：采集主显示器、JPEG 编码并按 PROTOCOL §7 二进制帧发送；通过 WebSocket 连接 relay；接收并执行白名单校验后的 `input` 动作（SendInput 鼠标/键盘/文本）；提供配对码、配对管理、token 轮换与本地自检。
+Windows 10/11 的远程桌面 **host** 端：采集主显示器，P2P WebRTC 视频轨道优先使用 Windows Media Foundation GPU H.264（不可用时回退 OpenH264；`DESKFABRIC_ENCODER=software` 强制软件），并保留 PROTOCOL §7 JPEG 回退；通过 WebSocket 连接 relay；接收并执行白名单校验后的 `input` 动作（SendInput 鼠标/键盘/文本）；提供配对码、配对管理、token 轮换与本地自检。
 
 - 协议契约：`docs/PROTOCOL.md`（v1，帧头 v1.1：`jpeg_bytes` 为 u32 BE，无 `reserved`）
 - 架构契约：`docs/ARCHITECTURE.md` §5.6；技术栈：`docs/ADR-001-stack.md` / `docs/spikes/rust.md`

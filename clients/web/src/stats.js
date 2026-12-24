@@ -1,11 +1,13 @@
 // Session statistics for the controller (fps, throughput, drops, RTT, decode).
 // Pure: callers pass timestamps; no DOM, no timers.
 
-import { createFpsMeter } from './frame.js?v=20261224e';
+import { createFpsMeter } from './frame.js?v=20261224g';
 
 export function createStats() {
   const fps = createFpsMeter(1000);
+  const videoFps = createFpsMeter(1000);
   let frames = 0;
+  let videoFrames = 0;
   let bytes = 0;
   let dropped = 0;
   let duplicates = 0;
@@ -13,6 +15,8 @@ export function createStats() {
   let lastSeq = 0;
   let width = 0;
   let height = 0;
+  let videoWidth = 0;
+  let videoHeight = 0;
   let lastBytes = 0;
   let firstAt = 0;
   let lastAt = 0;
@@ -45,6 +49,15 @@ export function createStats() {
       width = w;
       height = h;
     },
+    /** Record one presented video frame (requestVideoFrameCallback). */
+    onVideoFrame(nowMs, meta) {
+      videoFrames += 1;
+      if (meta) {
+        if (Number.isFinite(meta.width) && meta.width > 0) videoWidth = meta.width;
+        if (Number.isFinite(meta.height) && meta.height > 0) videoHeight = meta.height;
+      }
+      videoFps.push(nowMs);
+    },
     onDecode(ms) {
       const v = Number(ms);
       if (!Number.isFinite(v) || v < 0) return;
@@ -65,6 +78,7 @@ export function createStats() {
       const span = firstAt && lastAt > firstAt ? (lastAt - firstAt) / 1000 : 0;
       return {
         frames,
+        videoFrames,
         bytes,
         lastBytes,
         dropped,
@@ -73,7 +87,10 @@ export function createStats() {
         lastSeq,
         width,
         height,
+        videoWidth,
+        videoHeight,
         fps: fps.value(nowMs),
+        videoFps: videoFps.value(nowMs),
         kbps: span > 0 ? Math.round((bytes * 8) / span / 1000) : 0,
         rttMs,
         rttSamples,
@@ -84,7 +101,9 @@ export function createStats() {
     },
     reset() {
       fps.reset();
+      videoFps.reset();
       frames = 0;
+      videoFrames = 0;
       bytes = 0;
       dropped = 0;
       duplicates = 0;
@@ -92,6 +111,8 @@ export function createStats() {
       lastSeq = 0;
       width = 0;
       height = 0;
+      videoWidth = 0;
+      videoHeight = 0;
       lastBytes = 0;
       firstAt = 0;
       lastAt = 0;

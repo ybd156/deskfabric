@@ -889,6 +889,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "fabric_system_codecs"
+version = "0.1.7"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "5138b09ececdb6a9bced88d26bed9eb2cf55932bb2310da01878498f68b9a545"
+
+[[package]]
 name = "fax"
 version = "0.2.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2342,6 +2348,7 @@ dependencies = [
  "async-trait",
  "bytes",
  "eframe",
+ "fabric_system_codecs",
  "futures-util",
  "getrandom 0.2.17",
  "image",

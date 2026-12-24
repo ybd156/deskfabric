@@ -47,9 +47,9 @@ import {
   describeClosedReason,
   describeFallbackReason,
   hostPlatformLabel,
-} from './src/protocol.js?v=20261224e';
-import * as input from './src/input.js?v=20261224e';
-import { parseFrame, computeContainRect, normalizePoint, formatBytes } from './src/frame.js?v=20261224e';
+} from './src/protocol.js?v=20261224g';
+import * as input from './src/input.js?v=20261224g';
+import { parseFrame, computeContainRect, normalizePoint, formatBytes } from './src/frame.js?v=20261224g';
 import {
   initialState,
   reducer,
@@ -58,11 +58,11 @@ import {
   selectLinkLabel,
   selectStageMessage,
   selectStreamMeters,
-} from './src/state.js?v=20261224e';
-import { createReconnect } from './src/reconnect.js?v=20261224e';
-import { createStats } from './src/stats.js?v=20261224e';
-import { createApi, ApiError } from './src/api.js?v=20261224e';
-import { createRelayClient } from './src/ws.js?v=20261224e';
+} from './src/state.js?v=20261224g';
+import { createReconnect } from './src/reconnect.js?v=20261224g';
+import { createStats } from './src/stats.js?v=20261224g';
+import { createApi, ApiError } from './src/api.js?v=20261224g';
+import { createRelayClient } from './src/ws.js?v=20261224g';
 import {
   detectFeatures,
   probeRuntime,
@@ -70,27 +70,27 @@ import {
   requestAppFullscreen,
   exitAppFullscreen,
   isFullscreenNow,
-} from './src/features.js?v=20261224e';
+} from './src/features.js?v=20261224g';
 import {
   createP2P,
   shouldAttemptP2P,
   buildP2PEnvelope,
   transportLabel,
   P2P_STATES,
-} from './src/p2p.js?v=20261224e';
-import { detectDesktopModeFromWindow, isMobileUserAgent } from './src/desktop.js?v=20261224e';
+} from './src/p2p.js?v=20261224g';
+import { detectDesktopModeFromWindow, isMobileUserAgent } from './src/desktop.js?v=20261224g';
 import {
   formatDeviceList,
   deviceStatusText,
   canConnectDevice,
   canUnpairDevice,
-} from './src/devices.js?v=20261224e';
+} from './src/devices.js?v=20261224g';
 import {
   formatOverview,
   formatAdminUserList,
   formatAdminDeviceList,
   formatAdminError,
-} from './src/admin.js?v=20261224e';
+} from './src/admin.js?v=20261224g';
 
 // ---------------------------------------------------------------------------
 // Constants & DOM
@@ -230,6 +230,7 @@ let lastToastText = '';
 let pingTimer = null;
 let p2p = null;
 let transportState = P2P_STATES.RELAY;
+let videoFrameCb = null;
 
 // ---------------------------------------------------------------------------
 // Small UI helpers
@@ -747,20 +748,20 @@ function updateStatsTable() {
     ['连接', selectLinkLabel(state) + (state.link === 'ready' ? `（RTT ${s.rttSamples ? Math.round(s.rttMs) + ' ms' : '—'}）` : '')],
     ['传输通道', transportLabel(transportState)],
     ['会话', state.sessionId || '—'],
-    ['帧率', s.frames ? `${s.fps} fps` : '—'],
+    ['帧率', s.videoFrames ? `${s.videoFps} fps（rVFC）` : s.frames ? `${s.fps} fps` : '—'],
     ['实际 fps（主机）', m.actualFps != null ? `${m.actualFps} fps` : '—'],
     ['目标 fps', m.fps != null ? `${m.fps} fps` : '—'],
     ['画质', m.quality != null ? String(m.quality) : '—'],
     ['实测码率', m.actualKbps != null ? `${formatBitrate(m.actualKbps)}（${m.actualKbps} kbps）` : '—'],
     ['码率上限', m.maxBitrateKbps != null ? (m.maxBitrateKbps > 0 ? formatBitrate(m.maxBitrateKbps) : '不限') : '—'],
     ['长边', m.longEdge != null ? String(m.longEdge) : '—'],
-    ['已接收帧', String(s.frames)],
+    ['已接收帧', s.videoFrames ? `${s.videoFrames}（H.264）` : String(s.frames)],
     ['丢帧（序号缺口）', String(s.dropped)],
     ['乱序 / 重复', String(s.duplicates)],
     ['非法帧', String(s.invalid)],
     ['流量', s.bytes ? `${formatBytes(s.bytes)} · ${s.kbps} kbps` : '—'],
     ['最近帧大小', s.lastBytes ? formatBytes(s.lastBytes) : '—'],
-    ['画面尺寸', s.width ? `${s.width}×${s.height}` : '—'],
+    ['画面尺寸', s.videoWidth ? `${s.videoWidth}×${s.videoHeight}` : s.width ? `${s.width}×${s.height}` : '—'],
     ['解码耗时', s.decodeSamples ? `${s.decodeLastMs} ms（均值 ${s.decodeAvgMs} ms）` : '—'],
     ['重连尝试', String(state.reconnectAttempt || 0)],
   ]);
@@ -769,11 +770,18 @@ function updateStatsTable() {
 function updateHud() {
   const s = stats.snapshot(nowMs());
   const m = selectStreamMeters(state);
-  const parts = [transportLabel(transportState), `${s.fps} fps`];
-  if (m.actualFps != null) parts.push(`主机 ${m.actualFps} fps`);
+  const videoActive = s.videoFrames > 0;
+  const shownFps = videoActive ? s.videoFps : s.fps;
+  const parts = [transportLabel(transportState), `${shownFps} fps`];
+  if (m.actualFps != null && !videoActive) parts.push(`主机 ${m.actualFps} fps`);
   if (m.actualKbps != null) parts.push(formatBitrate(m.actualKbps));
-  if (m.quality != null) parts.push(`画质 ${m.quality}`);
-  parts.push(formatBytes(s.lastBytes), s.rttSamples ? `${Math.round(s.rttMs)} ms` : '— ms');
+  if (!videoActive && m.quality != null) parts.push(`画质 ${m.quality}`);
+  if (videoActive) {
+    if (s.videoWidth) parts.push(`${s.videoWidth}×${s.videoHeight}`);
+  } else {
+    parts.push(formatBytes(s.lastBytes));
+  }
+  parts.push(s.rttSamples ? `${Math.round(s.rttMs)} ms` : '— ms');
   if (s.dropped > 0) parts.push(`丢 ${s.dropped}`);
   if (ui.hud) ui.hud.textContent = parts.join(' · ');
   if (sheetOpen) updateStatsTable();
@@ -1653,6 +1661,14 @@ function stopP2P() {
 function hideRemoteVideo() {
   const v = ui.remoteVideo;
   if (!v) return;
+  if (videoFrameCb != null && typeof v.cancelVideoFrameCallback === 'function') {
+    try {
+      v.cancelVideoFrameCallback(videoFrameCb);
+    } catch {
+      /* ignore */
+    }
+  }
+  videoFrameCb = null;
   v.hidden = true;
   try {
     v.srcObject = null;
@@ -1661,14 +1677,34 @@ function hideRemoteVideo() {
   }
 }
 
+function startVideoFrameStats(v) {
+  if (typeof v.requestVideoFrameCallback !== 'function') return;
+  const tick = (now, meta) => {
+    if (ui.remoteVideo !== v || v.hidden) return;
+    stats.onVideoFrame(Number.isFinite(now) ? now : nowMs(), meta);
+    scheduleHud();
+    videoFrameCb = v.requestVideoFrameCallback(tick);
+  };
+  videoFrameCb = v.requestVideoFrameCallback(tick);
+}
+
 function attachRemoteVideo(track) {
   const v = ui.remoteVideo;
   if (!v || !track) return;
+  if (videoFrameCb != null && typeof v.cancelVideoFrameCallback === 'function') {
+    try {
+      v.cancelVideoFrameCallback(videoFrameCb);
+    } catch {
+      /* ignore */
+    }
+  }
+  videoFrameCb = null;
   try {
     v.srcObject = new MediaStream([track]);
     v.hidden = false;
     const p = typeof v.play === 'function' ? v.play() : null;
     if (p && typeof p.catch === 'function') p.catch(() => {});
+    startVideoFrameStats(v);
     log('P2P 视频轨道已就绪，切换到 H.264 解码');
   } catch (err) {
     log('视频轨道挂载失败：' + (err && err.message ? err.message : String(err)));
@@ -3039,7 +3075,7 @@ function registerSw() {
   }
   const doReg = () =>
     navigator.serviceWorker
-      .register('./sw.js?v=20261224e')
+      .register('./sw.js?v=20261224g')
       .then((reg) => log('Service Worker 已注册（作用域 ' + (reg.scope || './') + '）'))
       .catch((err) => log('Service Worker 注册失败：' + (err && err.message ? err.message : String(err))));
   if (document.readyState === 'complete') doReg();

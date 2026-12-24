@@ -587,7 +587,14 @@ impl HostP2p {
                 .unwrap_or(true);
             if needs_new {
                 match H264Encoder::new(width, height, fps, kbps) {
-                    Ok(e) => *guard = Some(e),
+                    Ok(e) => {
+                        crate::logger::info(&format!(
+                            "p2p: H.264 encoder backend={} hardware={}",
+                            e.backend(),
+                            e.hardware()
+                        ));
+                        *guard = Some(e)
+                    }
                     Err(e) => {
                         crate::logger::warn(&format!("p2p: H.264 encoder init failed: {e}"));
                         inner.video_failed.store(true, Ordering::Release);
@@ -605,6 +612,11 @@ impl HostP2p {
                 None => return None,
             }
         };
+        // Async hardware encoders may hold the very first frame back; skip the
+        // sample for this capture tick instead of writing an empty access unit.
+        if data.is_empty() {
+            return Some(0);
+        }
         let len = data.len();
         let sample = Sample {
             data: bytes::Bytes::from(data),

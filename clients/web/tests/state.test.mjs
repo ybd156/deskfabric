@@ -317,6 +317,25 @@ test('stats: frames, gap accounting, duplicates, invalid, decode avg, rtt, kbps'
   assert.equal(s2.onFrame('x', 10, 2), 0);
 });
 
+test('stats: video frames from requestVideoFrameCallback get their own fps meter', () => {
+  const st = createStats();
+  st.onFrame(1, 20000, 1000);
+  for (let i = 0; i < 30; i += 1) {
+    st.onVideoFrame(2000 + i * 16.7, { width: 960, height: 540 });
+  }
+  const snap = st.snapshot(2500);
+  assert.equal(snap.videoFrames, 30);
+  assert.equal(snap.videoWidth, 960);
+  assert.equal(snap.videoHeight, 540);
+  assert.ok(snap.videoFps > 40 && snap.videoFps <= 60, `video fps ${snap.videoFps}`);
+  assert.equal(snap.frames, 1);
+  st.reset();
+  const cleared = st.snapshot(3000);
+  assert.equal(cleared.videoFrames, 0);
+  assert.equal(cleared.videoFps, 0);
+  assert.equal(cleared.videoWidth, 0);
+});
+
 test('reconnect: exponential schedule 0.5/1/2/4/8/10s with ±20% jitter, capped', () => {
   const mid = () => 0.5;
   assert.equal(backoffDelay(0, mid), 500);
