@@ -72,14 +72,16 @@ struct RootView: View {
 
     /// 默认使用内置公网中继（Info.plist `RelayPublicURL`）；只有自建/局域网调试才需要展开修改。
     private var advancedSection: some View {
-        DisclosureGroup {
-            TextField("https://relay.example.com", text: $model.relayURLText)
-                .textInputAutocapitalization(.never)
-                .autocorrectionDisabled()
-                .keyboardType(.URL)
-                .textContentType(.URL)
-        } label: {
-            Text("高级设置 · 自建中继")
+        Section {
+            DisclosureGroup {
+                TextField("https://relay.example.com", text: $model.relayURLText)
+                    .textInputAutocapitalization(.never)
+                    .autocorrectionDisabled()
+                    .keyboardType(.URL)
+                    .textContentType(.URL)
+            } label: {
+                Text("高级设置 · 自建中继")
+            }
         } footer: {
             Text("默认已内置中继，无需填写。Release 构建只接受 https://；Debug 构建可填局域网 http:// 地址。")
         }

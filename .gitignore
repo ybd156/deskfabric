@@ -67,3 +67,6 @@ deploy/cloudflared/run/
 # 构建临时产物（本地）
 build-tmp/
 build-*.log
+
+# 本地下载的构建产物（APK/IPA/relay 包等）
+artifacts/
