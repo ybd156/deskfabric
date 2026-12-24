@@ -392,55 +392,60 @@ impl HostP2p {
                 .map_err(|_| REASON_BUILD_FAILED)?,
         );
 
+        // The controller advertises `m=video recvonly`; only then answer
+        // with our H.264 media track. Older controllers stay DC/JPEG-only.
+        //
+        // webrtc-rs expects a local track to be added *before* the remote
+        // offer is applied, so create_answer() can pair it with the remote
+        // recvonly m-line (same order as the upstream play-from-disk example).
         let mut video_slot: Option<HostVideo> = None;
+        if offer_sdp.lines().any(|l| l.starts_with("m=video")) {
+            let ssrc = random_ssrc();
+            let track: Arc<TrackLocalStaticSample> = Arc::new(
+                TrackLocalStaticSample::new(
+                    std::time::Instant::now(),
+                    MediaStreamTrack::new(
+                        format!("deskfabric-video-{ssrc}"),
+                        format!("deskfabric-video-track-{ssrc}"),
+                        "deskfabric-screen".to_string(),
+                        RtpCodecKind::Video,
+                        vec![RTCRtpEncodingParameters {
+                            rtp_coding_parameters: RTCRtpCodingParameters {
+                                ssrc: Some(ssrc),
+                                ..Default::default()
+                            },
+                            codec: video_codec.rtp_codec.clone(),
+                            ..Default::default()
+                        }],
+                    ),
+                )
+                .map_err(|_| REASON_BUILD_FAILED)?,
+            );
+            let sender = pc
+                .add_track(Arc::clone(&track) as Arc<dyn TrackLocal>)
+                .await
+                .map_err(|_| REASON_BUILD_FAILED)?;
+            let payload_type = sender
+                .get_parameters()
+                .await
+                .ok()
+                .and_then(|p| p.rtp_parameters.codecs.first().map(|c| c.payload_type))
+                .ok_or(REASON_BUILD_FAILED)?;
+            video_slot = Some(HostVideo {
+                track,
+                ssrc,
+                payload_type,
+                encoder: StdMutex::new(None),
+                sent: AtomicU64::new(0),
+            });
+        }
+
         let result: Result<String, &'static str> = async {
             let offer = RTCSessionDescription::offer(offer_sdp.to_string())
                 .map_err(|_| REASON_OFFER_INVALID)?;
             pc.set_remote_description(offer)
                 .await
                 .map_err(|_| REASON_OFFER_INVALID)?;
-            // The controller advertises `m=video recvonly`; only then answer
-            // with our H.264 media track. Older controllers stay DC/JPEG-only.
-            if offer_sdp.lines().any(|l| l.starts_with("m=video")) {
-                let ssrc = random_ssrc();
-                let track: Arc<TrackLocalStaticSample> = Arc::new(
-                    TrackLocalStaticSample::new(
-                        std::time::Instant::now(),
-                        MediaStreamTrack::new(
-                            format!("deskfabric-video-{ssrc}"),
-                            format!("deskfabric-video-track-{ssrc}"),
-                            "deskfabric-screen".to_string(),
-                            RtpCodecKind::Video,
-                            vec![RTCRtpEncodingParameters {
-                                rtp_coding_parameters: RTCRtpCodingParameters {
-                                    ssrc: Some(ssrc),
-                                    ..Default::default()
-                                },
-                                codec: video_codec.rtp_codec.clone(),
-                                ..Default::default()
-                            }],
-                        ),
-                    )
-                    .map_err(|_| REASON_BUILD_FAILED)?,
-                );
-                let sender = pc
-                    .add_track(Arc::clone(&track) as Arc<dyn TrackLocal>)
-                    .await
-                    .map_err(|_| REASON_BUILD_FAILED)?;
-                let payload_type = sender
-                    .get_parameters()
-                    .await
-                    .ok()
-                    .and_then(|p| p.rtp_parameters.codecs.first().map(|c| c.payload_type))
-                    .ok_or(REASON_BUILD_FAILED)?;
-                video_slot = Some(HostVideo {
-                    track,
-                    ssrc,
-                    payload_type,
-                    encoder: StdMutex::new(None),
-                    sent: AtomicU64::new(0),
-                });
-            }
             let answer = pc
                 .create_answer(None)
                 .await
