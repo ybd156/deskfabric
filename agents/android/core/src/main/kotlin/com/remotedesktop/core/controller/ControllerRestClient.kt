@@ -41,7 +41,12 @@ class ControllerRestClient(
 
     // ---- §4.5 claim ----------------------------------------------------------------------
 
-    fun claim(code: String, controllerName: String, platform: String): ControllerClaimResult {
+    fun claim(
+        code: String,
+        controllerName: String,
+        platform: String,
+        accountToken: String? = null,
+    ): ControllerClaimResult {
         val trimmedCode = code.trim()
         if (!Protocol.PAIR_CODE_REGEX.matches(trimmedCode)) {
             throw ProtocolException(ErrorCode.INVALID_REQUEST, "pairing code must be 6 digits")
@@ -57,7 +62,13 @@ class ControllerRestClient(
                 "platform" to Json.str(platform),
             ),
         )
-        val text = execute("POST", "/api/v1/pairing/claim", JsonWriter.write(body), authenticated = false)
+        val text = execute(
+            "POST",
+            "/api/v1/pairing/claim",
+            JsonWriter.write(body),
+            authenticated = false,
+            accountToken = accountToken,
+        )
         val result = parseClaimResponse(text)
         token = result.controllerToken
         return result
@@ -84,19 +95,33 @@ class ControllerRestClient(
     /** `http(s)://host` → `ws(s)://host/ws` (no token in the URL — SECURITY §7.1). */
     fun wsUrl(): String = wsUrlFor(base)
 
-    private fun execute(method: String, path: String, body: String?, authenticated: Boolean): String {
-        val res = request(method, path, body, authenticated)
+    private fun execute(
+        method: String,
+        path: String,
+        body: String?,
+        authenticated: Boolean,
+        accountToken: String? = null,
+    ): String {
+        val res = request(method, path, body, authenticated, accountToken)
         if (res.code in 200..299) return res.body
         throw RelayRestClient.toProtocolException(res.code, res.body)
     }
 
     private data class HttpResult(val code: Int, val body: String)
 
-    private fun request(method: String, path: String, body: String?, authenticated: Boolean): HttpResult {
+    private fun request(
+        method: String,
+        path: String,
+        body: String?,
+        authenticated: Boolean,
+        accountToken: String? = null,
+    ): HttpResult {
         val builder = Request.Builder().url(base + path).header("Accept", "application/json")
         if (authenticated) {
             val t = token ?: throw ProtocolException(ErrorCode.AUTH_REQUIRED, "no controller token")
             builder.header("Authorization", "Bearer $t")
+        } else if (!accountToken.isNullOrBlank()) {
+            builder.header("Authorization", "Bearer $accountToken")
         }
         when (method) {
             "GET" -> builder.get()

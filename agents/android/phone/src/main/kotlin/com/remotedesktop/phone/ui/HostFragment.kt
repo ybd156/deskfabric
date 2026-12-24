@@ -2,6 +2,7 @@ package com.remotedesktop.phone.ui
 
 import android.os.Bundle
 import android.view.View
+import android.widget.EditText
 import android.widget.RadioGroup
 import android.widget.TextView
 import androidx.fragment.app.Fragment
@@ -52,6 +53,14 @@ class HostFragment : Fragment(R.layout.fragment_host) {
     private lateinit var tvCapture: TextView
     private lateinit var tvInput: TextView
     private lateinit var btnForget: MaterialButton
+    private lateinit var tvAccountStatus: TextView
+    private lateinit var accountForm: View
+    private lateinit var etAccountUsername: EditText
+    private lateinit var etAccountPassword: EditText
+    private lateinit var etAccountSignupCode: EditText
+    private lateinit var btnAccountLogin: MaterialButton
+    private lateinit var btnAccountRegister: MaterialButton
+    private lateinit var btnAccountLogout: MaterialButton
 
     /** True while [render] writes widgets, so listeners don't echo the state back as user input. */
     private var rendering = false
@@ -81,6 +90,14 @@ class HostFragment : Fragment(R.layout.fragment_host) {
         tvCapture = view.findViewById(R.id.tvCapture)
         tvInput = view.findViewById(R.id.tvInput)
         btnForget = view.findViewById(R.id.btnForget)
+        tvAccountStatus = view.findViewById(R.id.tvAccountStatus)
+        accountForm = view.findViewById(R.id.accountForm)
+        etAccountUsername = view.findViewById(R.id.etAccountUsername)
+        etAccountPassword = view.findViewById(R.id.etAccountPassword)
+        etAccountSignupCode = view.findViewById(R.id.etAccountSignupCode)
+        btnAccountLogin = view.findViewById(R.id.btnAccountLogin)
+        btnAccountRegister = view.findViewById(R.id.btnAccountRegister)
+        btnAccountLogout = view.findViewById(R.id.btnAccountLogout)
 
         btnStartHost.setOnClickListener { runtime.startHost() }
         btnStopHost.setOnClickListener { runtime.stopHost() }
@@ -88,6 +105,17 @@ class HostFragment : Fragment(R.layout.fragment_host) {
         btnGrantProjection.setOnClickListener { runtime.requestProjectionConsent() }
         btnOpenAccessibility.setOnClickListener { runtime.openAccessibilitySettings() }
         btnForget.setOnClickListener { runtime.forgetDevice() }
+        btnAccountLogin.setOnClickListener {
+            runtime.loginAccount(etAccountUsername.text.toString(), etAccountPassword.text.toString())
+        }
+        btnAccountRegister.setOnClickListener {
+            runtime.registerAccount(
+                etAccountUsername.text.toString(),
+                etAccountPassword.text.toString(),
+                etAccountSignupCode.text.toString(),
+            )
+        }
+        btnAccountLogout.setOnClickListener { runtime.logoutAccount() }
 
         rgMode.setOnCheckedChangeListener { _, checkedId ->
             if (rendering) return@setOnCheckedChangeListener
@@ -131,6 +159,17 @@ class HostFragment : Fragment(R.layout.fragment_host) {
                 tvError.visibility = View.GONE
             }
             tvStatus.text = s.status
+
+            tvAccountStatus.text = if (s.accountLoggedIn) {
+                getString(R.string.account_status_logged_in, s.accountUsername)
+            } else {
+                getString(R.string.account_status_logged_out)
+            }
+            accountForm.visibility = if (s.accountLoggedIn) View.GONE else View.VISIBLE
+            btnAccountLogout.visibility = if (s.accountLoggedIn) View.VISIBLE else View.GONE
+            btnAccountLogin.isEnabled = !s.busy
+            btnAccountRegister.isEnabled = !s.busy
+            btnAccountLogout.isEnabled = !s.busy
 
             when (s.requestedMode) {
                 "root" -> rgMode.check(R.id.rbRoot)

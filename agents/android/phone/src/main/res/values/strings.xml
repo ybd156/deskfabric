@@ -21,6 +21,16 @@
     <string name="action_stop">停止</string>
     <string name="action_grant_projection">授权屏幕采集</string>
     <string name="action_open_accessibility">打开无障碍设置</string>
+    <string name="action_account_login">登录</string>
+    <string name="action_account_register">注册并登录</string>
+    <string name="action_account_logout">退出账号</string>
+
+    <string name="account_section">中继账号（注册设备、领取配对码前需要登录）</string>
+    <string name="account_hint_username">用户名（3-32 位小写字母、数字或 _ . -）</string>
+    <string name="account_hint_password">密码（8-128 位）</string>
+    <string name="account_hint_signup_code">邀请码（注册时可选）</string>
+    <string name="account_status_logged_in">已登录账号：%1$s</string>
+    <string name="account_status_logged_out">尚未登录中继账号</string>
 
     <string name="pair_section_relay">中继与设备</string>
     <string name="pair_label_relay_url">中继地址</string>
@@ -60,6 +70,7 @@
     <string name="host_label_accessibility">无障碍服务</string>
     <string name="host_label_capture">采集能力</string>
     <string name="host_label_input">注入能力</string>
+    <string name="host_label_account">中继账号</string>
     <string name="host_value_none">—</string>
     <string name="host_value_granted">已授权</string>
     <string name="host_value_not_granted">未授权</string>
@@ -86,4 +97,15 @@
     <string name="controller_section_keys">屏幕按键（按主机能力自动禁用不支持的按键）</string>
     <string name="controller_hint_text">输入要发送到主机的文字</string>
     <string name="controller_action_send_text">发送文本</string>
+
+    <!-- 控制端账号登录/注册 -->
+    <string name="controller_account_title">中继账号（登录后才能领取配对码）</string>
+    <string name="controller_account_hint_username">用户名（3-32 位小写字母、数字或 _ . -）</string>
+    <string name="controller_account_hint_password">密码（8-128 位）</string>
+    <string name="controller_account_hint_signup_code">邀请码（注册时可选）</string>
+    <string name="controller_account_action_login">登录</string>
+    <string name="controller_account_action_register">注册并登录</string>
+    <string name="controller_account_action_logout">退出账号</string>
+    <string name="controller_account_logged_in">已登录账号：%1$s</string>
+    <string name="controller_account_logged_out">请先登录或注册中继账号</string>
 </resources>

@@ -9,4 +9,14 @@
     <string name="pairing_hint">Enter this 6-digit code on the controller. Valid for 5 minutes.</string>
     <string name="action_open_controller">控制其他设备（控制端模式）</string>
     <string name="controller_title">控制端模式</string>
+
+    <string name="account_section">中继账号</string>
+    <string name="account_logged_out">未登录中继账号：请先登录或注册</string>
+    <string name="account_logged_in">已登录账号：%1$s</string>
+    <string name="account_hint_username">用户名（3-32 位小写字母、数字或 _ . -）</string>
+    <string name="account_hint_password">密码（8-128 位）</string>
+    <string name="account_hint_signup_code">邀请码（注册时可选）</string>
+    <string name="account_action_login">登录</string>
+    <string name="account_action_register">注册并登录</string>
+    <string name="account_action_logout">退出账号</string>
 </resources>

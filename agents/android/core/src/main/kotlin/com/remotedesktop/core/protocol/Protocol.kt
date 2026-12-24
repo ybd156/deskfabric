@@ -22,6 +22,8 @@ object Protocol {
 
     /** Token format: `rdt_` + 43 base64url characters. */
     val TOKEN_REGEX = Regex("^rdt_[A-Za-z0-9_-]{43}$")
+    /** Relay account session token format: `rdu_` + 43 base64url characters. */
+    val USER_TOKEN_REGEX = Regex("^rdu_[A-Za-z0-9_-]{43}$")
     val PAIR_CODE_REGEX = Regex("^[0-9]{6}$")
     val DEVICE_ID_REGEX = Regex("^dev_[0-9a-f]{16}$")
     val CONTROLLER_ID_REGEX = Regex("^ctl_[0-9a-f]{16}$")

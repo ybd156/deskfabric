@@ -11,6 +11,88 @@
         android:orientation="vertical"
         android:padding="16dp">
 
+        <!-- Relay account login / register -->
+        <com.google.android.material.card.MaterialCardView style="@style/RdCard">
+            <LinearLayout
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:orientation="vertical"
+                android:padding="16dp">
+
+                <TextView
+                    style="@style/RdCardTitle"
+                    android:text="@string/account_section" />
+
+                <TextView
+                    android:id="@+id/tvAccountStatus"
+                    style="@style/RdBody"
+                    android:text="@string/account_status_logged_out" />
+
+                <LinearLayout
+                    android:id="@+id/accountForm"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:orientation="vertical">
+
+                    <EditText
+                        android:id="@+id/etAccountUsername"
+                        style="@style/RdEditText"
+                        android:hint="@string/account_hint_username"
+                        android:importantForAutofill="no"
+                        android:inputType="textNoSuggestions" />
+
+                    <EditText
+                        android:id="@+id/etAccountPassword"
+                        style="@style/RdEditText"
+                        android:hint="@string/account_hint_password"
+                        android:importantForAutofill="no"
+                        android:inputType="textPassword" />
+
+                    <EditText
+                        android:id="@+id/etAccountSignupCode"
+                        style="@style/RdEditText"
+                        android:hint="@string/account_hint_signup_code"
+                        android:importantForAutofill="no"
+                        android:inputType="text" />
+
+                    <LinearLayout
+                        android:layout_width="match_parent"
+                        android:layout_height="wrap_content"
+                        android:layout_marginTop="8dp"
+                        android:orientation="horizontal">
+
+                        <com.google.android.material.button.MaterialButton
+                            android:id="@+id/btnAccountLogin"
+                            android:layout_width="0dp"
+                            android:layout_height="wrap_content"
+                            android:layout_weight="1"
+                            android:text="@string/action_account_login" />
+
+                        <Space
+                            android:layout_width="10dp"
+                            android:layout_height="1dp" />
+
+                        <com.google.android.material.button.MaterialButton
+                            android:id="@+id/btnAccountRegister"
+                            style="@style/Widget.Material3.Button.OutlinedButton"
+                            android:layout_width="0dp"
+                            android:layout_height="wrap_content"
+                            android:layout_weight="1"
+                            android:text="@string/action_account_register" />
+                    </LinearLayout>
+                </LinearLayout>
+
+                <com.google.android.material.button.MaterialButton
+                    android:id="@+id/btnAccountLogout"
+                    style="@style/Widget.Material3.Button.OutlinedButton"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="8dp"
+                    android:text="@string/action_account_logout"
+                    android:visibility="gone" />
+            </LinearLayout>
+        </com.google.android.material.card.MaterialCardView>
+
         <!-- Run status -->
         <com.google.android.material.card.MaterialCardView style="@style/RdCard">
             <LinearLayout

@@ -29,6 +29,9 @@ data class PhoneUiState(
     val deviceName: String = "",
     val enrollSecret: String = "",
     val remoteSwitchAllowed: Boolean = true,
+    // ---- relay account ---------------------------------------------------------------------
+    val accountLoggedIn: Boolean = false,
+    val accountUsername: String = "",
     // ---- pairing --------------------------------------------------------------------------
     val paired: Boolean = false,
     val deviceId: String = "",
@@ -201,6 +204,19 @@ object PhoneText {
             "INVALID_REQUEST" -> fallback?.let { "请求无效：$it" } ?: "请求无效（INVALID_REQUEST）"
             "INTERNAL" -> fallback?.let { "中继内部错误：$it" } ?: "中继内部错误（INTERNAL）"
             else -> fallback ?: code ?: "未知错误"
+        }
+    }
+
+    /** Maps account login/register errors to a user-facing sentence. */
+    fun describeAccountError(code: String?, message: String?): String {
+        val fallback = message?.takeIf { it.isNotBlank() }
+        return when (code) {
+            "AUTH_FAILED" -> "用户名或密码错误（AUTH_FAILED）"
+            "AUTH_REQUIRED" -> "请先登录中继账号（AUTH_REQUIRED）"
+            "FORBIDDEN" -> fallback?.let { "注册被拒绝：$it" } ?: "邀请码无效或当前不允许注册（FORBIDDEN）"
+            "INVALID_REQUEST" -> fallback?.let { "请求无效：$it" } ?: "用户名或密码格式不正确（INVALID_REQUEST）"
+            "RATE_LIMITED" -> "请求过于频繁（RATE_LIMITED），请稍后再试"
+            else -> describeError(code, message)
         }
     }
 }

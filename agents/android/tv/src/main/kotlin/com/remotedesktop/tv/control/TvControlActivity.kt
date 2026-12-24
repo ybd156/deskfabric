@@ -21,6 +21,9 @@ import android.widget.FrameLayout
 import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.TextView
+import com.remotedesktop.core.controller.AccountClient
+import com.remotedesktop.core.controller.AccountCredentials
+import com.remotedesktop.core.controller.AccountValidation
 import com.remotedesktop.core.controller.ControllerClient
 import com.remotedesktop.core.controller.ControllerCredentials
 import com.remotedesktop.core.controller.ControllerFrame
@@ -30,7 +33,10 @@ import com.remotedesktop.core.controller.ControllerRestClient
 import com.remotedesktop.core.controller.ControllerSnapshot
 import com.remotedesktop.core.controller.ControllerStage
 import com.remotedesktop.core.controller.EncryptedControllerCredentialStore
+import com.remotedesktop.core.controller.EncryptedAccountCredentialStore
+import com.remotedesktop.core.protocol.ErrorCode
 import com.remotedesktop.core.protocol.Preset
+import com.remotedesktop.core.protocol.ProtocolException
 import com.remotedesktop.tv.BuildConfig
 import com.remotedesktop.tv.R
 import com.remotedesktop.tv.ui.TvUiModel
@@ -54,6 +60,8 @@ import java.util.concurrent.atomic.AtomicBoolean
 class TvControlActivity : Activity() {
 
     private lateinit var credentialStore: EncryptedControllerCredentialStore
+    private lateinit var accountStore: EncryptedAccountCredentialStore
+    private var account: AccountCredentials? = null
     private var credentials: ControllerCredentials? = null
     private var restClient: ControllerRestClient? = null
     private var client: ControllerClient? = null
@@ -77,6 +85,14 @@ class TvControlActivity : Activity() {
     private lateinit var tvMessage: TextView
     private lateinit var tvHint: TextView
     private lateinit var btnRelay: Button
+    private lateinit var tvAccountStatus: TextView
+    private lateinit var accountForm: LinearLayout
+    private lateinit var etAccountUsername: EditText
+    private lateinit var etAccountPassword: EditText
+    private lateinit var etAccountSignupCode: EditText
+    private lateinit var btnAccountLogin: Button
+    private lateinit var btnAccountRegister: Button
+    private lateinit var btnAccountLogout: Button
     private lateinit var etCode: EditText
     private lateinit var btnClaim: Button
     private lateinit var tvHostsEmpty: TextView
@@ -114,6 +130,8 @@ class TvControlActivity : Activity() {
         super.onCreate(savedInstanceState)
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         credentialStore = EncryptedControllerCredentialStore(this)
+        accountStore = EncryptedAccountCredentialStore(this)
+        account = runCatching { accountStore.load() }.getOrNull()
         credentials = runCatching { credentialStore.load() }.getOrNull()
         val prefs = getSharedPreferences(PREFS, MODE_PRIVATE)
         val fromIntent = intent?.getStringExtra(EXTRA_RELAY_URL)?.let { TvUiModel.normalizeRelayUrl(it) }
@@ -123,15 +141,23 @@ class TvControlActivity : Activity() {
 
         setContentView(buildRoot())
         bindUi()
+        renderAccountUi()
 
-        if (credentials != null) {
+        if (account == null) {
+            renderHosts()
+            showMessage(getString(R.string.account_logged_out), warn = false)
+        } else if (credentials != null) {
             showMessage("已加载控制端凭据，正在刷新主机列表…", warn = false)
             refreshHosts()
         } else {
             renderHosts()
             showMessage("未配对：在主机端生成配对码后，在此输入 6 位数字领取", warn = false)
         }
-        val firstFocus = if (credentials == null) etCode else btnRefresh
+        val firstFocus = when {
+            account == null -> etAccountUsername
+            credentials == null -> etCode
+            else -> btnRefresh
+        }
         firstFocus.post { firstFocus.requestFocus() }
     }
 
@@ -167,6 +193,18 @@ class TvControlActivity : Activity() {
         stateListAnimator = null
         id = View.generateViewId()
         setOnClickListener { onClick() }
+    }
+
+    private fun accountEditText(hintText: String, inputTypeValue: Int): EditText = EditText(this).apply {
+        hint = hintText
+        inputType = inputTypeValue
+        isSingleLine = true
+        setTextSize(TypedValue.COMPLEX_UNIT_SP, 16f)
+        setTextColor(getColor(R.color.rd_text))
+        setHintTextColor(getColor(R.color.rd_text_dim))
+        isFocusable = true
+        isFocusableInTouchMode = true
+        minimumHeight = dp(48)
     }
 
     private fun rowParams(left: Int, right: Int, weight: Float): LinearLayout.LayoutParams =
@@ -209,6 +247,35 @@ class TvControlActivity : Activity() {
             background = getDrawable(R.drawable.panel_background)
             setPadding(dp(14), dp(12), dp(14), dp(12))
         }
+        tvAccountStatus = textView(getString(R.string.account_logged_out), 13f, getColor(R.color.rd_text_dim))
+        left.addView(tvAccountStatus)
+        accountForm = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        etAccountUsername = accountEditText(getString(R.string.account_hint_username), InputType.TYPE_CLASS_TEXT)
+        accountForm.addView(etAccountUsername)
+        etAccountPassword = accountEditText(
+            getString(R.string.account_hint_password),
+            InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD,
+        )
+        accountForm.addView(etAccountPassword)
+        etAccountSignupCode = accountEditText(getString(R.string.account_hint_signup_code), InputType.TYPE_CLASS_TEXT)
+        accountForm.addView(etAccountSignupCode)
+        val accountRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        btnAccountLogin = tvButton(getString(R.string.account_action_login)) { onAccountLoginClicked(register = false) }
+        btnAccountLogin.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
+        btnAccountRegister = tvButton(getString(R.string.account_action_register)) { onAccountLoginClicked(register = true) }
+        btnAccountRegister.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
+        accountRow.addView(btnAccountLogin, rowParams(2, 4, 1f))
+        accountRow.addView(btnAccountRegister, rowParams(4, 2, 1f))
+        accountForm.addView(accountRow)
+        left.addView(accountForm)
+        btnAccountLogout = tvButton(getString(R.string.account_action_logout)) { onAccountLogoutClicked() }
+        btnAccountLogout.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
+        btnAccountLogout.minimumHeight = dp(44)
+        left.addView(btnAccountLogout)
+
         btnRelay = tvButton("中继：$relayUrl\n（点击修改）") { editRelayUrl() }
         btnRelay.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
         left.addView(btnRelay)
@@ -444,6 +511,97 @@ class TvControlActivity : Activity() {
 
     // ---- actions -----------------------------------------------------------------------------
 
+    private fun renderAccountUi() {
+        val loggedIn = account != null
+        tvAccountStatus.text = if (loggedIn) {
+            getString(R.string.account_logged_in, account?.username ?: "")
+        } else {
+            getString(R.string.account_logged_out)
+        }
+        accountForm.visibility = if (loggedIn) View.GONE else View.VISIBLE
+        btnAccountLogout.visibility = if (loggedIn) View.VISIBLE else View.GONE
+        val enabled = !busy
+        btnAccountLogin.isEnabled = enabled
+        btnAccountRegister.isEnabled = enabled
+        btnAccountLogout.isEnabled = enabled
+    }
+
+    private fun accountErrorMessage(e: ProtocolException): String = when (e.code) {
+        ErrorCode.AUTH_FAILED -> "用户名或密码错误（AUTH_FAILED）"
+        ErrorCode.AUTH_REQUIRED -> "请先登录中继账号（AUTH_REQUIRED）"
+        ErrorCode.FORBIDDEN -> e.message?.takeIf { it.isNotBlank() }?.let { "注册被拒绝：$it" }
+            ?: "邀请码无效或当前不允许注册（FORBIDDEN）"
+        ErrorCode.INVALID_REQUEST -> e.message?.takeIf { it.isNotBlank() }?.let { "请求无效：$it" }
+            ?: "用户名或密码格式不正确（INVALID_REQUEST）"
+        ErrorCode.RATE_LIMITED -> "请求过于频繁（RATE_LIMITED），请稍后再试"
+        else -> e.message ?: e.code.wire
+    }
+
+    private fun onAccountLoginClicked(register: Boolean) {
+        val url = effectiveRelayUrl()
+        if (url.isEmpty()) {
+            showError("中继地址无效，请先点击上方按钮修改")
+            return
+        }
+        val username = etAccountUsername.text.toString()
+        val password = etAccountPassword.text.toString()
+        val signupCode = etAccountSignupCode.text.toString().trim().ifEmpty { null }
+        AccountValidation.usernameError(username)?.let { showError(it); return }
+        AccountValidation.passwordError(password)?.let { showError(it); return }
+        if (busy) return
+        setBusy(true)
+        io {
+            try {
+                val client = AccountClient(url)
+                val session = if (register) {
+                    client.register(username, password, signupCode)
+                } else {
+                    client.login(username, password)
+                }
+                val creds = AccountCredentials(session.username, session.userToken)
+                runCatching { accountStore.save(creds) }
+                runOnUiThread {
+                    if (isFinishing || isDestroyed) return@runOnUiThread
+                    account = creds
+                    etAccountPassword.setText("")
+                    setBusy(false)
+                    renderAccountUi()
+                    hideMessage()
+                    showMessage("已登录账号：${session.username}", warn = false)
+                }
+            } catch (e: ProtocolException) {
+                runOnUiThread {
+                    if (isFinishing || isDestroyed) return@runOnUiThread
+                    setBusy(false)
+                    showError("账号操作失败：${accountErrorMessage(e)}")
+                }
+            }
+        }
+    }
+
+    private fun onAccountLogoutClicked() {
+        if (busy) return
+        val current = account
+        val url = effectiveRelayUrl()
+        runCatching { accountStore.clear() }
+        account = null
+        etAccountPassword.setText("")
+        renderAccountUi()
+        hideMessage()
+        showMessage(getString(R.string.account_logged_out), warn = false)
+        if (current != null && url.isNotEmpty()) {
+            io { runCatching { AccountClient(url).logout(current.userToken) } }
+        }
+    }
+
+    private fun clearAccountForLogin(message: String) {
+        runCatching { accountStore.clear() }
+        account = null
+        setBusy(false)
+        renderAccountUi()
+        showError(message)
+    }
+
     private fun onClaimClicked() {
         val code = etCode.text.toString().trim()
         if (!Regex("\\d{6}").matches(code)) {
@@ -456,21 +614,44 @@ class TvControlActivity : Activity() {
             return
         }
         if (busy) return
+        val accountToken = account?.userToken
+        if (accountToken.isNullOrBlank()) {
+            renderAccountUi()
+            showError("请先登录或注册中继账号")
+            return
+        }
         setBusy(true)
         io {
-            val claimed = ControllerRestClient(url, null).claim(code, controllerName, ControllerPlatform.ANDROID_TV)
-            val creds = claimed.credentials()
-            runCatching { credentialStore.save(creds) }
-            runOnUiThread {
-                if (isFinishing || isDestroyed) return@runOnUiThread
-                credentials = creds
-                restClient = ControllerRestClient(url, creds.controllerToken)
-                busy = false
-                etCode.setText("")
-                hideMessage()
-                tvStatus.text = "配对成功：${claimed.host.name}"
-                renderedHostsSignature = null
-                refreshHosts()
+            try {
+                val claimed = ControllerRestClient(url, null).claim(
+                    code,
+                    controllerName,
+                    ControllerPlatform.ANDROID_TV,
+                    accountToken = accountToken,
+                )
+                val creds = claimed.credentials()
+                runCatching { credentialStore.save(creds) }
+                runOnUiThread {
+                    if (isFinishing || isDestroyed) return@runOnUiThread
+                    credentials = creds
+                    restClient = ControllerRestClient(url, creds.controllerToken)
+                    busy = false
+                    etCode.setText("")
+                    hideMessage()
+                    tvStatus.text = "配对成功：${claimed.host.name}"
+                    renderedHostsSignature = null
+                    refreshHosts()
+                }
+            } catch (e: ProtocolException) {
+                runOnUiThread {
+                    if (isFinishing || isDestroyed) return@runOnUiThread
+                    if (e.code == ErrorCode.AUTH_REQUIRED || e.code == ErrorCode.AUTH_FAILED) {
+                        clearAccountForLogin("账号登录已失效，请重新登录")
+                    } else {
+                        setBusy(false)
+                        showError("领取配对码失败：${e.message ?: e.code.wire}")
+                    }
+                }
             }
         }
     }
@@ -788,6 +969,9 @@ class TvControlActivity : Activity() {
         btnClaim.isEnabled = !value
         btnRefresh.isEnabled = !value
         btnForget.isEnabled = !value
+        btnAccountLogin.isEnabled = !value
+        btnAccountRegister.isEnabled = !value
+        btnAccountLogout.isEnabled = !value
         renderedHostsSignature = null
         renderHosts()
     }

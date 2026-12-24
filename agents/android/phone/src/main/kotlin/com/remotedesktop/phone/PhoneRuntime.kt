@@ -13,6 +13,10 @@ import com.remotedesktop.core.backend.BackendManager
 import com.remotedesktop.core.backend.BackendPolicy
 import com.remotedesktop.core.backend.BackendProbe
 import com.remotedesktop.core.backend.HostAction
+import com.remotedesktop.core.controller.AccountClient
+import com.remotedesktop.core.controller.AccountCredentials
+import com.remotedesktop.core.controller.AccountValidation
+import com.remotedesktop.core.controller.EncryptedAccountCredentialStore
 import com.remotedesktop.core.host.HostAgent
 import com.remotedesktop.core.nonroot.AndroidFrameEncoder
 import com.remotedesktop.core.nonroot.MediaProjectionCapture
@@ -24,6 +28,7 @@ import com.remotedesktop.core.pairing.PairingManager
 import com.remotedesktop.core.pairing.RelayRestClient
 import com.remotedesktop.core.pairing.RelayTransportException
 import com.remotedesktop.core.protocol.FallbackReason
+import com.remotedesktop.core.protocol.ErrorCode
 import com.remotedesktop.core.protocol.HostPlatform
 import com.remotedesktop.core.protocol.Mode
 import com.remotedesktop.core.protocol.ProtocolException
@@ -59,6 +64,7 @@ class PhoneRuntime(private val app: Application) {
 
     private val settings = PhoneSettings(app)
     private val tokenStore = EncryptedTokenStore(app)
+    private val accountStore = EncryptedAccountCredentialStore(app)
 
     private val _state = MutableStateFlow(PhoneUiState())
     val state: StateFlow<PhoneUiState> = _state.asStateFlow()
@@ -108,6 +114,7 @@ class PhoneRuntime(private val app: Application) {
     init {
         val saved = settings.load()
         val creds = tokenStore.load()
+        val account = runCatching { accountStore.load() }.getOrNull()
         lastA11y = RdAccessibilityService.isEnabledInSettings(app)
         lastProjectionReady = ProjectionService.session() != null
         _state.value = PhoneUiState(
@@ -115,6 +122,8 @@ class PhoneRuntime(private val app: Application) {
             deviceName = saved.deviceName,
             enrollSecret = saved.enrollSecret,
             remoteSwitchAllowed = saved.remoteSwitchAllowed,
+            accountLoggedIn = account != null,
+            accountUsername = account?.username ?: "",
             paired = creds != null,
             deviceId = creds?.deviceId ?: "",
             projectionAuthorized = lastProjectionReady,
@@ -162,6 +171,119 @@ class PhoneRuntime(private val app: Application) {
 
     // ---- registration / pairing (REST) -------------------------------------------------------
 
+    /** Logs in with an existing relay account and persists the `rdu_...` session token. */
+    fun loginAccount(username: String, password: String) {
+        val cur = _state.value
+        if (cur.busy) return
+        val url = RelayAddress.normalize(cur.relayUrl)
+        if (url.isEmpty()) {
+            _state.value = cur.copy(error = "请填写中继地址", status = "")
+            return
+        }
+        AccountValidation.usernameError(username)?.let {
+            _state.value = cur.copy(error = it, status = "")
+            return
+        }
+        AccountValidation.passwordError(password)?.let {
+            _state.value = cur.copy(error = it, status = "")
+            return
+        }
+        _state.value = cur.copy(busy = true, status = "正在登录账号…", error = "")
+        shell.execute {
+            try {
+                val session = AccountClient(url).login(username, password)
+                accountStore.save(AccountCredentials(session.username, session.userToken))
+                main.post {
+                    _state.value = _state.value.copy(
+                        accountLoggedIn = true,
+                        accountUsername = session.username,
+                        busy = false,
+                        status = "已登录账号：${session.username}",
+                        error = "",
+                    )
+                }
+            } catch (e: RelayTransportException) {
+                failBusy("无法连接中继：${e.message ?: "网络错误"}")
+            } catch (e: ProtocolException) {
+                failBusy(PhoneText.describeAccountError(e.code.wire, e.message))
+            } catch (e: Exception) {
+                failBusy("登录失败：${e.message ?: e.javaClass.simpleName}")
+            }
+        }
+    }
+
+    /** Registers a new relay account (optional invite code) and persists the session token. */
+    fun registerAccount(username: String, password: String, signupCode: String = "") {
+        val cur = _state.value
+        if (cur.busy) return
+        val url = RelayAddress.normalize(cur.relayUrl)
+        if (url.isEmpty()) {
+            _state.value = cur.copy(error = "请填写中继地址", status = "")
+            return
+        }
+        AccountValidation.usernameError(username)?.let {
+            _state.value = cur.copy(error = it, status = "")
+            return
+        }
+        AccountValidation.passwordError(password)?.let {
+            _state.value = cur.copy(error = it, status = "")
+            return
+        }
+        _state.value = cur.copy(busy = true, status = "正在注册账号…", error = "")
+        val code = signupCode.trim().ifEmpty { null }
+        shell.execute {
+            try {
+                val session = AccountClient(url).register(username, password, code)
+                accountStore.save(AccountCredentials(session.username, session.userToken))
+                main.post {
+                    _state.value = _state.value.copy(
+                        accountLoggedIn = true,
+                        accountUsername = session.username,
+                        busy = false,
+                        status = "已注册并登录账号：${session.username}",
+                        error = "",
+                    )
+                }
+            } catch (e: RelayTransportException) {
+                failBusy("无法连接中继：${e.message ?: "网络错误"}")
+            } catch (e: ProtocolException) {
+                failBusy(PhoneText.describeAccountError(e.code.wire, e.message))
+            } catch (e: Exception) {
+                failBusy("注册账号失败：${e.message ?: e.javaClass.simpleName}")
+            }
+        }
+    }
+
+    /** Clears the local account session; the relay logout is best-effort. */
+    fun logoutAccount() {
+        val cur = _state.value
+        if (cur.busy) return
+        val account = runCatching { accountStore.load() }.getOrNull()
+        runCatching { accountStore.clear() }
+        _state.value = cur.copy(
+            accountLoggedIn = false,
+            accountUsername = "",
+            status = "已退出账号",
+            error = "",
+        )
+        val url = RelayAddress.normalize(cur.relayUrl)
+        if (account != null && url.isNotEmpty()) {
+            shell.execute { runCatching { AccountClient(url).logout(account.userToken) } }
+        }
+    }
+
+    /** Called after a 401 on an account-authenticated request: drop the stale token. */
+    private fun clearAccountForLogin(message: String) {
+        runCatching { accountStore.clear() }
+        _state.value = _state.value.copy(
+            accountLoggedIn = false,
+            accountUsername = "",
+            busy = false,
+            status = "",
+            error = message,
+        )
+    }
+
     fun registerDevice() {
         val cur = _state.value
         if (cur.busy) return
@@ -172,6 +294,11 @@ class PhoneRuntime(private val app: Application) {
         }
         val name = cur.deviceName.trim().ifEmpty { "Android Phone" }
         val secret = cur.enrollSecret.trim().ifEmpty { null }
+        val account = runCatching { accountStore.load() }.getOrNull()
+        if (account == null) {
+            _state.value = cur.copy(error = "请先登录中继账号，再注册设备", status = "")
+            return
+        }
         _state.value = cur.copy(busy = true, status = "正在注册设备…", error = "")
         shell.execute {
             try {
@@ -180,6 +307,7 @@ class PhoneRuntime(private val app: Application) {
                     name = name,
                     platform = HostPlatform.ANDROID_PHONE,
                     clientVersion = BuildConfig.VERSION_NAME,
+                    accountToken = account.userToken,
                 )
                 tokenStore.save(DeviceCredentials(result.deviceId, result.deviceToken))
                 main.post {
@@ -198,6 +326,10 @@ class PhoneRuntime(private val app: Application) {
             } catch (e: RelayTransportException) {
                 failBusy("无法连接中继：${e.message ?: "网络错误"}")
             } catch (e: ProtocolException) {
+                if (e.code == ErrorCode.AUTH_REQUIRED || e.code == ErrorCode.AUTH_FAILED) {
+                    main.post { clearAccountForLogin("账号登录已失效，请重新登录") }
+                    return@execute
+                }
                 failBusy(PhoneText.describeError(e.code.wire, e.message))
             } catch (e: Exception) {
                 failBusy("注册失败：${e.message ?: e.javaClass.simpleName}")

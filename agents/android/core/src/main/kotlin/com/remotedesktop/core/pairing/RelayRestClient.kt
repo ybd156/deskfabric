@@ -90,13 +90,27 @@ class RelayRestClient(
      * agent MUST persist the returned token and reuse it (see `HostAgent.ensureCredentials`).
      * Sends `X-Enroll-Secret` only when [enrollSecret] was configured.
      */
-    fun register(name: String, platform: HostPlatform, clientVersion: String? = null): RegisterResult {
+    fun register(
+        name: String,
+        platform: HostPlatform,
+        clientVersion: String? = null,
+        accountToken: String? = null,
+    ): RegisterResult {
         val body = LinkedHashMap<String, JsonValue>()
         body["name"] = Json.str(name)
         body["platform"] = Json.str(platform.wire)
         if (clientVersion != null) body["client_version"] = Json.str(clientVersion)
         val json = com.remotedesktop.core.protocol.JsonWriter.write(JsonValue.Obj(body))
-        val obj = parseObject(execute("POST", "/api/v1/devices/register", json, authenticated = false, enroll = true))
+        val obj = parseObject(
+            execute(
+                "POST",
+                "/api/v1/devices/register",
+                json,
+                authenticated = false,
+                enroll = true,
+                accountToken = accountToken,
+            ),
+        )
         return parseCredentials(obj, requireServerTime = true)
     }
 
@@ -193,11 +207,14 @@ class RelayRestClient(
         body: String?,
         authenticated: Boolean,
         enroll: Boolean = false,
+        accountToken: String? = null,
     ): String {
         val builder = Request.Builder().url(base + path).header("Accept", "application/json")
         if (authenticated) {
             val t = token ?: throw ProtocolException(ErrorCode.AUTH_REQUIRED, "no host token")
             builder.header("Authorization", "Bearer $t")
+        } else if (!accountToken.isNullOrBlank()) {
+            builder.header("Authorization", "Bearer $accountToken")
         }
         if (enroll && !enrollSecret.isNullOrEmpty()) {
             builder.header(Protocol.ENROLL_SECRET_HEADER, enrollSecret)

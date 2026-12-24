@@ -21,6 +21,9 @@ import android.widget.TextView
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.lifecycleScope
+import com.remotedesktop.core.controller.AccountClient
+import com.remotedesktop.core.controller.AccountCredentials
+import com.remotedesktop.core.controller.AccountValidation
 import com.remotedesktop.core.controller.ControllerClient
 import com.remotedesktop.core.controller.ControllerCredentials
 import com.remotedesktop.core.controller.ControllerFrame
@@ -31,7 +34,10 @@ import com.remotedesktop.core.controller.ControllerRestClient
 import com.remotedesktop.core.controller.ControllerSnapshot
 import com.remotedesktop.core.controller.ControllerStage
 import com.remotedesktop.core.controller.EncryptedControllerCredentialStore
+import com.remotedesktop.core.controller.EncryptedAccountCredentialStore
+import com.remotedesktop.core.protocol.ErrorCode
 import com.remotedesktop.core.protocol.Preset
+import com.remotedesktop.core.protocol.ProtocolException
 import com.remotedesktop.phone.BuildConfig
 import com.remotedesktop.phone.ControllerGesture
 import com.remotedesktop.phone.RemoteControlUi
@@ -58,7 +64,9 @@ class ControllerActivity : AppCompatActivity() {
 
     private lateinit var settings: PhoneSettings
     private lateinit var credentialStore: EncryptedControllerCredentialStore
+    private lateinit var accountStore: EncryptedAccountCredentialStore
 
+    private var account: AccountCredentials? = null
     private var credentials: ControllerCredentials? = null
     private var restClient: ControllerRestClient? = null
     private var client: ControllerClient? = null
@@ -85,6 +93,15 @@ class ControllerActivity : AppCompatActivity() {
 
     private lateinit var tvStatus: TextView
     private lateinit var tvError: TextView
+    private lateinit var accountBox: LinearLayout
+    private lateinit var pairingScroll: ScrollView
+    private lateinit var tvAccount: TextView
+    private lateinit var etUsername: EditText
+    private lateinit var etPassword: EditText
+    private lateinit var etSignupCode: EditText
+    private lateinit var btnLogin: Button
+    private lateinit var btnRegister: Button
+    private lateinit var btnLogout: Button
     private lateinit var tvHint: TextView
     private lateinit var etRelay: EditText
     private lateinit var etCode: EditText
@@ -115,14 +132,20 @@ class ControllerActivity : AppCompatActivity() {
         super.onCreate(savedInstanceState)
         settings = PhoneSettings(this)
         credentialStore = EncryptedControllerCredentialStore(this)
+        accountStore = EncryptedAccountCredentialStore(this)
+        account = runCatching { accountStore.load() }.getOrNull()
         credentials = runCatching { credentialStore.load() }.getOrNull()
         val saved = settings.load()
         controllerName = Build.MODEL?.trim().takeUnless { it.isNullOrEmpty() } ?: "Android 控制器"
 
         setContentView(buildUi(saved.relayUrl))
         bindUi()
+        renderAccountUi()
 
-        if (credentials != null) {
+        if (account == null) {
+            renderHosts()
+            showStatus(getString(R.string.controller_account_logged_out))
+        } else if (credentials != null) {
             ensureRest()
             showStatus("已加载控制端凭据，正在刷新主机列表…")
             refreshHosts()
@@ -173,7 +196,47 @@ class ControllerActivity : AppCompatActivity() {
         }
         root.addView(tvError)
 
-        val scroll = ScrollView(this).apply {
+        // --- relay account (login / register before pairing) ---------------------------------
+        accountBox = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        accountBox.addView(sectionTitle(getString(R.string.controller_account_title)))
+        tvAccount = TextView(this).apply {
+            text = getString(R.string.controller_account_logged_out)
+            textSize = 13f
+            setTextColor(color(R.color.rd_text_dim))
+            setPadding(0, dp(2), 0, dp(4))
+        }
+        accountBox.addView(tvAccount)
+        etUsername = EditText(this).apply {
+            hint = getString(R.string.controller_account_hint_username)
+            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_VISIBLE_PASSWORD
+            setSingleLine(true)
+        }
+        accountBox.addView(etUsername)
+        etPassword = EditText(this).apply {
+            hint = getString(R.string.controller_account_hint_password)
+            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD
+            setSingleLine(true)
+        }
+        accountBox.addView(etPassword)
+        etSignupCode = EditText(this).apply {
+            hint = getString(R.string.controller_account_hint_signup_code)
+            inputType = InputType.TYPE_CLASS_TEXT
+            setSingleLine(true)
+        }
+        accountBox.addView(etSignupCode)
+        val accountRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        btnLogin = actionButton(getString(R.string.controller_account_action_login)) { onLoginClicked() }
+        btnLogin.layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+        btnRegister = actionButton(getString(R.string.controller_account_action_register)) { onRegisterClicked() }
+        btnRegister.layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+        accountRow.addView(btnLogin)
+        accountRow.addView(btnRegister)
+        accountBox.addView(accountRow)
+        root.addView(accountBox)
+        btnLogout = actionButton(getString(R.string.controller_account_action_logout)) { onLogoutClicked() }
+        root.addView(btnLogout)
+
+        pairingScroll = ScrollView(this).apply {
             layoutParams = LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f,
             )
@@ -182,8 +245,8 @@ class ControllerActivity : AppCompatActivity() {
             orientation = LinearLayout.VERTICAL
             setPadding(0, dp(8), 0, dp(16))
         }
-        scroll.addView(content)
-        root.addView(scroll)
+        pairingScroll.addView(content)
+        root.addView(pairingScroll)
 
         // --- pairing / relay ------------------------------------------------------------------
         content.addView(sectionTitle(getString(R.string.controller_section_pair)))
@@ -393,6 +456,134 @@ class ControllerActivity : AppCompatActivity() {
     private fun controllerDisplayName(): String =
         etName.text.toString().trim().ifEmpty { "Android 控制器" }.take(64)
 
+    private fun renderAccountUi() {
+        val loggedIn = account != null
+        accountBox.visibility = if (loggedIn) View.GONE else View.VISIBLE
+        pairingScroll.visibility = if (loggedIn) View.VISIBLE else View.GONE
+        btnLogout.visibility = if (loggedIn) View.VISIBLE else View.GONE
+        tvAccount.text = if (loggedIn) {
+            getString(R.string.controller_account_logged_in, account?.username ?: "")
+        } else {
+            getString(R.string.controller_account_logged_out)
+        }
+        val enabled = !busy
+        btnLogin.isEnabled = enabled
+        btnRegister.isEnabled = enabled
+        btnLogout.isEnabled = enabled
+    }
+
+    private fun accountUrl(): String? {
+        val url = relayUrlOrDefault()
+        if (url.isEmpty()) {
+            showError("请填写中继地址")
+            return null
+        }
+        persistRelayUrl(url)
+        return url
+    }
+
+    private fun onLoginClicked() {
+        val username = etUsername.text.toString()
+        val password = etPassword.text.toString()
+        AccountValidation.usernameError(username)?.let { showError(it); return }
+        AccountValidation.passwordError(password)?.let { showError(it); return }
+        val url = accountUrl() ?: return
+        if (busy) return
+        setBusy(true)
+        lifecycleScope.launch {
+            val result = withContext(Dispatchers.IO) {
+                runCatching { AccountClient(url).login(username, password) }
+            }
+            setBusy(false)
+            result.onSuccess { session ->
+                val creds = AccountCredentials(session.username, session.userToken)
+                runCatching { accountStore.save(creds) }
+                account = creds
+                etPassword.setText("")
+                hideError()
+                renderAccountUi()
+                showStatus("已登录账号：${session.username}")
+                if (credentials != null) {
+                    ensureRest()
+                    refreshHosts()
+                }
+            }.onFailure { showError("登录失败：${describeAccount(it)}") }
+        }
+    }
+
+    private fun onRegisterClicked() {
+        val username = etUsername.text.toString()
+        val password = etPassword.text.toString()
+        val signupCode = etSignupCode.text.toString().trim().ifEmpty { null }
+        AccountValidation.usernameError(username)?.let { showError(it); return }
+        AccountValidation.passwordError(password)?.let { showError(it); return }
+        val url = accountUrl() ?: return
+        if (busy) return
+        setBusy(true)
+        lifecycleScope.launch {
+            val result = withContext(Dispatchers.IO) {
+                runCatching { AccountClient(url).register(username, password, signupCode) }
+            }
+            setBusy(false)
+            result.onSuccess { session ->
+                val creds = AccountCredentials(session.username, session.userToken)
+                runCatching { accountStore.save(creds) }
+                account = creds
+                etPassword.setText("")
+                hideError()
+                renderAccountUi()
+                showStatus("已注册并登录账号：${session.username}")
+                if (credentials != null) {
+                    ensureRest()
+                    refreshHosts()
+                }
+            }.onFailure { showError("注册失败：${describeAccount(it)}") }
+        }
+    }
+
+    private fun onLogoutClicked() {
+        if (busy) return
+        val current = account
+        val url = relayUrlOrDefault()
+        runCatching { accountStore.clear() }
+        account = null
+        etPassword.setText("")
+        renderAccountUi()
+        hideError()
+        showStatus(getString(R.string.controller_account_logged_out))
+        if (current != null && url.isNotEmpty()) {
+            lifecycleScope.launch {
+                withContext(Dispatchers.IO) {
+                    runCatching { AccountClient(url).logout(current.userToken) }
+                }
+            }
+        }
+    }
+
+    private fun describeAccount(t: Throwable): String {
+        if (t is ProtocolException) {
+            return when (t.code) {
+                ErrorCode.AUTH_FAILED -> "用户名或密码错误（AUTH_FAILED）"
+                ErrorCode.AUTH_REQUIRED -> "请先登录中继账号（AUTH_REQUIRED）"
+                ErrorCode.FORBIDDEN -> t.message?.takeIf { it.isNotBlank() }?.let { "注册被拒绝：$it" }
+                    ?: "邀请码无效或当前不允许注册（FORBIDDEN）"
+                ErrorCode.INVALID_REQUEST -> t.message?.takeIf { it.isNotBlank() }?.let { "请求无效：$it" }
+                    ?: "用户名或密码格式不正确（INVALID_REQUEST）"
+                ErrorCode.RATE_LIMITED -> "请求过于频繁（RATE_LIMITED），请稍后再试"
+                else -> describe(t)
+            }
+        }
+        return describe(t)
+    }
+
+    private fun clearAccountForLogin(message: String) {
+        runCatching { accountStore.clear() }
+        account = null
+        renderAccountUi()
+        showError(message)
+        showStatus(getString(R.string.controller_account_logged_out))
+    }
+
     private fun onClaimClicked() {
         val code = etCode.text.toString().trim()
         if (!Regex("\\d{6}").matches(code)) {
@@ -404,6 +595,12 @@ class ControllerActivity : AppCompatActivity() {
             showError("请填写中继地址")
             return
         }
+        val accountToken = account?.userToken
+        if (accountToken.isNullOrBlank()) {
+            renderAccountUi()
+            showError("请先登录或注册中继账号")
+            return
+        }
         persistRelayUrl(url)
         val name = controllerDisplayName()
         if (busy) return
@@ -412,7 +609,7 @@ class ControllerActivity : AppCompatActivity() {
             val result = withContext(Dispatchers.IO) {
                 runCatching {
                     val rest = ControllerRestClient(url)
-                    val claimed = rest.claim(code, name, ControllerPlatform.ANDROID)
+                    val claimed = rest.claim(code, name, ControllerPlatform.ANDROID, accountToken = accountToken)
                     controllerName = name
                     claimed
                 }
@@ -427,7 +624,13 @@ class ControllerActivity : AppCompatActivity() {
                 hideError()
                 showStatus("配对成功：${claimed.host.name}")
                 refreshHosts()
-            }.onFailure { showError("配对失败：${describe(it)}") }
+            }.onFailure {
+                if (it is ProtocolException && (it.code == ErrorCode.AUTH_REQUIRED || it.code == ErrorCode.AUTH_FAILED)) {
+                    clearAccountForLogin("账号登录已失效，请重新登录")
+                } else {
+                    showError("配对失败：${describeAccount(it)}")
+                }
+            }
         }
     }
 
@@ -738,6 +941,9 @@ class ControllerActivity : AppCompatActivity() {
         btnClaim.isEnabled = !value
         btnRefresh.isEnabled = !value
         btnForget.isEnabled = !value
+        btnLogin.isEnabled = !value
+        btnRegister.isEnabled = !value
+        btnLogout.isEnabled = !value
         renderedHostsSignature = null
         renderHosts()
     }

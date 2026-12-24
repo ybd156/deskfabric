@@ -53,6 +53,14 @@ class PairFragment : Fragment(R.layout.fragment_pair) {
     private lateinit var btnRefreshControllers: MaterialButton
     private lateinit var btnBackToHost: MaterialButton
     private lateinit var btnForget: MaterialButton
+    private lateinit var tvAccountStatus: TextView
+    private lateinit var accountForm: View
+    private lateinit var etAccountUsername: EditText
+    private lateinit var etAccountPassword: EditText
+    private lateinit var etAccountSignupCode: EditText
+    private lateinit var btnAccountLogin: MaterialButton
+    private lateinit var btnAccountRegister: MaterialButton
+    private lateinit var btnAccountLogout: MaterialButton
 
     private var fieldsInitialized = false
     private var lastControllers: List<ControllerUi>? = null
@@ -86,6 +94,14 @@ class PairFragment : Fragment(R.layout.fragment_pair) {
         btnRefreshControllers = view.findViewById(R.id.btnRefreshControllers)
         btnBackToHost = view.findViewById(R.id.btnBackToHost)
         btnForget = view.findViewById(R.id.btnForget)
+        tvAccountStatus = view.findViewById(R.id.tvAccountStatus)
+        accountForm = view.findViewById(R.id.accountForm)
+        etAccountUsername = view.findViewById(R.id.etAccountUsername)
+        etAccountPassword = view.findViewById(R.id.etAccountPassword)
+        etAccountSignupCode = view.findViewById(R.id.etAccountSignupCode)
+        btnAccountLogin = view.findViewById(R.id.btnAccountLogin)
+        btnAccountRegister = view.findViewById(R.id.btnAccountRegister)
+        btnAccountLogout = view.findViewById(R.id.btnAccountLogout)
 
         btnSave.setOnClickListener {
             pushFields()
@@ -102,6 +118,19 @@ class PairFragment : Fragment(R.layout.fragment_pair) {
         btnRefreshControllers.setOnClickListener { runtime.refreshControllers(manual = true) }
         btnBackToHost.setOnClickListener { runtime.setShowPairing(false) }
         btnForget.setOnClickListener { runtime.forgetDevice() }
+        btnAccountLogin.setOnClickListener {
+            pushFields()
+            runtime.loginAccount(etAccountUsername.text.toString(), etAccountPassword.text.toString())
+        }
+        btnAccountRegister.setOnClickListener {
+            pushFields()
+            runtime.registerAccount(
+                etAccountUsername.text.toString(),
+                etAccountPassword.text.toString(),
+                etAccountSignupCode.text.toString(),
+            )
+        }
+        btnAccountLogout.setOnClickListener { runtime.logoutAccount() }
 
         viewLifecycleOwner.lifecycleScope.launch {
             viewLifecycleOwner.repeatOnLifecycle(Lifecycle.State.STARTED) {
@@ -180,6 +209,16 @@ class PairFragment : Fragment(R.layout.fragment_pair) {
         }
 
         tvPairStatus.text = s.status
+        tvAccountStatus.text = if (s.accountLoggedIn) {
+            getString(R.string.account_status_logged_in, s.accountUsername)
+        } else {
+            getString(R.string.account_status_logged_out)
+        }
+        accountForm.visibility = if (s.accountLoggedIn) View.GONE else View.VISIBLE
+        btnAccountLogout.visibility = if (s.accountLoggedIn) View.VISIBLE else View.GONE
+        btnAccountLogin.isEnabled = !s.busy
+        btnAccountRegister.isEnabled = !s.busy
+        btnAccountLogout.isEnabled = !s.busy
         if (s.error.isNotEmpty()) {
             tvPairError.text = s.error
             tvPairError.visibility = View.VISIBLE

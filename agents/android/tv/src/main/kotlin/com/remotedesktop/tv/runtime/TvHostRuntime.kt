@@ -11,6 +11,7 @@ import com.remotedesktop.core.backend.BackendEvent
 import com.remotedesktop.core.backend.BackendManager
 import com.remotedesktop.core.backend.BackendPolicy
 import com.remotedesktop.core.backend.HostAction
+import com.remotedesktop.core.controller.EncryptedAccountCredentialStore
 import com.remotedesktop.core.host.HostAgent
 import com.remotedesktop.core.nonroot.AccessibilityBridge
 import com.remotedesktop.core.nonroot.AndroidFrameEncoder
@@ -246,7 +247,19 @@ object TvHostRuntime {
             val store = EncryptedTokenStore(ctx)
             var creds = store.load()
             if (creds == null) {
-                val reg = RelayRestClient(baseUrl = endpoint).register(deviceName, HostPlatform.ANDROID_TV, deviceVersion)
+                val account = runCatching { EncryptedAccountCredentialStore(ctx).load() }.getOrNull()
+                if (account == null) {
+                    if (gen != generation) return
+                    val msg = "请先登录中继账号后再开始托管（可在控制端模式或首页「账号登录」中登录）"
+                    publish { it.copy(phase = HostPhase.ERROR, statusLine = msg, lastError = msg) }
+                    return
+                }
+                val reg = RelayRestClient(baseUrl = endpoint).register(
+                    deviceName,
+                    HostPlatform.ANDROID_TV,
+                    deviceVersion,
+                    accountToken = account.userToken,
+                )
                 creds = DeviceCredentials(reg.deviceId, reg.deviceToken)
                 store.save(creds)
             }
@@ -364,8 +377,11 @@ object TvHostRuntime {
             startPolling(gen)
         } catch (e: ProtocolException) {
             if (gen != generation) return
-            val msg = if (e.code == ErrorCode.AUTH_FAILED) {
-                "中继拒绝了设备令牌（AUTH_FAILED）。清除本应用数据后重新打开可重新注册设备。"
+            val msg = if (e.code == ErrorCode.AUTH_REQUIRED || e.code == ErrorCode.AUTH_FAILED) {
+                appCtx?.let { ctx -> runCatching { EncryptedAccountCredentialStore(ctx).clear() } }
+                "账号登录已失效，请重新登录中继账号后再开始托管"
+            } else if (e.code == ErrorCode.FORBIDDEN) {
+                "中继拒绝了注册请求（FORBIDDEN）：${e.message ?: "权限不足"}"
             } else {
                 "协议错误 ${e.code.wire}：${e.message ?: ""}"
             }

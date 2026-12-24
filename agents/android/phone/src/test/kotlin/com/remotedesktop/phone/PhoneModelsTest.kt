@@ -176,4 +176,16 @@ class PhoneModelsTest {
         assertEquals("服务端说明", PhoneText.describeError("SOMETHING_NEW", "服务端说明"))
         assertEquals("未知错误", PhoneText.describeError(null, null))
     }
+
+    @Test
+    fun describeAccountError_mapsLoginAndRegisterErrors() {
+        assertTrue(PhoneText.describeAccountError("AUTH_FAILED", null).contains("用户名或密码错误"))
+        assertTrue(PhoneText.describeAccountError("AUTH_REQUIRED", null).contains("请先登录"))
+        assertTrue(PhoneText.describeAccountError("FORBIDDEN", "bad invite").contains("bad invite"))
+        assertEquals(
+            "请求无效：username is already taken",
+            PhoneText.describeAccountError("INVALID_REQUEST", "username is already taken"),
+        )
+        assertTrue(PhoneText.describeAccountError("RATE_LIMITED", null).contains("RATE_LIMITED"))
+    }
 }
