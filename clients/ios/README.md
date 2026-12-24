@@ -11,23 +11,26 @@ clients/ios/
   project.yml                       XcodeGen 工程描述（→ RDController.xcodeproj）
   RDController/
     RDControllerApp.swift           @main SwiftUI App
-    RootView.swift                  中继地址 / 配对码配对 / 已配对主机列表（Form）
+    RootView.swift                  根视图：未登录显示账号界面；已登录显示中继地址 / 配对码配对 / 已配对主机列表（Form）
+    AccountView.swift               中继账号登录 / 注册界面（登录/注册分段、用户名、密码、邀请码、错误提示）
+    Account.swift                   账号模型与纯逻辑：AccountSession/AccountProfile 解码、用户名/密码/token 校验
     SessionView.swift               原生会话界面：远端 JPEG 帧 + 手势(tap/drag/swipeScroll) + 按键/文字/画质
-    ControllerAppModel.swift        视图模型：凭据(Keychain)、主机列表、ControllerClient 回调、输入转发
+    ControllerAppModel.swift        视图模型：账号会话与凭据(Keychain)、登录/注册/退出、主机列表、ControllerClient 回调、输入转发
     ControllerClient.swift          控制端状态机 + WebSocket(URLSessionWebSocketTask) + 心跳/重连/限流
-    ControllerRestClient.swift      REST：claim / listPairings / unpair + RelayEndpoint(URL 规范化、/ws 推导)
+    ControllerRestClient.swift      REST：register / login / me / logout / claim / listPairings / unpair + RelayEndpoint(URL 规范化、/ws 推导)
     Wire.swift                      线协议：Envelope、MessageType、StreamSpec/StreamState、Capabilities、消息构造
     InputAction.swift               input.action 构造与校验、ControllerInput 能力门控、ControllerInputLimiter
     FrameCodec.swift                24 字节大端帧头 + JPEG 校验（golden frame 单测）
     ShellConfig.swift               从 Info.plist 读 RelayPublicURL / RelayDebugURL（Release 只认 https）
     URLPolicy.swift                 导航白名单纯逻辑（有单测；也用于 RelayEndpoint 的明文放行判定）
-    KeychainStore.swift             Keychain 读写：控制器凭据（account rd.controller.credentials）
+    KeychainStore.swift             Keychain 读写：控制器凭据（rd.controller.credentials）+ 账号会话（rd.account.token / rd.account.username）
     Info.plist                      Release：只有 https 中继，无 ATS 放行；ITSAppUsesNonExemptEncryption=false
     Info-Debug.plist                Debug：额外 RelayDebugURL + NSAllowsLocalNetworking=true（仅局域网明文）
     Assets.xcassets/                AppIcon（1024）+ AccentColor
   RDControllerTests/
     URLPolicyTests.swift            URLPolicy 单测（7 个用例）
     ControllerLogicTests.swift      协议/帧/输入/限流/端点单测（10 个用例）
+    AccountTests.swift              账号解码/校验/鉴权拒绝判定/Keychain 键名单测（不联网）
   scripts/check-static.mjs          静态检查（plist/ATS/资源/Swift 清单/无 WebKit 残留/测试清单/README）
 ```
 
@@ -52,10 +55,11 @@ open RDController.xcodeproj
 
 **使用步骤**
 
-1. 在被控端（Windows PC / Android 手机 / Android TV）的 RD Agent 里生成 6 位配对码。
-2. 在 iOS 端填写中继地址（Release 只接受 `https://`，Debug 可填局域网 `http://`）、输入配对码与控制器名称，点「配对」。
-3. 在「已配对主机」列表里点「连接」，进入会话界面：单击=点击，竖向滑动=滚轮，其余拖动=拖拽，底部按键区发送 Back/Home/Enter/Dpad 等按键，输入框发送文字，右上角菜单切换画质（流畅/均衡/高清）。
-4. 「结束」断开并返回列表；左滑主机行可「解除」配对；「忘记配对」删除本机 Keychain 凭据。
+1. 首次打开先登录 / 注册中继账号（登录/注册分段、用户名、密码，注册时可填邀请码）。账号会话 token（`rdu_...`）与用户名存入 Keychain；启动时用 `GET /api/v1/auth/me` 校验，被 401 拒绝则清除并回到账号界面。
+2. 在被控端（Windows PC / Android 手机 / Android TV）的 RD Agent 里生成 6 位配对码。
+3. 在 iOS 端填写中继地址（Release 只接受 `https://`，Debug 可填局域网 `http://`）、输入配对码与控制器名称，点「配对」。`POST /api/v1/pairing/claim` 会带 `Authorization: Bearer <账号 token>`；若返回 401 `AUTH_REQUIRED` / `AUTH_FAILED`，清除账号会话并回到账号界面。账号 token 只发给 `auth/*` 与 `pairing/claim`，不会发给 WebSocket `hello` 或控制器 token 接口。
+4. 在「已配对主机」列表里点「连接」，进入会话界面：单击=点击，竖向滑动=滚轮，其余拖动=拖拽，底部按键区发送 Back/Home/Enter/Dpad 等按键，输入框发送文字，右上角菜单切换画质（流畅/均衡/高清）。
+5. 「结束」断开并返回列表；左滑主机行可「解除」配对；「忘记配对」删除本机 Keychain 控制器凭据；「退出登录」调用 `POST /api/v1/auth/logout` 并清除账号会话与控制器凭据，回到账号界面。
 
 ## 配置项（Info.plist）
 
@@ -69,6 +73,7 @@ open RDController.xcodeproj
 ## 协议要点（与 Kotlin / Rust 端一致）
 
 - WebSocket 端点 `<relay>/ws`（`https`→`wss`，默认端口省略）；`hello`（`role: "controller"`、`proto: 1`、`controller_id`、`token`）→ `hello.ok`；5s hello 超时。
+- 中继账号（`/api/v1/auth/*`，JSON）：`register {username,password,signup_code?}` / `login {username,password}` → `{user_id,username,user_token,expires_at,proto}`；`me`（Bearer `rdu_...`）→ `{user_id,username,proto}`；`logout`（Bearer）→ `{ok:true}`。错误体 `{"error":{"code","message","retryable"}}`，客户端直接展示 `message`。
 - `session.request {host_device_id, stream:{preset}}` → `session.opened`（携带 `capabilities`、`stream`）或 `error`；`session.closed` 回到 `READY`。
 - 二进制帧：24 字节大端头（`magic "RD"`、version 1、flags bit0=keyframe、seq u32、capture_ts_ms u64、width u16、height u16、jpeg_bytes u32）+ JPEG；最大 524288 字节，首尾 `FFD8`/`FFD9`。
 - 输入：`pointer.click` / `pointer.drag` / `pointer.scroll` / `key` / `text`，按 `capabilities.input` 门控，60/s burst 120 限流。

@@ -1,12 +1,27 @@
 import SwiftUI
 
-/// 根视图：中继地址、配对码配对、已配对主机列表，进入原生会话界面。
+/// 根视图：未登录中继账号时显示账号界面；登录后进入中继地址、配对码配对、已配对主机列表与会话界面。
 struct RootView: View {
     @StateObject private var model = ControllerAppModel()
 
     var body: some View {
+        Group {
+            if model.accountToken == nil {
+                AccountView(model: model)
+            } else {
+                pairingView
+            }
+        }
+        .preferredColorScheme(.dark)
+        .fullScreenCover(isPresented: $model.showSession) {
+            SessionView(model: model)
+        }
+    }
+
+    private var pairingView: some View {
         NavigationStack {
             Form {
+                accountSection
                 pairSection
                 if model.credentials != nil {
                     hostsSection
@@ -33,9 +48,25 @@ struct RootView: View {
                 }
             }
         }
-        .preferredColorScheme(.dark)
-        .fullScreenCover(isPresented: $model.showSession) {
-            SessionView(model: model)
+    }
+
+    /// 已登录的中继账号 + 退出登录（调用 /auth/logout 并清除账号会话与控制器凭据）。
+    private var accountSection: some View {
+        Section {
+            HStack {
+                Text("当前账号")
+                Spacer()
+                Text(model.accountUsername)
+                    .foregroundStyle(.secondary)
+            }
+            Button("退出登录", role: .destructive) {
+                model.logout()
+            }
+            .disabled(model.busy || model.accountBusy)
+        } header: {
+            Text("中继账号")
+        } footer: {
+            Text("退出登录会注销中继账号会话，并删除本机的控制器凭据。")
         }
     }
 

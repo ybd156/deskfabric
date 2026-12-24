@@ -143,14 +143,22 @@ check('Swift source inventory: native controller (App, RootView, SessionView, Co
   const expectations = [
     ['RDControllerApp.swift', /@main\s+struct RDControllerApp\s*:\s*App/],
     ['RootView.swift', /struct RootView\s*:\s*View/],
+    ['AccountView.swift', /struct AccountView\s*:\s*View/],
+    ['Account.swift', /enum AccountRules/],
+    ['Account.swift', /struct AccountSession/],
     ['SessionView.swift', /struct SessionView\s*:\s*View/],
     ['SessionView.swift', /DragGesture/],
     ['ControllerAppModel.swift', /final class ControllerAppModel\s*:\s*ObservableObject/],
     ['ControllerAppModel.swift', /KeychainControllerCredentialStore/],
+    ['ControllerAppModel.swift', /KeychainAccountSessionStore/],
     ['ControllerClient.swift', /final class ControllerClient/],
     ['ControllerClient.swift', /URLSessionWebSocketDelegate/],
     ['ControllerRestClient.swift', /enum RelayEndpoint/],
     ['ControllerRestClient.swift', /func claim\(/],
+    ['ControllerRestClient.swift', /func register\(username:/],
+    ['ControllerRestClient.swift', /func login\(username:/],
+    ['ControllerRestClient.swift', /func me\(accountToken:/],
+    ['ControllerRestClient.swift', /func logout\(accountToken:/],
     ['Wire.swift', /enum MessageType/],
     ['Wire.swift', /struct Envelope/],
     ['InputAction.swift', /enum ControllerInput/],
@@ -159,6 +167,7 @@ check('Swift source inventory: native controller (App, RootView, SessionView, Co
     ['FrameCodec.swift', /goldenFrameHex/],
     ['KeychainStore.swift', /SecItemCopyMatching/],
     ['KeychainStore.swift', /SecItemAdd/],
+    ['KeychainStore.swift', /rd\.account\.token/],
     ['URLPolicy.swift', /enum URLPolicy/],
   ];
   for (const [file, re] of expectations) {
@@ -189,16 +198,20 @@ check('WKWebView shell is fully removed (no WebKit / WKScriptMessageHandler refe
   return `${swiftFiles.length} files clean`;
 });
 
-check('unit tests: URLPolicyTests.swift and ControllerLogicTests.swift cover protocol + input logic', () => {
+check('unit tests: URLPolicyTests.swift, ControllerLogicTests.swift and AccountTests.swift cover protocol + input + account logic', () => {
   const policy = readFileSync(join(testsDir, 'URLPolicyTests.swift'), 'utf8');
   for (const needle of ['testSameOriginHTTPSStaysInWebView', 'testOtherHTTPSHostOpensExternally', 'testCleartextHTTPOnlyForSameRelayHostWhenLocalAllowed', 'testForbiddenAndExternalSchemes', 'testResponsePolicyRejectsNonHTTPS', 'testPrivateHostClassification', 'testDebugBuildAllowsLocalHTTPOnly']) {
     assert.ok(policy.includes(needle), `URLPolicyTests missing ${needle}`);
   }
   const logic = readFileSync(join(testsDir, 'ControllerLogicTests.swift'), 'utf8');
-  for (const needle of ['testGoldenFrameDecodeAndReencode', 'testFrameCodecRejectsMalformedFrames', 'testStreamSpecApplyConfigure', 'testEnvelopeParseAndRoundTrip', 'testControllerMessages', 'testCredentialsValidation', 'testInputActionBuilders', 'testInputLimiter', 'testRelayEndpointNormalize', 'testRelayEndpointWSURL']) {
-    assert.ok(logic.includes(needle), `ControllerLogicTests missing ${needle}`);
-  }
-  return '7 URLPolicy + 10 ControllerLogic test methods';
+    for (const needle of ['testGoldenFrameDecodeAndReencode', 'testFrameCodecRejectsMalformedFrames', 'testStreamSpecApplyConfigure', 'testEnvelopeParseAndRoundTrip', 'testControllerMessages', 'testCredentialsValidation', 'testInputActionBuilders', 'testInputLimiter', 'testRelayEndpointNormalize', 'testRelayEndpointWSURL']) {
+        assert.ok(logic.includes(needle), `ControllerLogicTests missing ${needle}`);
+    }
+    const account = readFileSync(join(testsDir, 'AccountTests.swift'), 'utf8');
+    for (const needle of ['testAccountSessionFrom', 'testAccountProfileFrom', 'testNormalizeUsernameMirrorsServerRules', 'testPasswordValidation', 'testAccountTokenValidation', 'testIsAccountAuthRejection', 'testInMemoryAccountStore', 'testKeychainAccountKeysAreDistinctFromControllerKeys']) {
+        assert.ok(account.includes(needle), `AccountTests missing ${needle}`);
+    }
+    return '7 URLPolicy + 10 ControllerLogic + 12 Account test methods';
 });
 
 check('README.md documents the native controller, build steps and limits', () => {
@@ -206,7 +219,7 @@ check('README.md documents the native controller, build steps and limits', () =>
   for (const needle of ['xcodegen', 'RelayPublicURL', 'NSAllowsLocalNetworking', 'Keychain', 'ControllerClient', 'SessionView']) {
     assert.ok(readme.includes(needle), `README missing "${needle}"`);
   }
-  for (const rel of ['project.yml', 'RDController/RDControllerApp.swift', 'RDController/RootView.swift', 'RDController/SessionView.swift', 'RDController/ControllerAppModel.swift', 'RDController/ControllerClient.swift', 'RDController/ControllerRestClient.swift', 'RDController/Wire.swift', 'RDController/InputAction.swift', 'RDController/FrameCodec.swift', 'RDController/ShellConfig.swift', 'RDController/URLPolicy.swift', 'RDController/KeychainStore.swift', 'RDController/Info.plist', 'RDController/Info-Debug.plist', 'RDControllerTests/URLPolicyTests.swift', 'RDControllerTests/ControllerLogicTests.swift']) {
+    for (const rel of ['project.yml', 'RDController/RDControllerApp.swift', 'RDController/RootView.swift', 'RDController/AccountView.swift', 'RDController/Account.swift', 'RDController/SessionView.swift', 'RDController/ControllerAppModel.swift', 'RDController/ControllerClient.swift', 'RDController/ControllerRestClient.swift', 'RDController/Wire.swift', 'RDController/InputAction.swift', 'RDController/FrameCodec.swift', 'RDController/ShellConfig.swift', 'RDController/URLPolicy.swift', 'RDController/KeychainStore.swift', 'RDController/Info.plist', 'RDController/Info-Debug.plist', 'RDControllerTests/URLPolicyTests.swift', 'RDControllerTests/ControllerLogicTests.swift', 'RDControllerTests/AccountTests.swift']) {
     assert.ok(statSync(join(iosDir, rel)).isFile(), `${rel} missing`);
   }
   return 'ok';

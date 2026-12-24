@@ -34,6 +34,18 @@ enum ControllerApiError: Error, Equatable {
         }
     }
 
+    /// 中继账号会话被拒绝（`claim` / `auth/me` 返回 401 AUTH_REQUIRED / AUTH_FAILED）：
+    /// 需要清除本机账号 token 并回到账号登录界面。403 FORBIDDEN（如邀请码错误、
+    /// 注册关闭）不代表账号会话失效，不在此列。
+    var isAccountAuthRejection: Bool {
+        switch self {
+        case .http(let status, let code, _):
+            return status == 401 && (code == "AUTH_REQUIRED" || code == "AUTH_FAILED")
+        default:
+            return false
+        }
+    }
+
     static func fromStatus(_ status: Int, code: String?, message: String?) -> ControllerApiError {
         let fallback: String
         switch status {
@@ -103,9 +115,13 @@ enum RelayEndpoint {
     }
 }
 
-/// Thin async REST client for pairing + controller pairings.
+/// Thin async REST client for relay accounts, pairing + controller pairings.
 ///
 /// Endpoints (PROTOCOL §4):
+/// - `POST /api/v1/auth/register` → `{user_id, username, user_token, expires_at, proto}`
+/// - `POST /api/v1/auth/login` → same shape
+/// - `GET  /api/v1/auth/me` (Bearer account token `rdu_...`) → `{user_id, username, proto}`
+/// - `POST /api/v1/auth/logout` (Bearer account token) → `{ok:true}`
 /// - `POST /api/v1/pairing/claim` → `{controller_id, controller_token, host{device_id,name,platform}, proto}`
 /// - `GET  /api/v1/controller/pairings` (Bearer controller token) → `{hosts:[{device_id,name,platform,paired_at,online}]}`
 /// - `DELETE /api/v1/controller/pairings/{device_id}` → 204
@@ -118,7 +134,9 @@ final class ControllerRestClient {
         self.session = session
     }
 
-    func claim(code rawCode: String, name: String, platform: String = "ios") async throws -> ClaimResult {
+    /// Claim a pairing code. The relay account session token is sent only here
+    /// (`Authorization: Bearer rdu_...`), never to WebSocket hello or controller-token endpoints.
+    func claim(code rawCode: String, name: String, accountToken: String, platform: String = "ios") async throws -> ClaimResult {
         let code = rawCode.trimmingCharacters(in: .whitespacesAndNewlines)
         guard Wire.matches(Wire.pairCodePattern, code) else {
             throw ControllerApiError.invalidInput("请输入 6 位数字配对码")
@@ -128,6 +146,9 @@ final class ControllerRestClient {
         guard Wire.matches(Wire.platformPattern, platform) else {
             throw ControllerApiError.invalidInput("platform 非法: \(platform)")
         }
+        guard AccountRules.isValidToken(accountToken) else {
+            throw ControllerApiError.http(status: 401, code: "AUTH_REQUIRED", message: "请先登录中继账号")
+        }
         guard let url = endpoint("api/v1/pairing/claim") else {
             throw ControllerApiError.invalidInput("中继地址无效")
         }
@@ -135,7 +156,7 @@ final class ControllerRestClient {
             "code": code,
             "controller": ["name": finalName, "platform": platform],
         ]
-        let data = try await request(method: "POST", url: url, body: body, token: nil)
+        let data = try await request(method: "POST", url: url, body: body, token: accountToken)
         guard let obj = Wire.parseObject(data),
               let controllerId = obj.str("controller_id"),
               let token = obj.str("controller_token"),
@@ -203,6 +224,80 @@ final class ControllerRestClient {
             if case .http(let status, _, _) = err, status == 404 { return false }
             throw err
         }
+    }
+
+    // MARK: - Relay accounts
+
+    /// `POST /api/v1/auth/register` → account session (201).
+    func register(username: String, password: String, signupCode: String = "") async throws -> AccountSession {
+        guard let normalized = AccountRules.normalizeUsername(username) else {
+            throw ControllerApiError.invalidInput("用户名须为 3-32 位小写字母、数字、_、.、-，且以字母或数字开头")
+        }
+        guard AccountRules.isValidPassword(password) else {
+            throw ControllerApiError.invalidInput("密码须为 8-128 个字符，且不含控制字符")
+        }
+        guard let url = endpoint("api/v1/auth/register") else {
+            throw ControllerApiError.invalidInput("中继地址无效")
+        }
+        var body: JSONDict = ["username": normalized, "password": password]
+        let code = signupCode.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !code.isEmpty { body["signup_code"] = code }
+        let data = try await request(method: "POST", url: url, body: body, token: nil)
+        return try parseAccountSession(data)
+    }
+
+    /// `POST /api/v1/auth/login` → account session (200).
+    func login(username: String, password: String) async throws -> AccountSession {
+        let trimmed = username.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else {
+            throw ControllerApiError.invalidInput("请输入用户名")
+        }
+        guard !password.isEmpty else {
+            throw ControllerApiError.invalidInput("请输入密码")
+        }
+        guard let url = endpoint("api/v1/auth/login") else {
+            throw ControllerApiError.invalidInput("中继地址无效")
+        }
+        let body: JSONDict = ["username": trimmed, "password": password]
+        let data = try await request(method: "POST", url: url, body: body, token: nil)
+        return try parseAccountSession(data)
+    }
+
+    /// `GET /api/v1/auth/me` (Bearer account token) → account profile.
+    func me(accountToken: String) async throws -> AccountProfile {
+        guard AccountRules.isValidToken(accountToken) else {
+            throw ControllerApiError.http(status: 401, code: "AUTH_REQUIRED", message: "请先登录中继账号")
+        }
+        guard let url = endpoint("api/v1/auth/me") else {
+            throw ControllerApiError.invalidInput("中继地址无效")
+        }
+        let data = try await request(method: "GET", url: url, body: nil, token: accountToken)
+        guard let obj = Wire.parseObject(data), let profile = AccountProfile.from(obj) else {
+            throw ControllerApiError.invalidResponse("账号信息格式错误")
+        }
+        guard profile.proto == Wire.proto else {
+            throw ControllerApiError.http(status: 426, code: "UNSUPPORTED_VERSION", message: "中继协议版本不兼容 (proto=\(profile.proto))")
+        }
+        return profile
+    }
+
+    /// `POST /api/v1/auth/logout` (Bearer account token) → `{ok:true}`.
+    func logout(accountToken: String) async throws {
+        guard AccountRules.isValidToken(accountToken) else { return }
+        guard let url = endpoint("api/v1/auth/logout") else {
+            throw ControllerApiError.invalidInput("中继地址无效")
+        }
+        _ = try await request(method: "POST", url: url, body: nil, token: accountToken)
+    }
+
+    private func parseAccountSession(_ data: Data) throws -> AccountSession {
+        guard let obj = Wire.parseObject(data), let session = AccountSession.from(obj) else {
+            throw ControllerApiError.invalidResponse("登录响应格式错误")
+        }
+        guard session.proto == Wire.proto else {
+            throw ControllerApiError.http(status: 426, code: "UNSUPPORTED_VERSION", message: "中继协议版本不兼容 (proto=\(session.proto))")
+        }
+        return session
     }
 
     private func endpoint(_ path: String) -> URL? {

@@ -1,10 +1,18 @@
 import SwiftUI
 import UIKit
 
-/// 原生 iOS 控制端视图模型：保管配对凭据（Keychain）、主机列表、活动会话 ControllerClient 与最新帧。
+/// 原生 iOS 控制端视图模型：保管中继账号会话与配对凭据（Keychain）、主机列表、活动会话 ControllerClient 与最新帧。
 @MainActor
 final class ControllerAppModel: ObservableObject {
     @Published var relayURLText: String
+    @Published var accountMode: AccountMode = .login
+    @Published var accountUsername: String = ""
+    @Published var accountToken: String?
+    @Published var accountUsernameInput: String = ""
+    @Published var accountPassword: String = ""
+    @Published var accountSignupCode: String = ""
+    @Published var accountBusy: Bool = false
+    @Published var accountErrorText: String?
     @Published var pairCode: String = ""
     @Published var controllerName: String
     @Published var credentials: ControllerCredentials?
@@ -17,6 +25,7 @@ final class ControllerAppModel: ObservableObject {
     @Published var showSession: Bool = false
 
     private let store = KeychainControllerCredentialStore()
+    private let accountStore: AccountSessionStoring = KeychainAccountSessionStore()
     private var client: ControllerClient?
 
     private static let relayKey = "rd.controller.relay"
@@ -31,7 +40,15 @@ final class ControllerAppModel: ObservableObject {
         relayURLText = saved.isEmpty ? fallback : saved
         controllerName = defaults.string(forKey: Self.nameKey) ?? "iOS"
         credentials = store.load()
-        if credentials != nil {
+        let storedAccount = accountStore.load()
+        accountToken = storedAccount?.token
+        accountUsername = storedAccount?.username ?? ""
+        if storedAccount != nil {
+            if credentials != nil {
+                statusText = "已配对，正在加载主机…"
+            }
+            Task { await validateAccount() }
+        } else if credentials != nil {
             statusText = "已配对，正在加载主机…"
             Task { await refreshHosts() }
         }
@@ -45,6 +62,10 @@ final class ControllerAppModel: ObservableObject {
 
     func pair() {
         guard !busy else { return }
+        guard let accountToken = accountToken else {
+            accountErrorText = "请先登录中继账号"
+            return
+        }
         guard let url = relayURL else {
             errorText = "中继地址无效：请输入 https:// 地址（Debug 构建可填局域网 http://）"
             return
@@ -65,7 +86,7 @@ final class ControllerAppModel: ObservableObject {
         Task {
             do {
                 let rest = ControllerRestClient(baseURL: url)
-                let result = try await rest.claim(code: code, name: name, platform: "ios")
+                let result = try await rest.claim(code: code, name: name, accountToken: accountToken, platform: "ios")
                 UserDefaults.standard.set(url.absoluteString, forKey: Self.relayKey)
                 UserDefaults.standard.set(name, forKey: Self.nameKey)
                 credentials = result.credentials
@@ -76,10 +97,150 @@ final class ControllerAppModel: ObservableObject {
                 await refreshHosts()
             } catch {
                 busy = false
+                if let api = error as? ControllerApiError, api.isAccountAuthRejection {
+                    // 账号会话被中继拒绝：清除账号 token 并回到账号界面。
+                    clearAccountSession(message: Self.describe(api))
+                    return
+                }
                 statusText = "配对失败"
                 errorText = Self.describe(error)
             }
         }
+    }
+
+    // MARK: - Relay account
+
+    /// 启动时用 `/api/v1/auth/me` 校验本机保存的账号会话；被拒绝（401）则清除并回到账号界面。
+    func validateAccount() async {
+        guard let token = accountToken, let url = relayURL else { return }
+        let rest = ControllerRestClient(baseURL: url)
+        do {
+            let profile = try await rest.me(accountToken: token)
+            guard accountToken == token else { return }
+            if profile.username != accountUsername {
+                accountUsername = profile.username
+                _ = accountStore.save(token: token, username: profile.username)
+            }
+            if credentials != nil {
+                statusText = "已配对，正在加载主机…"
+                await refreshHosts()
+            }
+        } catch let api as ControllerApiError {
+            guard accountToken == token else { return }
+            if api.isAccountAuthRejection {
+                clearAccountSession(message: Self.describe(api))
+            } else {
+                errorText = Self.describe(api)
+            }
+        } catch {
+            guard accountToken == token else { return }
+            errorText = error.localizedDescription
+        }
+    }
+
+    /// 登录 / 注册中继账号：成功后保存 token + 用户名并进入配对流程。
+    func submitAccount() {
+        guard !accountBusy else { return }
+        guard let url = relayURL else {
+            accountErrorText = "中继地址无效：请输入 https:// 地址（Debug 构建可填局域网 http://）"
+            return
+        }
+        let mode = accountMode
+        let usernameInput = accountUsernameInput.trimmingCharacters(in: .whitespacesAndNewlines)
+        let password = accountPassword
+        let signupCode = accountSignupCode.trimmingCharacters(in: .whitespacesAndNewlines)
+        switch mode {
+        case .login:
+            guard !usernameInput.isEmpty else {
+                accountErrorText = "请输入用户名"
+                return
+            }
+            guard !password.isEmpty else {
+                accountErrorText = "请输入密码"
+                return
+            }
+        case .register:
+            guard AccountRules.normalizeUsername(usernameInput) != nil else {
+                accountErrorText = "用户名须为 3-32 位小写字母、数字、_、.、-，且以字母或数字开头"
+                return
+            }
+            guard AccountRules.isValidPassword(password) else {
+                accountErrorText = "密码须为 8-128 个字符，且不含控制字符"
+                return
+            }
+        }
+        accountBusy = true
+        accountErrorText = nil
+        Task {
+            do {
+                let rest = ControllerRestClient(baseURL: url)
+                let session: AccountSession
+                switch mode {
+                case .login:
+                    session = try await rest.login(username: usernameInput, password: password)
+                case .register:
+                    session = try await rest.register(username: usernameInput, password: password, signupCode: signupCode)
+                }
+                applyAccountSession(session, relayURL: url)
+            } catch {
+                accountBusy = false
+                accountErrorText = Self.describe(error)
+            }
+        }
+    }
+
+    private func applyAccountSession(_ session: AccountSession, relayURL: URL) {
+        UserDefaults.standard.set(relayURL.absoluteString, forKey: Self.relayKey)
+        let saved = accountStore.save(token: session.userToken, username: session.username)
+        accountToken = session.userToken
+        accountUsername = session.username
+        accountUsernameInput = ""
+        accountPassword = ""
+        accountSignupCode = ""
+        accountErrorText = nil
+        accountBusy = false
+        errorText = saved ? nil : "账号已登录（凭据仅保存在内存）"
+        if credentials != nil {
+            statusText = "已配对，正在加载主机…"
+            Task { await refreshHosts() }
+        } else {
+            statusText = "已登录：\(session.username)，请配对主机"
+        }
+    }
+
+    /// 退出登录：清除本机账号会话 + 控制器凭据并回到账号界面，再尽力调用 `/auth/logout` 吊销服务端会话。
+    func logout() {
+        guard !accountBusy else { return }
+        let token = accountToken
+        let url = relayURL
+        clearAccountSession()
+        guard let token = token, let url = url else { return }
+        Task {
+            let rest = ControllerRestClient(baseURL: url)
+            _ = try? await rest.logout(accountToken: token)
+        }
+    }
+
+    private func clearAccountSession(message: String? = nil) {
+        client?.disconnect()
+        client = nil
+        showSession = false
+        frameImage = nil
+        snapshot = ControllerSnapshot()
+        store.clear()
+        credentials = nil
+        hosts = []
+        accountStore.clear()
+        accountToken = nil
+        accountUsername = ""
+        accountUsernameInput = ""
+        accountPassword = ""
+        accountSignupCode = ""
+        accountErrorText = message
+        busy = false
+        accountBusy = false
+        statusText = "未配对"
+        errorText = nil
     }
 
     func refreshHosts() async {

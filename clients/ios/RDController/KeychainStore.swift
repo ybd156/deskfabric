@@ -1,10 +1,11 @@
 import Foundation
 import Security
 
-/// 极简 Keychain 封装：存控制器 token 与控制器凭据 JSON。
+/// 极简 Keychain 封装：存控制器 token、控制器凭据 JSON 与中继账号会话（token + 用户名）。
 ///
 /// 目的：iOS ITP 会在 7 天不活跃后清理脚本可写存储，凭据一旦被清就需要重新配对；
-/// 原生控制器把 `{controller_id, controller_token}` 以 JSON 存进 `rd.controller.credentials`。
+/// 原生控制器把 `{controller_id, controller_token}` 以 JSON 存进 `rd.controller.credentials`；
+/// 中继账号会话分别存进 `rd.account.token` 与 `rd.account.username`（与控制器凭据分键）。
 enum KeychainStore {
     private static let service = "com.example.rdcontroller.token"
 
@@ -93,5 +94,73 @@ final class KeychainControllerCredentialStore: ControllerCredentialStoring {
 
     func clear() {
         KeychainStore.delete(account: Self.account)
+    }
+}
+
+/// 本机保存的中继账号会话（Keychain：`rd.account.token` + `rd.account.username`）。
+struct StoredAccountSession: Equatable {
+    let token: String
+    let username: String
+
+    var isValid: Bool {
+        AccountRules.isValidToken(token) && !username.isEmpty
+    }
+}
+
+/// Persistence boundary for the relay account session (injectable in tests).
+protocol AccountSessionStoring {
+    func load() -> StoredAccountSession?
+    func save(token: String, username: String) -> Bool
+    func clear()
+}
+
+/// In-memory store for unit tests / previews.
+final class InMemoryAccountSessionStore: AccountSessionStoring {
+    private var value: StoredAccountSession?
+
+    init(_ initial: StoredAccountSession? = nil) { value = initial }
+
+    func load() -> StoredAccountSession? { value }
+
+    func save(token: String, username: String) -> Bool {
+        let session = StoredAccountSession(token: token, username: username)
+        guard session.isValid else { return false }
+        value = session
+        return true
+    }
+
+    func clear() { value = nil }
+}
+
+/// Keychain-backed account session store; token and username use keys distinct from the
+/// controller token (`rd.controller.token`) and controller credentials (`rd.controller.credentials`).
+final class KeychainAccountSessionStore: AccountSessionStoring {
+    static let tokenAccount = "rd.account.token"
+    static let usernameAccount = "rd.account.username"
+
+    func load() -> StoredAccountSession? {
+        guard let token = KeychainStore.read(account: Self.tokenAccount),
+              let username = KeychainStore.read(account: Self.usernameAccount)
+        else { return nil }
+        let session = StoredAccountSession(token: token, username: username)
+        return session.isValid ? session : nil
+    }
+
+    func save(token: String, username: String) -> Bool {
+        let session = StoredAccountSession(token: token, username: username)
+        guard session.isValid else { return false }
+        let savedToken = KeychainStore.write(token, account: Self.tokenAccount)
+        let savedUsername = KeychainStore.write(username, account: Self.usernameAccount)
+        if !(savedToken && savedUsername) {
+            // 避免只写入一半（有 token 无用户名或反之）。
+            KeychainStore.delete(account: Self.tokenAccount)
+            return false
+        }
+        return true
+    }
+
+    func clear() {
+        KeychainStore.delete(account: Self.tokenAccount)
+        KeychainStore.delete(account: Self.usernameAccount)
     }
 }
