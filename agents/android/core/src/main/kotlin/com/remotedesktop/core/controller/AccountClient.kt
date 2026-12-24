@@ -66,7 +66,7 @@ object AccountValidation {
 }
 
 /**
- * Blocking REST client for relay accounts (`/api/v1/auth/*`):
+ * Blocking REST client for relay accounts (`/api/v1/auth/register|login|me|logout`):
  *  - `POST /api/v1/auth/register` → create an account and return a session (`rdu_...`)
  *  - `POST /api/v1/auth/login`    → log in and return a session
  *  - `GET  /api/v1/auth/me`       → validate a session token
