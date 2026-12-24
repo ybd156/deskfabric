@@ -416,7 +416,8 @@ final class ControllerLogicTests: XCTestCase {
             pairedAt: nil, online: false, source: HostSource.account
         )
         let sorted = HostInfo.sort([offline, paired, account])
-        XCTAssertEqual(sorted.map { $0.deviceId }, ["dev-a", "dev-b", "dev-c"])
+        // Online first, then case-insensitive name: "Home Mac" (dev-b) < "Office PC" (dev-a); offline last.
+        XCTAssertEqual(sorted.map { $0.deviceId }, ["dev-b", "dev-a", "dev-c"])
     }
 
     func testControllerAuthRejectionClassification() {
