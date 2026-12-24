@@ -121,6 +121,13 @@ pub fn judge_frame_size(
     if jpeg_len <= soft {
         return BudgetVerdict::Accept;
     }
+    // Re-encoding costs a second JPEG pass (≈15–25 ms at 960×600) on every
+    // frame, which can halve the achievable fps. Only pay that when the frame
+    // is more than 2× the soft budget (e.g. >75 KB @ 12 Mbps/60 fps); moderate
+    // overshoot is absorbed by pacing the next capture instead.
+    if jpeg_len <= soft.saturating_mul(2) {
+        return BudgetVerdict::AcceptPaced;
+    }
     // Lower quality in proportion to the overshoot, floored at 40 and at
     // least one step below the current quality.
     let scaled = (quality as f64 * soft as f64 / jpeg_len as f64).floor();
@@ -382,9 +389,13 @@ impl StreamController {
         self.prune(now);
 
         // Condition A: measured rate below 0.6 × target after a short warm-up.
-        // With fewer than 2 frames in the 3 s window actual_fps is 0.0, which
-        // is itself a valid "stalled" signal once the epoch is old enough.
+        // An empty `sent` window means the screen is static (`note_idle`) or
+        // no frame has been produced yet — that is NOT a slow encoder and must
+        // never step the stream down. (Before this guard, a static screen or
+        // the first sparse frames after it drove the preset all the way to
+        // 4–8 fps, the "帧率低/延时高" regression users saw on an idle desktop.)
         let low_fps = age >= Duration::from_millis(800)
+            && self.sent.len() >= 2
             && self.actual_fps < 0.6 * self.spec.fps as f64;
 
         // Condition B: average cost of the last 10 frames over 1.5 × period.
@@ -401,7 +412,19 @@ impl StreamController {
 
         let next = match self.spec.preset {
             "high" => Preset::Balanced.spec(),
-            "balanced" => Preset::Low.spec(),
+            // Stepping `balanced` to `low` would cut the bitrate budget from
+            // 12 Mbps to 4 Mbps, which on a moving desktop (software JPEG
+            // ~35–60 KB/frame) yields *fewer* frames than staying at 960x600.
+            // Instead keep the 12 Mbps budget and reduce the pixel load:
+            // 960x600 q60 → 720x450 q50. This raises fps (fewer pixels to
+            // scale/encode) without starving the frame rate on 4 Mbps.
+            // `low` remains available only when the user explicitly selects it.
+            "balanced" => StreamSpec {
+                preset: "custom",
+                long_edge: 720,
+                quality: 50,
+                ..Preset::Balanced.spec()
+            },
             _ => {
                 // `low` (or a custom spec): halve above 16, then keep the
                 // historical 8 → 6 → 4 ladder.
@@ -621,18 +644,27 @@ mod tests {
         // 12000 kbps @60 → 25000 B budget, 37500 B soft limit
         assert_eq!(judge_frame_size(12000, 60, 60, 20_000), BudgetVerdict::Accept);
         assert_eq!(judge_frame_size(12000, 60, 60, 37_500), BudgetVerdict::Accept);
-        // one byte over the soft limit: proportional quality = floor(60 × 37500 / 37501) = 59
-        assert_eq!(judge_frame_size(12000, 60, 60, 37_501), BudgetVerdict::Reencode { quality: 59 });
+        // up to 2× soft (75 KB) is accepted and paced, not re-encoded: the
+        // second JPEG pass costs more fps than the byte saving is worth.
+        assert_eq!(judge_frame_size(12000, 60, 60, 37_501), BudgetVerdict::AcceptPaced);
+        assert_eq!(judge_frame_size(12000, 60, 60, 75_000), BudgetVerdict::AcceptPaced);
+        // above 2× soft: proportional quality = floor(60 × 37500 / 75001) = 29 → floor 40
+        assert_eq!(
+            judge_frame_size(12000, 60, 60, 75_001),
+            BudgetVerdict::Reencode { quality: 40 }
+        );
         // unlimited never complains
         assert_eq!(judge_frame_size(0, 60, 60, 5_000_000), BudgetVerdict::Accept);
     }
 
     #[test]
     fn budget_verdict_reencodes_then_paces_never_drops() {
-        // 60 KB frame, soft 37.5 KB, quality 70 → floor(70 * 37500 / 60000) = 43
+        // 60 KB is <= 2× soft (75 KB): paced, never re-encoded.
+        assert_eq!(judge_frame_size(12000, 60, 70, 60_000), BudgetVerdict::AcceptPaced);
+        // 100 KB with quality 70 → floor(70 * 37500 / 100000) = 26 → floor 40
         assert_eq!(
-            judge_frame_size(12000, 60, 70, 60_000),
-            BudgetVerdict::Reencode { quality: 43 }
+            judge_frame_size(12000, 60, 70, 100_000),
+            BudgetVerdict::Reencode { quality: 40 }
         );
         // proportional drop never goes below 40
         assert_eq!(
@@ -640,12 +672,9 @@ mod tests {
             BudgetVerdict::Reencode { quality: 40 }
         );
         // already at the floor → send, and pace the next frame (0 fps bug fixed)
-        assert_eq!(judge_frame_size(12000, 60, 40, 60_000), BudgetVerdict::AcceptPaced);
-        // a frame still over the soft limit at quality 43 re-encodes down to the floor
-        assert_eq!(
-            judge_frame_size(12000, 60, 43, 45_000),
-            BudgetVerdict::Reencode { quality: 40 }
-        );
+        assert_eq!(judge_frame_size(12000, 60, 40, 100_000), BudgetVerdict::AcceptPaced);
+        // a frame still over the soft limit but under 2× soft is paced only
+        assert_eq!(judge_frame_size(12000, 60, 43, 45_000), BudgetVerdict::AcceptPaced);
         // a frame within budget after the re-encode is accepted normally
         assert_eq!(judge_frame_size(12000, 60, 43, 30_000), BudgetVerdict::Accept);
     }
@@ -665,7 +694,7 @@ mod tests {
     }
 
     #[test]
-    fn stepdown_high_to_balanced_to_low_then_fps_floor() {
+    fn stepdown_high_to_balanced_then_reduces_pixels_not_bitrate() {
         let mut c = StreamController::new(Preset::High.spec());
         let t0 = Instant::now();
         let mut t = t0;
@@ -678,17 +707,29 @@ mod tests {
         assert_eq!(s.preset, "balanced");
         assert_eq!(c.state_payload()["adaptive"], "stepdown");
 
-        // needs new epoch with slow frames → balanced→low
+        // Slow frames at balanced keep 12 Mbps and target resolution load
+        // instead of cascading to low (4 Mbps → fewer fps on motion).
         for _ in 0..4 {
             t += Duration::from_millis(1200);
             c.on_frame_sent(c.frame_seq() + 1, Duration::from_millis(10), 12_000, t);
         }
-        let s = c.maybe_step_down(t).expect("should step balanced→low");
-        assert_eq!(s.preset, "low");
+        let s = c.maybe_step_down(t).expect("balanced → reduced pixel load");
+        assert_eq!(s.preset, "custom");
+        assert_eq!((s.long_edge, s.quality, s.fps, s.max_bitrate_kbps), (720, 50, 60, 12_000));
+        // The next epoch halves fps only after the pixel load is already low.
+        for _ in 0..4 {
+            t += Duration::from_millis(1200);
+            c.on_frame_sent(c.frame_seq() + 1, Duration::from_millis(10), 12_000, t);
+        }
+        let s = c.maybe_step_down(t).expect("custom → 30 fps");
         assert_eq!(s.fps, 30);
-        assert_eq!(s.max_bitrate_kbps, 4000);
+    }
 
-        // low → fps 15, 8, 6, 4, then nothing
+    #[test]
+    fn explicit_low_preset_still_walks_its_fps_ladder() {
+        let mut c = StreamController::new(Preset::Low.spec());
+        let t0 = Instant::now();
+        let mut t = t0;
         let mut fps_seq = vec![];
         loop {
             for _ in 0..4 {
@@ -707,7 +748,7 @@ mod tests {
 
     #[test]
     fn stepdown_on_slow_cost_even_when_fps_is_fine() {
-        let mut c = StreamController::new(balanced());
+        let mut c = StreamController::new(Preset::High.spec());
         let t0 = Instant::now();
         let mut t = t0;
         // 60 fps worth of timestamps for >1 s (epoch cooldown), each frame
@@ -719,7 +760,7 @@ mod tests {
         assert!(c.actual_fps() >= 0.6 * 60.0, "fps={}", c.actual_fps());
         let s = c.maybe_step_down(t);
         assert!(s.is_some(), "slow cost must trigger stepdown");
-        assert_eq!(s.unwrap().preset, "low");
+        assert_eq!(s.unwrap().preset, "balanced");
     }
 
     #[test]
@@ -773,6 +814,27 @@ mod tests {
             c.on_frame_sent(i, Duration::from_millis(6), 12_000, t);
         }
         assert!(c.maybe_step_down(t).is_none());
+    }
+
+    #[test]
+    fn idle_then_first_frame_is_not_a_slow_encoder() {
+        // Regression: an idle desktop keeps `sent` empty and actual_fps 0.0;
+        // the first sparse frame after that must not look like a stalled
+        // 60 fps encoder and cascade the preset down to 4–8 fps.
+        let mut c = StreamController::new(balanced());
+        let t0 = Instant::now();
+        let mut t = t0;
+        for _ in 0..120 {
+            t += Duration::from_millis(16);
+            c.note_idle(t);
+        }
+        assert!(c.maybe_step_down(t).is_none());
+        t += Duration::from_millis(16);
+        c.on_frame_sent(1, Duration::from_millis(6), 12_000, t);
+        assert!(
+            c.maybe_step_down(t).is_none(),
+            "one frame after idle must not trigger step-down"
+        );
     }
 
     #[test]

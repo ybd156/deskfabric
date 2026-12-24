@@ -606,7 +606,7 @@ RTT(ms) = 收到 `pong` 的本地时间 − `echo`。
 
 - 帧率支持标准刷新率档（30 / 60 / 120 / 144 / 165 … 上限 240），controller 可用 `stream.configure` 逐项覆盖。
 - 硬上限（relay 校验 + host 钳制）：`fps ∈ [1, 240]`、`long_edge ∈ [320, 1920]`、`quality ∈ [40, 85]`、`max_bitrate_kbps ∈ [0, 200000]`（整数 kbps，`0` = 不限码率）。relay 在 `session.opened.payload.limits` 中通告 `max_stream_fps: 240`、`max_bitrate_kbps: 200000`（§5.4）。
-- `max_bitrate_kbps`：编码目标码率上限（kbps）；`0` 表示不限。host 据此约束编码器码率（60 fps 1080p 可用 12000–25000；120/144/165 fps 视网络上调）。
+- `max_bitrate_kbps`：编码目标码率上限（kbps）；`0` 表示不限。host 据此约束编码器码率（60 fps 1080p 可用 12000–25000；120/144/165 fps 视网络上调）。实现上，单帧 ≤ 2× 软预算（`1.5 × 码率/fps`）时直接发送并**拉长下一帧的采集起点**以守住平均码率；只有 > 2× 软预算才做一次降质重编码（最低 40），再发送并限速。重编码会额外耗一次 JPEG 编码时间，故不在轻微超预算时触发（Windows host 的 960×600 软件编码约 15–20 ms/次）。
 - 采集短边按原宽高比缩放（向下取整、最小 1）；不放大（源小于目标则用源尺寸）。`width/height` 写入帧头。
 - 多显示器：MVP 只采集 **主显示器/主屏**（PC primary monitor；Android 默认显示）。
 - `stream.configure`（C→H 转发）：
@@ -632,7 +632,7 @@ RTT(ms) = 收到 `pong` 的本地时间 − `echo`。
 | `frame_seq` | 最近已发送帧的 `seq` |
 | `dropped` | host 侧因队列满而主动跳过的帧数（累计） |
 
-- **自适应降级（host 侧，自动）**：若最近 3 s 内 `actual_fps < 0.6×fps`，或最近 10 帧平均「采集+编码+发送」耗时 > `1.5 × (1000/fps) ms`，则降一档预设（`high→balanced→low`），`adaptive:"stepdown"` 并推送 `stream.state`；只降不自动升，controller 可显式 `stream.configure` 重置。`low` 仍不达标时 host 可继续下调 `fps`（不低于 4，各端实现细节略有差异）。
+- **自适应降级（host 侧，自动）**：若最近 3 s 内 `actual_fps < 0.6×fps`，或最近 10 帧平均「采集+编码+发送」耗时 > `1.5 × (1000/fps) ms`，先降 `high→balanced`，`adaptive:"stepdown"` 并推送 `stream.state`。**`balanced` 是自动降级下限**：在软件 JPEG 路径下 `low` 的 4 Mbps 码率会让动态画面实际帧率低于 `balanced`（12 Mbps），所以自动逻辑不再从 `balanced` 降到 `low`；用户显式选择 `low` 时仍可继续下调 `fps`（15→8→6→4，不低于 4）。只降不自动升，controller 可显式 `stream.configure` 重置。静止画面（`note_idle`，无发送帧）不参与帧率/耗时判定，不会触发降档。
 - **暂停**：控制器切后台/断开后由心跳超时关闭会话并停止采集；MVP 不提供独立 `stream.pause`。
 
 ---

@@ -803,11 +803,11 @@ where
                         let quality = spec.quality;
                         let max_jpeg = MAX_FRAME_BYTES.saturating_sub(FRAME_HEADER_LEN);
                         // ---- encode, then respect the bitrate budget ----
-                        // Over the 1.5× soft limit: one re-encode at a lower quality
-                        // (≥ 40). If it is still over, the frame is sent anyway and
-                        // the next interval is stretched (budget_next) so the average
-                        // bitrate stays within the cap — never drop every frame.
-                        // Only MAX_FRAME_BYTES / encode failures drop a frame.
+                        // Up to 2× the soft limit: send as-is and stretch the
+                        // next capture (pacing). Above that: one re-encode at
+                        // a lower quality (≥ 40), then send + pace even if it
+                        // is still over. Never drop for budget; only
+                        // MAX_FRAME_BYTES / encode failures drop a frame.
                         let mut jpeg_out: Option<Vec<u8>> = None;
                         let mut drop_reason: Option<String> = None;
                         match encode_jpeg_bgra(&bgra, width, height, quality) {
@@ -1000,10 +1000,21 @@ where
                         next = now_tok + period_tok;
                     }
                 } else if let Some(pace) = budget_next {
-                    // Bitrate pacing: stretch this frame's interval to the evidence
-                    // needed for its size. The frame was sent; nothing is dropped.
+                    // Bitrate pacing: stretch the capture-start cadence to the
+                    // evidence needed for this frame's size. `due` is when the
+                    // frame's capture STARTED, so scheduling from `due` keeps
+                    // the send interval at max(period, pace); scheduling from
+                    // `now` (after capture+encode) added the whole encode time
+                    // on top, turning a 60 fps target into ~12 fps and making
+                    // the adaptive logic cascade down to 4–8 fps.
                     let pace_tok = tokio::time::Duration::from_nanos(pace.as_nanos() as u64);
-                    next = now_tok + period_tok.max(pace_tok);
+                    next = due + period_tok.max(pace_tok);
+                    if next < now_tok {
+                        // Capture/encode overran even the stretched interval:
+                        // start the next frame right away (never accumulate
+                        // credit, which would burst past the bitrate cap).
+                        next = now_tok;
+                    }
                 } else if now_tok > next + period_tok {
                     let missed = ((now_tok - next).as_micros() / period.as_micros().max(1)) as u64 + 1;
                     active.stream.note_dropped(missed);
