@@ -28,9 +28,14 @@ pub fn generate_pair_code(
     let token = secrets::load_token(&token_path)?
         .ok_or_else(|| "被控端令牌缺失：请重新启动本机被控完成注册".to_string())?;
     let client = rest::RestClient::new(cfg.http_base());
-    client
-        .create_pairing_code(&token)
-        .map_err(|e| format!("生成配对码失败: {e}"))
+    match client.create_pairing_code(&token) {
+        Ok(code) => Ok(code),
+        Err(e) if e.is_auth_error() => Err(
+            "本机设备凭据已失效（可能已在管理后台删除该设备）。被控服务运行时会自动重新注册本机，请等 2–3 秒后再次点击「生成配对码」；若仍未恢复，请点「停止」后再点「启动本机被控」。"
+                .to_string(),
+        ),
+        Err(e) => Err(format!("生成配对码失败: {e}")),
+    }
 }
 
 /// Lifecycle state of the in-process host service.
@@ -387,6 +392,7 @@ fn run_host_thread(inner: Arc<HostInner>, relay: String, name: String, account_t
             max_seconds: None,
             max_frames: None,
             stop: Some(inner.stop.clone()),
+            account_token: Some(account_token.clone()),
         };
         let run = rt.block_on(session::run_host(
             cfg,

@@ -11,7 +11,7 @@ use rd_pc_agent::client_local::normalize_relay_url;
 use rd_pc_agent::rest::PairingCode;
 
 use crate::account::{snapshot, AccountPanel, AccountSlot};
-use crate::host_child::{generate_pair_code, host_data_dir, InProcHost};
+use crate::host_child::{generate_pair_code, host_data_dir, HostRunState, InProcHost};
 use crate::theme;
 
 const DEFAULT_RELAY: &str = "https://relay.683868.xyz";
@@ -47,6 +47,9 @@ pub struct HostView {
     pair_code: Option<PairingCode>,
     code_received_at: Option<Instant>,
     pair_busy: bool,
+    /// User clicked 「生成配对码」 while the host was stopped: start the host
+    /// first and request the code as soon as it is running/registered.
+    pending_pair: bool,
     code_tx: Sender<Result<PairingCode, String>>,
     code_rx: Receiver<Result<PairingCode, String>>,
 
@@ -79,6 +82,7 @@ impl HostView {
             pair_code: None,
             code_received_at: None,
             pair_busy: false,
+            pending_pair: false,
             code_tx,
             code_rx,
             auto_scroll: true,
@@ -116,6 +120,16 @@ impl HostView {
             self.started_at = None;
         }
         self.was_active = active;
+
+        if self.pending_pair {
+            if matches!(st, HostRunState::Running { .. }) {
+                self.pending_pair = false;
+                self.begin_pair_request(ctx);
+            } else if let HostRunState::Failed(e) = &st {
+                self.pending_pair = false;
+                self.set_status(format!("启动本机被控失败：{e}"), Tone::Err);
+            }
+        }
 
         let mut got_code = false;
         while let Ok(result) = self.code_rx.try_recv() {
@@ -203,12 +217,54 @@ impl HostView {
         if self.pair_busy {
             return;
         }
+        if !self.host.is_active() {
+            // One-click flow: bring the in-process host up (which registers the
+            // device under the logged-in account when needed), then request the
+            // pairing code once it reports Running.
+            if !snapshot(&self.account).is_logged_in() {
+                self.set_status("生成配对码失败：请先登录账号，再点击「生成配对码」", Tone::Err);
+                return;
+            }
+            self.pending_pair = true;
+            self.set_status("正在启动本机被控并申请配对码…", Tone::Info);
+            self.start_host(ctx);
+            if !self.host.is_active() {
+                self.pending_pair = false;
+            }
+            return;
+        }
+        self.begin_pair_request(ctx);
+    }
+
+    fn begin_pair_request(&mut self, ctx: &egui::Context) {
+        if self.pair_busy {
+            return;
+        }
         self.pair_busy = true;
         self.set_status("正在向中继申请配对码…", Tone::Info);
         let dir = self.host_data_dir.clone();
         let tx = self.code_tx.clone();
+        let host = self.host.clone();
         thread::spawn(move || {
-            let result = generate_pair_code(&dir);
+            // A revoked device token heals itself in the running host (it
+            // re-registers under the account); retry briefly while that happens.
+            let mut result = Err(String::new());
+            for _ in 0..30 {
+                match generate_pair_code(&dir) {
+                    Ok(code) => {
+                        result = Ok(code);
+                        break;
+                    }
+                    Err(e) => {
+                        let retry = e.contains("凭据已失效") && host.is_active();
+                        result = Err(e);
+                        if !retry {
+                            break;
+                        }
+                        thread::sleep(Duration::from_millis(400));
+                    }
+                }
+            }
             let _ = tx.send(result);
         });
         ctx.request_repaint();
@@ -372,7 +428,7 @@ impl HostView {
             theme::heading(ui, "配对码");
             ui.label(
                 RichText::new(
-                    "在另一台电脑的「远程控制」页输入下面的 6 位配对码，即可控制本机。配对码一次性使用，过期后请重新生成。",
+                    "在另一台电脑的「远程控制」页输入下面的 6 位配对码，即可控制本机。配对码一次性使用，过期后请重新生成。若本机被控尚未启动，点「生成配对码」会自动启动它。",
                 )
                 .color(theme::MUTED)
                 .size(12.5),
@@ -443,7 +499,7 @@ impl HostView {
             }
             ui.label(
                 RichText::new(
-                    "提示：主机需先成功注册到中继；若提示「尚未注册」，请先点击「启动本机被控」并等待右侧日志显示注册成功。",
+                    "提示：本机设备凭据若已失效（例如在管理后台删除了设备），被控服务会用当前登录账号自动重新注册本机（新设备会出现在控制端设备列表中），稍等几秒后重新生成配对码即可。",
                 )
                 .color(theme::MUTED)
                 .size(11.5),

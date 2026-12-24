@@ -608,6 +608,10 @@ fn cmd_run(cli: &Cli) -> ExitCode {
         max_seconds: None,
         max_frames: None,
         stop: None,
+        account_token: std::env::var("RDPC_ACCOUNT_TOKEN")
+            .ok()
+            .map(|t| t.trim().to_string())
+            .filter(|t| !t.is_empty()),
     };
 
     let token_path_opt = Some(token_path);

@@ -23,7 +23,7 @@ use tokio_tungstenite::tungstenite::Message;
 use crate::backoff::Backoff;
 use crate::caps;
 use crate::capture::FrameSource;
-use crate::config::Config;
+use crate::config::{self, Config};
 use crate::display::{self, ScreenMetrics};
 use crate::encode::encode_jpeg_bgra;
 use crate::input::{InputBackend, InputError, InputExecutor};
@@ -132,6 +132,9 @@ pub enum ConnectionEnd {
     Reconnect { reason: String },
     /// Relay rejected the device token: rotate it and reconnect.
     TokenInvalid { reason: String },
+    /// Another connection took over this device identity (relay close 4011
+    /// DEVICE_REPLACED) — usually a second client window running the same host.
+    DeviceReplaced { reason: String },
     /// User asked to rotate the token.
     RotateRequested,
     /// User asked to quit.
@@ -718,6 +721,11 @@ where
                                 reason: format!("relay closed with 4002 AUTH_FAILED ({reason})"),
                             };
                         }
+                        if code == 4011 {
+                            return ConnectionEnd::DeviceReplaced {
+                                reason: format!("relay closed with 4011 DEVICE_REPLACED ({reason})"),
+                            };
+                        }
                         return ConnectionEnd::Reconnect {
                             reason: format!("relay closed connection: code={code} reason={reason}"),
                         };
@@ -1218,6 +1226,11 @@ pub struct HostOptions {
     /// the GUI's in-process host (`rd-pc-client`) to stop/restart without
     /// spawning a child process.
     pub stop: Option<Arc<AtomicBool>>,
+    /// Logged-in relay account token (`rdu_...`). When present, a revoked or
+    /// unknown device token is healed automatically by re-registering this host
+    /// device under the account (e.g. after the device was deleted in the
+    /// admin console).
+    pub account_token: Option<String>,
 }
 
 /// True when an optional stop flag has been raised.
@@ -1291,9 +1304,11 @@ pub async fn run_host(
 
     let mut console_rx = opts.console_rx;
     let stop = opts.stop;
+    let account_token = opts.account_token;
     let mut backoff = Backoff::new();
     let started = tokio::time::Instant::now();
     let deadline = opts.max_seconds.map(|s| started + Duration::from_secs(s));
+    let mut replaced_error: Option<String> = None;
 
     let end_reason: ConnectionEnd = loop {
         if stop_requested(&stop) {
@@ -1360,13 +1375,35 @@ pub async fn run_host(
                     ConnectionEnd::Quit => break ConnectionEnd::Quit,
                     ConnectionEnd::TokenInvalid { reason } => {
                         warn!("device token rejected ({reason}); rotating token");
-                        match rotate_and_save(&engine).await {
+                        let healed = match rotate_and_save(&engine).await {
+                            Ok(new_token) => Ok(new_token),
+                            Err(rotate_err) => {
+                                error!("token rotation failed: {rotate_err}");
+                                match account_token.as_deref() {
+                                    Some(account) => {
+                                        warn!("re-registering this host with the logged-in account");
+                                        match re_register_and_save(&engine, account).await {
+                                            Ok((device_id, new_token)) => {
+                                                engine.cfg.device_id = device_id;
+                                                info!("host re-registered with a fresh device identity");
+                                                Ok(new_token)
+                                            }
+                                            Err(reg_err) => {
+                                                error!("host re-registration failed: {reg_err}");
+                                                Err(())
+                                            }
+                                        }
+                                    }
+                                    None => Err(()),
+                                }
+                            }
+                        };
+                        match healed {
                             Ok(new_token) => {
                                 engine.token = new_token;
                                 backoff.reset();
                             }
-                            Err(e) => {
-                                error!("token rotation failed: {e}");
+                            Err(()) => {
                                 let delay = backoff.next_delay();
                                 if let Some(rest_secs) = remaining(deadline) {
                                     if rest_secs <= delay {
@@ -1379,6 +1416,13 @@ pub async fn run_host(
                                 }
                             }
                         }
+                    }
+                    ConnectionEnd::DeviceReplaced { reason } => {
+                        error!("{reason}; another client instance is using this device identity");
+                        replaced_error = Some(
+                            "同一设备在另一处连接（可能打开了两个客户端窗口，或旧版本客户端仍在后台运行）。本机被控已停止，请关闭多余的窗口后重新启动本机被控。".to_string(),
+                        );
+                        break ConnectionEnd::Quit;
                     }
                     ConnectionEnd::RotateRequested => {
                         info!("token rotation requested from console");
@@ -1409,6 +1453,10 @@ pub async fn run_host(
         }
     };
 
+    if let Some(message) = replaced_error {
+        worker.abort();
+        return Err(message);
+    }
     worker.abort();
     info!(
         "agent stopped ({:?}); frames sent this process: {}",
@@ -1441,4 +1489,40 @@ async fn rotate_and_save(engine: &HostEngine) -> Result<String, String> {
         warn!("no token path configured; rotated token is kept in memory only");
     }
     Ok(reg.device_token)
+}
+
+/// Re-register this host device under the logged-in account, replacing a
+/// revoked or unknown device token (for example after the admin console
+/// deleted the device). Persists the new config + token and returns
+/// `(device_id, device_token)`.
+async fn re_register_and_save(
+    engine: &HostEngine,
+    account_token: &str,
+) -> Result<(String, String), String> {
+    let rest = engine.rest.clone();
+    let account = account_token.to_string();
+    let mut cfg = engine.cfg.clone();
+    let name = cfg.name.clone();
+    let platform = cfg.platform.clone();
+    let version = cfg.client_version.clone();
+    let reg = tokio::task::spawn_blocking(move || {
+        rest.register(None, Some(&account), &name, &platform, &version)
+    })
+    .await
+    .map_err(|e| format!("register task failed: {e}"))?
+    .map_err(|e| e.to_string())?;
+    cfg.device_id = reg.device_id.clone();
+    if let Some(path) = &engine.token_path {
+        secrets::save_token(path, &reg.device_token)?;
+        if let Some(dir) = path.parent() {
+            config::save(&dir.join("config.json"), &cfg)?;
+        }
+        info!(
+            "new device registration saved (device_id={})",
+            reg.device_id
+        );
+    } else {
+        warn!("no token path configured; re-registered device is kept in memory only");
+    }
+    Ok((reg.device_id.clone(), reg.device_token.clone()))
 }
