@@ -167,6 +167,18 @@ test('payload builders match the PROTOCOL.md §10 wire shapes', () => {
   );
   assert.equal(normalizeCandidate(null), null);
   assert.equal(normalizeCandidate({ candidate: '' }), null);
+  // webrtc-rs sends sdpMid: "" on its ICE candidates. Browsers reject both
+  // null/empty sdpMid + null sdpMLineIndex, so default the (single) m-line
+  // index to 0 when neither selector is present.
+  assert.deepEqual(
+    normalizeCandidate({ candidate: 'candidate:1 1 udp 1 10.0.0.1 1 typ host', sdpMid: '', sdpMLineIndex: null }),
+    { candidate: 'candidate:1 1 udp 1 10.0.0.1 1 typ host', sdpMid: null, sdpMLineIndex: 0, usernameFragment: null },
+  );
+  // A valid sdpMid is preserved as-is (no forced index override).
+  assert.deepEqual(
+    normalizeCandidate({ candidate: 'candidate:1 1 udp 1 10.0.0.1 1 typ host', sdpMid: '0', sdpMLineIndex: null, usernameFragment: 'u' }),
+    { candidate: 'candidate:1 1 udp 1 10.0.0.1 1 typ host', sdpMid: '0', sdpMLineIndex: null, usernameFragment: 'u' },
+  );
 
   // envelope: {type, id, session_id, payload}
   assert.deepEqual(buildP2PEnvelope('p2p.offer', SID, { session_id: SID, sdp: { type: 'offer', sdp: '' } }, 'p2p-1'), {
