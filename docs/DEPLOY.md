@@ -433,6 +433,21 @@ https://relay.683868.xyz/healthz  → 200 {"devices_online":0,"proto":1,"status"
 https://relay.683868.xyz/ws       → HTTP/1.1 101 Switching Protocols (Server: cloudflare)
 ```
 
+2026-12-24 10:20（账号版中继上线，CI run `51489387993` 的 `relay-linux` 产物）：
+
+```powershell
+# 升级（先备份库；账号表由 relay 启动时自动迁移）
+ssh root@192.168.150.100 'cp /opt/deskfabric-relay/relay.db /opt/deskfabric-relay/relay.db.bak-$(date +%Y%m%d-%H%M)-account'
+scp artifacts\relay-account\relay-linux.tar.gz root@192.168.150.100:/opt/deskfabric-relay/relay-linux.tar.gz
+ssh root@192.168.150.100 'cd /opt/deskfabric-relay && tar -xzf relay-linux.tar.gz && systemctl restart deskfabric-relay && systemctl is-active deskfabric-relay'
+# 公网验收（均为预期拒绝，不创建任何账号）
+curl.exe -s -X POST https://relay.683868.xyz/api/v1/devices/register -H "Content-Type: application/json" -d '{}'   # 401 AUTH_REQUIRED missing bearer token
+curl.exe -s -X POST https://relay.683868.xyz/api/v1/auth/login -H "Content-Type: application/json" -d '{"username":"nobody","password":"whatever"}'  # 401 AUTH_FAILED invalid username or password
+curl.exe -s https://relay.683868.xyz/ -o NUL -w "%{http_code}"   # 200，PWA 已含登录/注册视图
+```
+
+升级后日志确认：`accounts required: host registration and pairing claims need a logged-in relay account`。本次未设置 `RELAY_SIGNUP_CODE`，注册对公网开放（应用内自助注册）；如需收紧见 §11 账号体系段。iOS 端账号界面尚未经 macOS runner 编译验证（CI 的 ios job 多次排队取消），需在 macOS/Xcode 上跑一次 `xcodegen generate && xcodebuild test`。
+
 ### 11.4 Cloudflare 代理 + 1Panel 1PWAF 踩坑（2026-12-24 实测）
 
 DNS 加好后经 Cloudflare（橙云）访问一直 403，页面是 1Panel 的「网站不存在」。排查结论：
@@ -444,7 +459,7 @@ DNS 加好后经 Cloudflare（橙云）访问一直 403，页面是 1Panel 的�
 5. 本次 ACME：`acme.sh --issue -d relay.683868.xyz -w /opt/1panel/apps/openresty/openresty/root --keylength ec-256`（HTTP-01 经 CF 回源 80 可通）。acme.sh 默认 CA 为 **ZeroSSL**：`issuer=ZeroSSL ECC DV SSL CA 3`，`notAfter=2027-03-23`。`--install-cert ... --ecc --fullchain-file .../ssl/fullchain.pem --key-file .../ssl/privkey.pem --reloadcmd "docker exec 1Panel-openresty-vb9a nginx -s reload"` 后源站证书 `Verify return code: 0 (ok)`。续期由 acme.sh 安装时写入的 cron 负责。
 6. `deploy/relay-server/setup-relay-server.sh` 已包含以上全部步骤（1PWAF 注册 → 需要时重启容器 → 证书缺失才签发/安装），可安全重复执行。
 
-### 11.4 安全说明
+### 11.5 安全说明
 
 - relay 在 TLS 终止处之后看到明文帧（见 SECURITY §11，MVP 不做端到端加密）；请勿在共享主机上部署。
 - `RELAY_ENROLL_SECRET` 当前未设置 = 新设备注册开放（仍需 6 位配对码才能建立配对）；如需收紧，在 systemd 里加 `Environment=RELAY_ENROLL_SECRET=<随机串>` 并让 host 端在「enroll secret」填同一个值。

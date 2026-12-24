@@ -21,6 +21,10 @@ Environment=RELAY_PUBLIC_URL=https://relay.683868.xyz
 Environment=RELAY_TRUST_PROXY=1
 Environment=RELAY_STATIC_DIR=/opt/deskfabric-relay/web
 Environment=RELAY_LOG_LEVEL=info
+# 账号体系默认开启（RELAY_REQUIRE_ACCOUNT=1 / RELAY_ALLOW_REGISTRATION=1）。收紧时取消下一行注释并填邀请码：
+# Environment=RELAY_SIGNUP_CODE=<invite-code>
+# 或完全关闭自助注册：
+# Environment=RELAY_ALLOW_REGISTRATION=0
 ExecStart=/opt/deskfabric-relay/relay
 Restart=always
 RestartSec=2
