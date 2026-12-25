@@ -9,8 +9,8 @@
 //
 // `link` is the relay WebSocket state: closed | connecting | authenticating | ready.
 
-import { describeClosedReason, buildStreamSpec, PRESET_NAMES } from './protocol.js?v=20261225a';
-import { resolveInputPlan } from './input.js?v=20261225a';
+import { describeClosedReason, buildStreamSpec, PRESET_NAMES } from './protocol.js?v=20261225b';
+import { resolveInputPlan } from './input.js?v=20261225b';
 
 /** Numeric `stream.state` fields (protocol v1.5 adds max_bitrate_kbps, actual_kbps). */
 const STREAM_NUMERIC_FIELDS = Object.freeze([
@@ -387,6 +387,13 @@ export function selectStageMessage(state) {
   }
   if (state.phase === 'reconnecting') {
     return { kind: 'info', text: '连接中断，正在重连…', sub: '网络恢复后将自动重新发起会话请求' };
+  }
+  if (state.phase === 'streaming' && state.stream && state.stream.screen_available === false) {
+    return {
+      kind: 'warn',
+      text: '主机屏幕暂不可用',
+      sub: '主机可能已锁屏或显示器休眠；解锁后会自动恢复画面',
+    };
   }
   if (state.phase === 'streaming' && state.caps && selectInputPlan(state).watchOnly) {
     return null; // watch-only uses the banner, not the stage overlay

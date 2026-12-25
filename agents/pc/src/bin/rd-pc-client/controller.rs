@@ -1965,6 +1965,18 @@ impl Controller {
                 if let Some(name) = host_name {
                     ui.label(RichText::new(name).color(theme::TEXT).size(15.0).strong());
                 }
+                if self
+                    .session
+                    .as_ref()
+                    .map(|s| !s.stream.screen_available)
+                    .unwrap_or(false)
+                {
+                    ui.label(
+                        RichText::new("主机屏幕暂不可用（可能已锁屏或显示器休眠，解锁后会自动恢复）")
+                            .color(theme::WARNING)
+                            .size(13.0),
+                    );
+                }
                 if self.session.is_some() {
                     metric_chip(ui, "显示", &format!("{:.0} fps", self.effective_fps()));
                     metric_chip(ui, "主机", &format!("{} fps", self.host_fps));

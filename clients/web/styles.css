@@ -273,6 +273,10 @@ body[data-mode='tv'] #screen {
   border-color: rgba(255, 107, 107, 0.55);
 }
 
+.stage-msg[data-kind='warn'] {
+  border-color: rgba(255, 196, 84, 0.6);
+}
+
 .stage-msg-text {
   font-weight: 600;
 }

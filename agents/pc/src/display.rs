@@ -159,6 +159,64 @@ pub fn cursor_state(metrics: &ScreenMetrics) -> CursorState {
     CursorState { x, y, visible, shape }
 }
 
+/// Keeps the system and the display awake while the host is running, so a
+/// remote session is not interrupted by the machine going to sleep or the
+/// display blanking (which would make desktop capture unavailable). Runs on
+/// its own thread because `SetThreadExecutionState` is per-thread; dropping
+/// the guard restores the default behaviour.
+pub struct AwakeGuard {
+    stop: Option<std::sync::mpsc::Sender<()>>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl AwakeGuard {
+    pub fn new() -> Self {
+        let (tx, rx) = std::sync::mpsc::channel::<()>();
+        let thread = std::thread::Builder::new()
+            .name("rd-awake".into())
+            .spawn(move || {
+                #[cfg(windows)]
+                unsafe {
+                    // ES_CONTINUOUS | ES_SYSTEM_REQUIRED | ES_DISPLAY_REQUIRED
+                    SetThreadExecutionState(0x8000_0000 | 0x0000_0001 | 0x0000_0002);
+                }
+                // Block until the guard is dropped (sender disconnected).
+                let _ = rx.recv();
+                #[cfg(windows)]
+                unsafe {
+                    // ES_CONTINUOUS: clear the requirements set above.
+                    SetThreadExecutionState(0x8000_0000);
+                }
+            })
+            .ok();
+        AwakeGuard {
+            stop: Some(tx),
+            thread,
+        }
+    }
+}
+
+impl Default for AwakeGuard {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Drop for AwakeGuard {
+    fn drop(&mut self) {
+        // Dropping the sender makes the worker's `recv()` return.
+        self.stop.take();
+        if let Some(handle) = self.thread.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+#[cfg(windows)]
+extern "system" {
+    fn SetThreadExecutionState(flags: u32) -> u32;
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

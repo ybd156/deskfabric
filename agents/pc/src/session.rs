@@ -230,6 +230,13 @@ fn p2p_envelope(kind: &str, session_id: &str, payload: Value) -> Value {
     })
 }
 
+/// Delay before retrying a failed capture: 100 ms → 200 → 400 → 800 → 1600 → 2 s cap.
+fn capture_retry_delay(failures: u32) -> Duration {
+    let exp = failures.saturating_sub(1).min(5);
+    let ms = 100u64.saturating_mul(1u64 << exp).min(2000);
+    Duration::from_millis(ms)
+}
+
 /// Run one connection over `ws` until it closes or the user quits.
 pub async fn run_connection<WS>(
     ws: WS,
@@ -833,13 +840,22 @@ where
                 };
                 let mut stepped = false;
                 let mut idle_tick = false;
-                let mut close_session: Option<String> = None;
+                // Non-zero when this tick captured nothing because the screen
+                // is unavailable (locked desktop / display asleep): retry on a
+                // backoff instead of closing the session.
+                let mut capture_retry: Option<Duration> = None;
+                // Set when `stream.screen_available` flipped this tick so the
+                // controller is told right away.
+                let mut screen_changed = false;
                 // Extra spacing needed after this tick's frame so the average
                 // bitrate stays within `max_bitrate_kbps` (None = not paced).
                 let mut budget_next: Option<std::time::Duration> = None;
                 match captured {
                     Ok(FrameSource::Fresh { width, height, bgra }) => {
                         active.capture_failures = 0;
+                        if active.stream.set_screen_available(true) {
+                            screen_changed = true;
+                        }
                         let spec = active.stream.spec();
                         let quality = spec.quality;
                         let max_jpeg = MAX_FRAME_BYTES.saturating_sub(FRAME_HEADER_LEN);
@@ -1065,33 +1081,30 @@ where
                     }
                     Err(e) => {
                         active.capture_failures += 1;
-                        warn!("capture failed ({} consecutive): {e}", active.capture_failures);
-                        if active.capture_failures >= 3 {
-                            close_session = Some(active.session_id.clone());
+                        let n = active.capture_failures;
+                        if n == 1 || n % 60 == 0 {
+                            warn!("capture failed ({n} consecutive), retrying with backoff: {e}");
                         }
+                        if active.stream.set_screen_available(false) {
+                            screen_changed = true;
+                        }
+                        // Screen capture dies when the desktop locks or the
+                        // display sleeps (DXGI loses the output). Keep the
+                        // session alive, let the controller show "screen
+                        // unavailable", and resume when capture recovers.
+                        let now_std = Instant::now();
+                        active.stream.note_idle(now_std);
+                        capture_retry = Some(capture_retry_delay(n));
                     }
                 }
-                if let Some(sid) = close_session {
-                    let env = json!({
-                        "type": "session.close", "session_id": sid,
-                        "payload": {"reason": "backend_lost"}
-                    });
-                    let _ = send_env(&mut sink, env).await;
-                    if let Some(mut old) = engine.active.take() {
-                        info!(
-                            "capture backend lost; closed session {} (sent {} frames)",
-                            old.session_id,
-                            old.stream.frame_seq()
-                        );
-                        if let Some(mut host) = old.p2p.take() {
-                            host.close().await;
+                if screen_changed {
+                    let now_std = Instant::now();
+                    if let Some(state) = active.stream.state_due(now_std, true) {
+                        let env = state_envelope("stream.state", &active.session_id, state);
+                        if send_env(&mut sink, env).await.is_err() {
+                            return ConnectionEnd::Reconnect { reason: "ws send failed".into() };
                         }
-                        while p2p_rx.try_recv().is_ok() {}
                     }
-                    engine.active_flag.store(false, Ordering::SeqCst);
-                    engine.epoch.fetch_add(1, Ordering::SeqCst);
-                    next_frame = None;
-                    continue;
                 }
 
                 // ---- pacing: schedule next frame, count skipped ticks as dropped ----
@@ -1105,7 +1118,10 @@ where
                 let now_tok = tokio::time::Instant::now();
                 let period_tok = tokio::time::Duration::from_micros(period.as_micros() as u64);
                 let mut next = due + period_tok;
-                if stepped {
+                if let Some(delay) = capture_retry {
+                    // Screen unavailable: poll again after the backoff delay.
+                    next = now_tok + delay;
+                } else if stepped {
                     next = now_tok + period_tok;
                 } else if idle_tick {
                     // Static screen / budget drop: nothing was due, so a late
@@ -1270,6 +1286,9 @@ pub async fn run_host(
     backends: HostBackends,
     opts: HostOptions,
 ) -> Result<u64, String> {
+    // Keep the machine and display awake while hosting so capture does not
+    // stop when Windows would otherwise sleep or blank the screen.
+    let _awake = display::AwakeGuard::new();
     let metrics = display::ScreenMetrics::current();
     let rest = RestClient::new(cfg.http_base());
     let default_preset = Preset::parse(&cfg.preset).unwrap_or(Preset::Balanced);
@@ -1525,4 +1544,20 @@ async fn re_register_and_save(
         warn!("no token path configured; re-registered device is kept in memory only");
     }
     Ok((reg.device_id.clone(), reg.device_token.clone()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn capture_retry_delay_backs_off_and_caps() {
+        assert_eq!(capture_retry_delay(1), Duration::from_millis(100));
+        assert_eq!(capture_retry_delay(2), Duration::from_millis(200));
+        assert_eq!(capture_retry_delay(3), Duration::from_millis(400));
+        assert_eq!(capture_retry_delay(4), Duration::from_millis(800));
+        assert_eq!(capture_retry_delay(5), Duration::from_millis(1600));
+        assert_eq!(capture_retry_delay(6), Duration::from_millis(2000));
+        assert_eq!(capture_retry_delay(60), Duration::from_millis(2000));
+    }
 }

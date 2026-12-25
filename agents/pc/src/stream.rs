@@ -169,6 +169,9 @@ pub struct StreamController {
     epoch_start: Option<Instant>,
     last_state_sent: Option<Instant>,
     last_state: Option<Value>,
+    /// False while the capture backend cannot deliver frames (locked desktop,
+    /// display asleep). Streaming survives the outage and resumes automatically.
+    screen_available: bool,
 }
 
 impl StreamController {
@@ -186,6 +189,7 @@ impl StreamController {
             epoch_start: None,
             last_state_sent: None,
             last_state: None,
+            screen_available: true,
         }
     }
 
@@ -199,6 +203,22 @@ impl StreamController {
 
     pub fn dropped(&self) -> u64 {
         self.dropped
+    }
+
+    /// Whether the host currently delivers frames. `false` means the screen
+    /// cannot be captured right now (for example the desktop is locked or the
+    /// display is asleep); controllers show a notice instead of closing.
+    pub fn screen_available(&self) -> bool {
+        self.screen_available
+    }
+
+    /// Record capture availability. Returns `true` when the value changed.
+    pub fn set_screen_available(&mut self, available: bool) -> bool {
+        if self.screen_available == available {
+            return false;
+        }
+        self.screen_available = available;
+        true
     }
 
     /// Frame period for the current fps.
@@ -466,6 +486,7 @@ impl StreamController {
             "frame_seq": self.frame_seq,
             "dropped": self.dropped,
             "adaptive": self.adaptive,
+            "screen_available": self.screen_available,
         })
     }
 
@@ -939,5 +960,30 @@ mod tests {
         c.note_dropped(3);
         c.note_dropped(2);
         assert_eq!(c.state_payload()["dropped"], 5);
+    }
+
+    #[test]
+    fn screen_available_flag_is_exposed_and_change_is_reported() {
+        let mut c = StreamController::new(balanced());
+        assert!(c.screen_available());
+        assert_eq!(c.state_payload()["screen_available"], true);
+        // Setting the same value reports no change.
+        assert!(!c.set_screen_available(true));
+        let t0 = Instant::now();
+        let first = c.state_due(t0, false).expect("first state is due");
+        assert_eq!(first["screen_available"], true);
+        // Capture outage flips the flag and the next payload carries it.
+        assert!(c.set_screen_available(false));
+        assert!(!c.screen_available());
+        let second = c
+            .state_due(t0 + Duration::from_millis(1100), false)
+            .expect("state due after availability change");
+        assert_eq!(second["screen_available"], false);
+        // Recovery flips it back.
+        assert!(c.set_screen_available(true));
+        let third = c
+            .state_due(t0 + Duration::from_millis(2200), false)
+            .expect("state due after recovery");
+        assert_eq!(third["screen_available"], true);
     }
 }

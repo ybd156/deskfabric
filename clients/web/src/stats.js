@@ -1,7 +1,7 @@
 // Session statistics for the controller (fps, throughput, drops, RTT, decode).
 // Pure: callers pass timestamps; no DOM, no timers.
 
-import { createFpsMeter } from './frame.js?v=20261225a';
+import { createFpsMeter } from './frame.js?v=20261225b';
 
 export function createStats() {
   const fps = createFpsMeter(1000);

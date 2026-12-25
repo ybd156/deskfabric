@@ -621,7 +621,7 @@ RTT(ms) = 收到 `pong` 的本地时间 − `echo`。
 {"type": "stream.state", "session_id": "ses_...",
  "payload": {"preset": "high", "fps": 60, "long_edge": 1280, "quality": 70,
              "max_bitrate_kbps": 25000, "actual_fps": 59.6, "actual_kbps": 18432,
-             "frame_seq": 138, "dropped": 2, "adaptive": "none"}}
+              "frame_seq": 138, "dropped": 2, "adaptive": "none", "screen_available": true}}
 ```
 | 字段 | 说明 |
 |---|---|
@@ -631,6 +631,7 @@ RTT(ms) = 收到 `pong` 的本地时间 − `echo`。
 | `actual_kbps` | host 实测最近 2 s 实际发送码率（整数 kbps） |
 | `frame_seq` | 最近已发送帧的 `seq` |
 | `dropped` | host 侧因队列满而主动跳过的帧数（累计） |
+| `screen_available` | host 当前能否采集屏幕（布尔，缺省视为 `true`）。`false` 表示桌面已锁屏 / 显示器休眠等导致采集暂时失败：**会话保持打开**，host 按 100 ms→200→400→800→1600→2 s 退避重试，恢复后自动继续推帧并置回 `true`；controller 应显示「主机屏幕暂不可用」提示而不是关闭会话 |
 
 - **自适应降级（host 侧，自动）**：若最近 3 s 内 `actual_fps < 0.6×fps`，或最近 10 帧平均「采集+编码+发送」耗时 > `1.5 × (1000/fps) ms`，先降 `high→balanced`，再降 `balanced→custom`（`long_edge=720`、`quality=50`，保留 `balanced` 的 12 Mbps / 60 fps 目标；软件 JPEG 的 960×600 管线实测约 41 ms/帧、约 24 fps，720×450 约 28 ms/帧、约 54 fps）。`adaptive:"stepdown"` 并推送 `stream.state`。`custom` 之后继续按 `fps` 折半（60→30→16→8→6→4，不低于 4）。**不再自动降到 `low`**：`low` 的 4 Mbps 码率会让动态画面实际帧率低于 `balanced`（12 Mbps）；用户显式选择 `low` 时仍可继续下调 `fps`。只降不自动升，controller 可显式 `stream.configure` 重置。静止画面（`note_idle`，无发送帧）不参与帧率/耗时判定，不会触发降档。
 - **暂停**：控制器切后台/断开后由心跳超时关闭会话并停止采集；MVP 不提供独立 `stream.pause`。
@@ -868,3 +869,4 @@ STREAMING --session.closed/断线--> IDLE 或 DISCONNECTED(自动重连退避)
 | 2026-12-24 | v1.4（新增接口，向后兼容，`proto` 仍为 1；用户要求「只装应用、应用内搞定」） | 新增 §4.7 账号接口 `/api/v1/auth/{register,login,me,logout}`；§4.2 `register` 与 §4.5 `claim` 在 `RELAY_REQUIRE_ACCOUNT=1`（默认）时须带 `Authorization: Bearer rdu_...`，host 归属账号、claim 仅限本账号 host；`RELAY_REQUIRE_ACCOUNT=0` 保留旧匿名行为；§13 增加 `auth` 限流。 |
 | 2026-12-24 | v1.5（新增字段与消息类型，向后兼容，`proto` 仍为 1；用户要求高帧率 / 码率画质可选 / P2P 直连） | ① 帧率硬上限 20 → **240**（`FPS_MAX`，`limits.max_stream_fps=240`）。② §9 预设更新：`low` 640/30/50/4000、`balanced` 960/60/60/12000、`high` 1280/60/70/25000。③ 新增 `max_bitrate_kbps`（整数 kbps，0 = 不限，硬上限 200000）：`stream.configure` 可选项（越界/类型错 → `INVALID_REQUEST`）、`stream.state` 新增 `max_bitrate_kbps` 与 `actual_kbps`、`session.opened.limits` 新增 `max_bitrate_kbps: 200000`。④ 新增 §10 P2P 信令 `p2p.offer` / `p2p.answer` / `p2p.ice` / `p2p.failed`（relay 会话内转发，不解析 SDP；DataChannel 名 `frames`，回退继续走 WS 中继）；控制消息上限下限 32 KiB 以容纳 SDP。⑤ relay 静态资源（非 `/api`、非 `/ws`、非 `/healthz` 的 GET/HEAD）响应加 `Cache-Control: no-cache`。⑥ 原 §10–§13 顺延为 §11–§14。 |
 | 2026-12-24 | v1.7（新增接口、字段与授权规则，向后兼容，`proto` 仍为 1；同账号设备直连 + 后台管理） | ① 账号新增 `role: "admin"\|"user"`（`/auth/register`、`/auth/login`、`/auth/me`），首用户/无 admin 时或 `RELAY_ADMIN_USERNAME` 命中的注册用户为 admin，老库迁移提升最早用户；禁用账号删除全部会话。② 新增 §4.8：`POST /api/v1/controller/session`（账号换取 controller，带 `controller_id` 时轮换该 controller 令牌，控制器身份为生成的 `ctl_…` id 而非名称）、`GET /api/v1/account/devices`、`DELETE /api/v1/account/devices/{device_id}`；`GET /api/v1/controller/pairings` 合并同账号主机并新增 `source`、`paired_at` 可空、去重与排序规则。③ 新增 §4.9 后台管理 `/api/v1/admin/{overview,users,users/{id},devices,devices/{id}}`。④ §5.4 `session.request` 授权扩展为「已配对 **或** 同账号」。⑤ §6.2 `key.code` 由 34 扩至 81（`KeyA..KeyZ`、`Digit0..Digit9`、`Minus/Equal/BracketLeft/BracketRight/Backslash/Semicolon/Quote/Backquote/Comma/Period/Slash`）。⑥ §13 增加 `controller/session` 限流。 |
+| 2026-12-25 | 向后兼容新增字段与行为（`proto` 仍为 1） | ① `stream.state` 新增 `screen_available`（布尔，缺省 `true`）：host 采集暂时失败（锁屏/显示器休眠）时不再发 `session.close{reason:"backend_lost"}` 结束会话，而是保持会话、按 100 ms→2 s 退避重试并在恢复后自动继续，控制器显示「主机屏幕暂不可用」提示。② PC host 运行期间保持系统与显示器唤醒（`SetThreadExecutionState`），防止休眠/息屏导致采集中断。 |

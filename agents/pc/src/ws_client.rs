@@ -147,6 +147,9 @@ pub struct StreamSpec {
     pub actual_fps: u32,
     /// Measured wire rate in kbps (host-side, last 2 s).
     pub actual_kbps: u32,
+    /// False while the host cannot capture the screen (locked desktop /
+    /// display asleep). Hosts that do not send the field are treated as true.
+    pub screen_available: bool,
 }
 
 fn str_vec(v: Option<&Value>, key: &str) -> Vec<String> {
@@ -171,6 +174,10 @@ impl StreamSpec {
             max_bitrate_kbps: v.get("max_bitrate_kbps").and_then(|x| x.as_u64()).unwrap_or(0) as u32,
             actual_fps: v.get("actual_fps").and_then(|x| x.as_u64()).unwrap_or(0) as u32,
             actual_kbps: v.get("actual_kbps").and_then(|x| x.as_u64()).unwrap_or(0) as u32,
+            screen_available: v
+                .get("screen_available")
+                .and_then(|x| x.as_bool())
+                .unwrap_or(true),
         }
     }
 }
@@ -999,6 +1006,10 @@ mod tests {
         assert_eq!(spec.max_bitrate_kbps, 20000);
         assert_eq!(spec.actual_fps, 120);
         assert_eq!(spec.actual_kbps, 15000);
+        // Hosts that do not send the field are assumed to be capturing.
+        assert!(spec.screen_available);
+        let offline = StreamSpec::from_value(&json!({"fps":60,"screen_available":false}));
+        assert!(!offline.screen_available);
     }
 
     #[test]

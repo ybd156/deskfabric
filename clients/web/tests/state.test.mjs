@@ -275,6 +275,18 @@ test('state: hosts.loaded stores the list; selectStageMessage covers pairing/req
   assert.equal(S.selectStageMessage(S.initialState({ token: TOKEN, phase: 'hosts', lastClosed: { reason: 'user_closed', text: '会话已结束' } })), null);
 });
 
+test('state: streaming with host screen unavailable shows a warn stage message', () => {
+  let s = S.initialState({ token: TOKEN, phase: 'hosts' });
+  s = S.reducer(s, { type: 'session.opened', sessionId: SID, capabilities: CAPS_FULL, stream: { ...STREAM, screen_available: true } });
+  assert.equal(S.selectStageMessage(s), null);
+  s = S.reducer(s, { type: 'stream.state', payload: { screen_available: false } });
+  const msg = S.selectStageMessage(s);
+  assert.equal(msg.kind, 'warn');
+  assert.match(msg.text, /主机屏幕暂不可用/);
+  s = S.reducer(s, { type: 'stream.state', payload: { screen_available: true } });
+  assert.equal(S.selectStageMessage(s), null);
+});
+
 test('stats: frames, gap accounting, duplicates, invalid, decode avg, rtt, kbps', () => {
   const st = createStats();
   assert.equal(st.onFrame(1, 20000, 1000), 0);
